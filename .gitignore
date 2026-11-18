@@ -1,9 +1,11 @@
+!README.md
+.claude
 .DS_Store
 .env
+.memory
 .venv
+*.md
 **/__pycache__
+dist
 node_modules
 target
-.memory
-.claude
-dist
