@@ -1,8 +1,10 @@
 from cyclopts import App
 
-from ria import hello
-
 ria = App(name="ria")
+
+
+def hello() -> str:
+    return "hello ria!"
 
 
 @ria.command(name="hello")
