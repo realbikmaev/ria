@@ -1,2 +1,6 @@
 def hello() -> str:
-    return "Hello from ria!"
+    return "hello ria!"
+
+
+def main() -> None:
+    print(hello())
