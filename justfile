@@ -1,5 +1,3 @@
-set dotenv-load
-
 _default:
     @just --list
 
