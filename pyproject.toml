@@ -26,3 +26,9 @@ dev = [
 [tool.uv.build-backend]
 module-root = ""
 
+[tool.ty.environment]
+python = "./.venv"
+
+[tool.basedpyright]
+venvPath = "."
+venv = ".venv"
