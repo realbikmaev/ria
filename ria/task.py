@@ -4,6 +4,7 @@ from typing import ClassVar, Self, cast
 from pydantic import BaseModel, ConfigDict
 
 from ria.axis import axis
+from ria.generator import generate_tasks, generator
 
 
 class phase(axis):
@@ -17,6 +18,11 @@ class task(BaseModel):
     """Base class for a typed ria task template."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    @classmethod
+    def field_names(cls) -> set[str]:
+        """Return all declared Pydantic field names on this task template."""
+        return set(cls.model_fields)
 
     @classmethod
     def axis_fields(cls) -> list[tuple[str, type[axis]]]:
@@ -58,8 +64,9 @@ class task(BaseModel):
         raise NotImplementedError(f"{type(self).__name__}.grade() must be implemented")
 
     @classmethod
-    def prune(cls, tasks: list[Self]) -> list[Self]:
-        return tasks
+    def generate(cls, *, prune: bool = True, **knobs: object) -> generator[Self]:
+        """Enumerate all axis combinations, group invalid combos, and run optional prune."""
+        return generate_tasks(cls, prune=prune, **knobs)
 
     def dump_config(self) -> str:
         """Serialize real model fields (excluding computed fields) to JSON."""

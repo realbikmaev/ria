@@ -158,7 +158,6 @@ def test_optional_and_required_hooks() -> None:
     assert t.hints() is None
     assert t.qa() is None
     assert t.setup(phase.agent, Path("/home/agent")) is None
-    assert sdpa.prune([t]) == [t]
 
     with pytest.raises(NotImplementedError):
         _ = t.instruction()
