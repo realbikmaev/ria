@@ -1,12 +1,18 @@
 import json
 import os
+import pwd
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
 from ria import phase, run_grade, run_setup
-from ria.runtime import sanitize_env
+from ria.runtime import chown_tree, resolve_non_root_uid_gid, sanitize_env
+
+
+def fake_agent_pw(_: str) -> SimpleNamespace:
+    return SimpleNamespace(pw_uid=1000, pw_gid=1000)
 
 
 def write_runtime_sdpa(
@@ -131,6 +137,124 @@ def test_setup_is_idempotent_with_sentinel_and_loads_dotenv(
     lines = setup_log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     assert lines[0].startswith("agent:blackwell-v1:")
+
+
+def test_resolve_non_root_uid_gid_rejects_uid_zero_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_getpwnam(name: str) -> SimpleNamespace:
+        if name == "toor":
+            return SimpleNamespace(pw_uid=0, pw_gid=0)
+        return SimpleNamespace(pw_uid=1000, pw_gid=1000)
+
+    monkeypatch.setattr(pwd, "getpwnam", fake_getpwnam)
+
+    assert resolve_non_root_uid_gid("agent") == (1000, 1000)
+    with pytest.raises(RuntimeError, match="non-positive uid"):
+        _ = resolve_non_root_uid_gid("toor")
+    with pytest.raises(ValueError, match="cannot run as root"):
+        _ = resolve_non_root_uid_gid("0:0")
+
+
+def test_chown_tree_skips_protected_qa_mirror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workdir = tmp_path / "home"
+    mirror = workdir / "task"
+    (mirror / "tests").mkdir(parents=True)
+    _ = (mirror / "task.toml").write_text('schema_version = "1.4"\n', encoding="utf-8")
+    _ = (mirror / "tests" / "test.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    ready = workdir / "ready.txt"
+    _ = ready.write_text("ok\n", encoding="utf-8")
+
+    chowned: list[tuple[Path, int, int]] = []
+
+    def fake_lchown(path: Path, uid: int, gid: int) -> None:
+        chowned.append((Path(path), uid, gid))
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(
+        pwd,
+        "getpwnam",
+        fake_agent_pw,
+    )
+    monkeypatch.setattr(os, "lchown", fake_lchown)
+
+    chown_tree(workdir, "agent", skip=(mirror,))
+    chowned_paths = {p.resolve() for p, _, _ in chowned}
+    assert workdir.resolve() in chowned_paths
+    assert ready.resolve() in chowned_paths
+    assert mirror.resolve() not in chowned_paths
+    assert (mirror / "task.toml").resolve() not in chowned_paths
+    assert (mirror / "tests" / "test.sh").resolve() not in chowned_paths
+
+
+def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    symlink_workdir = tmp_path / "home_link"
+    os.symlink("/etc", symlink_workdir)
+    task_py, cfg_path = write_runtime_sdpa(tmp_path, symlink_workdir)
+    with pytest.raises(RuntimeError, match="cannot be a symlink"):
+        _ = run_setup(
+            phase.agent,
+            f"{task_py}:sdpa_rt",
+            cfg_path,
+            marker_path=tmp_path / "ria" / ".setup-link",
+            dotenv_path=tmp_path / "missing.env",
+        )
+
+    workdir = tmp_path / "qa_home"
+    mirror = workdir / "task"
+    mirror.mkdir(parents=True)
+    mirror_toml = mirror / "task.toml"
+    _ = mirror_toml.write_text('schema_version = "1.4"\n', encoding="utf-8")
+    os.chmod(mirror_toml, 0o444)
+    os.chmod(mirror, 0o555)
+
+    try:
+        task_py_qa, cfg_path_qa = write_runtime_sdpa(tmp_path, workdir)
+        chowned: list[Path] = []
+        real_lstat = os.lstat
+
+        mirror_str = str(mirror)
+
+        def fake_lstat(path: str | os.PathLike[str]) -> object:
+            st = real_lstat(path)
+            if os.fspath(path) == mirror_str:
+                return SimpleNamespace(st_mode=st.st_mode, st_uid=0)
+            return st
+
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "lstat", fake_lstat)
+        monkeypatch.setattr(
+            pwd,
+            "getpwnam",
+            fake_agent_pw,
+        )
+
+        def record_lchown(path: Path, uid: int, gid: int) -> None:
+            _ = (uid, gid)
+            chowned.append(Path(path).resolve())
+
+        monkeypatch.setattr(os, "lchown", record_lchown)
+
+        ran = run_setup(
+            phase.agent,
+            f"{task_py_qa}:sdpa_rt",
+            cfg_path_qa,
+            marker_path=tmp_path / "ria" / ".setup-qa",
+            dotenv_path=tmp_path / "missing.env",
+        )
+        assert ran is True
+        assert (workdir / "ready.txt").resolve() in chowned
+        assert mirror.resolve() not in chowned
+        assert mirror_toml.resolve() not in chowned
+    finally:
+        os.chmod(mirror, 0o755)
+        os.chmod(mirror_toml, 0o644)
 
 
 def test_grade_pass_deterministic_rng_and_missing_submission(tmp_path: Path) -> None:

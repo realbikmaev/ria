@@ -6,6 +6,102 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ria.container import container
 
+reserved_agent_workdir_exact = frozenset(
+    {
+        PurePosixPath("/"),
+        PurePosixPath("/var"),
+        PurePosixPath("/private/var"),
+    }
+)
+
+reserved_agent_workdir_roots = (
+    PurePosixPath("/ria"),
+    PurePosixPath("/tests"),
+    PurePosixPath("/logs"),
+    PurePosixPath("/opt"),
+    PurePosixPath("/etc"),
+    PurePosixPath("/usr"),
+    PurePosixPath("/bin"),
+    PurePosixPath("/sbin"),
+    PurePosixPath("/lib"),
+    PurePosixPath("/lib64"),
+    PurePosixPath("/proc"),
+    PurePosixPath("/sys"),
+    PurePosixPath("/dev"),
+    PurePosixPath("/root"),
+    PurePosixPath("/boot"),
+    PurePosixPath("/run"),
+    PurePosixPath("/var/lib"),
+    PurePosixPath("/var/log"),
+    PurePosixPath("/var/run"),
+)
+
+
+def validate_stage_workdir(workdir: str, *, allow_system: bool) -> str:
+    if (
+        not workdir
+        or workdir != workdir.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in workdir)
+    ):
+        raise ValueError(f"stage workdir must be a clean POSIX path, got {workdir!r}")
+    if not workdir.startswith("/"):
+        raise ValueError(
+            f"stage workdir must be an absolute POSIX path, got {workdir!r}"
+        )
+    raw_parts = [part for part in workdir.split("/") if part]
+    if "." in raw_parts or ".." in raw_parts:
+        raise ValueError(
+            f"stage workdir must not contain '.' or '..' segments, got {workdir!r}"
+        )
+
+    parsed = PurePosixPath(workdir)
+    if not allow_system:
+        if parsed in reserved_agent_workdir_exact:
+            raise ValueError(
+                f"agent workdir cannot be reserved system path: {workdir!r}"
+            )
+        for root in reserved_agent_workdir_roots:
+            if parsed == root or parsed.is_relative_to(root):
+                raise ValueError(
+                    f"agent workdir cannot be under protected path {root.as_posix()!r}: {workdir!r}"
+                )
+    return parsed.as_posix()
+
+
+def parse_non_root_id(token: str, *, label: str) -> None:
+    if not token:
+        raise ValueError(f"invalid agent {label}: empty")
+    if token.lower() == "root":
+        raise ValueError("agent stage cannot run as root")
+    try:
+        numeric = int(token)
+    except ValueError:
+        return
+    if numeric <= 0:
+        raise ValueError("agent stage cannot run as root or non-positive uid")
+
+
+def validate_agent_user(user: str | int) -> str | int:
+    if isinstance(user, bool):
+        raise TypeError("agent user cannot be a boolean")
+    if isinstance(user, int):
+        if user <= 0:
+            raise ValueError("agent stage cannot run as root or non-positive uid")
+        return user
+    if (
+        not user
+        or user != user.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in user)
+    ):
+        raise ValueError(f"invalid agent user: {user!r}")
+    parts = user.split(":")
+    if len(parts) > 2:
+        raise ValueError(f"invalid agent user: {user!r}")
+    parse_non_root_id(parts[0], label="user")
+    if len(parts) == 2:
+        parse_non_root_id(parts[1], label="group")
+    return user
+
 
 class setup_config(BaseModel):
     """Root-phase setup timeout, allowlisted hosts, and private env."""
@@ -39,10 +135,8 @@ class stage(BaseModel):
     def check_stage(self) -> Self:
         if self.timeout_sec <= 0:
             raise ValueError(f"stage timeout_sec must be > 0, got {self.timeout_sec}")
-        if self.workdir is not None and not self.workdir.startswith("/"):
-            raise ValueError(
-                f"stage workdir must be an absolute POSIX path, got {self.workdir!r}"
-            )
+        if self.workdir is not None:
+            _ = validate_stage_workdir(self.workdir, allow_system=True)
         return self
 
 
@@ -93,17 +187,20 @@ class harbor(BaseModel):
 
     @model_validator(mode="after")
     def apply_defaults_and_validate(self) -> Self:
-        agent_user = self.agent.user if self.agent.user is not None else "agent"
-        if agent_user in ("root", 0):
-            raise ValueError("agent stage cannot run as root")
-        agent_workdir = (
+        raw_agent_user = self.agent.user if self.agent.user is not None else "agent"
+        agent_user = validate_agent_user(raw_agent_user)
+        raw_agent_workdir = (
             self.agent.workdir if self.agent.workdir is not None else "/home/agent"
         )
+        agent_workdir = validate_stage_workdir(raw_agent_workdir, allow_system=False)
         verifier_user = self.verifier.user if self.verifier.user is not None else "root"
-        verifier_workdir = (
+        raw_verifier_workdir = (
             self.verifier.workdir
             if self.verifier.workdir is not None
             else "/home/agent"
+        )
+        verifier_workdir = validate_stage_workdir(
+            raw_verifier_workdir, allow_system=True
         )
 
         normalized: list[submission] = []
