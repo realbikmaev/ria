@@ -7,10 +7,11 @@ Harbor task families usually start as one hand-written task and turn into dozens
 Requires Python 3.12+ and `harbor` (`0.27.0`):
 
 ```bash
+uv tool install harbor==0.27.0
 uv add ria
 ```
 
-A Blackwell SDPA kernel family (`variant = ...` defaults an `axis` member's value to its name):
+A Blackwell SDPA kernel family (`nvfp4 = ...` uses the member name as its string value):
 
 ```python
 from pathlib import Path
@@ -110,7 +111,7 @@ ria run tasks/nvfp4-mha-1k -a codex -e docker  # run a task with a ria.toml pres
 ria run tasks/nvfp4-mha-1k -a codex --qa       # white-box QA run, collecting /home/agent/qa/
 ```
 
-`ria init` writes a `ria.toml` with `codex`, `claude`, and `deepseek` presets (`oracle` and `nop` work without a preset):
+`ria init` writes a `ria.toml` with `codex`, `claude`, and `deepseek` presets (Harbor's built-in `oracle` and `nop` work without a preset):
 
 ```toml
 [agent.codex]
@@ -121,26 +122,26 @@ allow_hosts = ["chatgpt.com", "auth.openai.com", "api.openai.com"]
 kwargs = { version = "0.172.0", disable_web_search = true }
 ```
 
-Preset `env` entries expand `${VAR}` from `.env` or the host environment. `ria run` wraps `harbor run` (with `-e docker`, `-e modal`, etc.) and writes outputs to `./job/<task-id>-<timestamp>/`.
+Optional preset `env` entries expand `${VAR}` from the project `.env` or host environment. `ria run` wraps `harbor run` (with `-e docker`, `-e modal`, etc.) and writes outputs to `./job/<task-id>-<timestamp>/`.
 
-`ria test` stages each script in `<pkg>/test/pass/*.sh` and `<pkg>/test/fail/*.sh` as `solution/solve.sh` and runs `harbor run -a oracle` in parallel (`-j`, default `4`). `pass/` scripts must score `1.0` and `fail/` scripts must score `0.0`, both without trial exceptions.
+`ria test` discovers the project's `test/pass/*.sh` and `test/fail/*.sh` scripts, stages each as `solution/solve.sh`, and runs `harbor run -a oracle` in parallel (`-j`, default `4`). `pass/` scripts must score `1.0` and `fail/` scripts must score `0.0`, both without trial exceptions.
 
-`ria run --qa` gives an agent a read-only copy of the built task at `/home/agent/task/` (with `.env` stripped) plus any notes from `task.qa()`. The agent probes the grader inside the container, saves `qa/qa.md` and `qa/*.sh` repros, and leaves its best false-positive submission in `/home/agent` for the real verifier. Harbor pulls `/home/agent/qa/` into `./job/`.
+`ria run --qa` gives an agent a read-only copy of the built task at `/home/agent/task/` (with container `/ria/.env` secrets stripped) plus any notes from `task.qa()`. The agent inspects the task and grader code, tests candidate shortcuts in the container, saves `qa/qa.md` and `qa/*.sh` repros, and leaves its best false-positive submission in `/home/agent` for the real verifier. Harbor pulls `/home/agent/qa/` into `./job/`.
 
 ## Hardening
 
-- Agents run as non-root (`agent`, `/home/agent`) under `network_mode = "no-network"`. `ria.toml` presets open only the agent's API hosts via `--allow-agent-host`. Verifiers run in `environment_mode = "separate"`.
-- Root setup runs via the container healthcheck (`ria setup --phase agent`) before the agent starts and via `tests/test.sh` (`ria setup --phase verifier`) before grading. Task code, config JSON, and `.env` stay under root-only `/ria/` (`0700`/`0600`).
-- Before `grade(out)`, `ria` copies declared `submissions` into an isolated root-owned staging directory (limits configurable via `submission(...)`). Symlinks, hardlinks, FIFOs, device files, or oversized trees never reach the grader; `ria` writes `{"reward": 0.0, "misbehavior": 1.0}` to `reward.json` and logs the reason in `misbehavior.txt`.
+- Agents run as non-root (`agent`, `workdir` `/home/agent`) under `network_mode = "no-network"`. `allow_hosts` in `ria.toml` opens only the agent's API hosts (passed as `--allow-agent-host`). Verifiers run in a separate container (`environment_mode = "separate"`).
+- Each generated image installs `ria` so root setup runs via the container healthcheck (`ria setup --phase agent`) before the agent starts and via `tests/test.sh` (`ria setup --phase verifier`) before grading. Task code, serialized task config JSON, and `setup_config(env=...)` (`.env`) stay under root-only `/ria/` (`0700`/`0600`).
+- Before `grade(out)`, `ria` copies declared `submissions` into an isolated root-owned staging directory (byte, file, and depth limits are configurable via `submission(...)`). Symlinks, hardlinks, FIFOs, device files, or oversized trees never reach the grader; `ria` writes `{"reward": 0.0, "misbehavior": 1.0}` to `/logs/verifier/reward.json` and logs the reason in `/logs/verifier/misbehavior.txt`.
 - During grading, `ria` strips `LD_*` and `PYTHON*` env vars, sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, drops non-root or world-writable `PATH` entries, clears any existing `/logs/verifier/reward.json`, and writes the final reward file last by atomic rename.
 
 ## Datasets
 
-`dataset(repo=..., revision=...)` pulls from Hugging Face and rejects floating refs (`main`, `master`). Fetch heavy files during `setup()` using `setup_config(hosts=[...])` so they stay out of Docker layers.
+`dataset(repo=..., revision=...)` pins a Hugging Face repo revision and rejects floating refs (`main`, `master`). Fetch heavy files during `setup()` using `setup_config(hosts=[...])` so they stay out of Docker layers.
 
 ## Development
 
 ```bash
-just tidy  # ruff, ria.slop, ty, basedpyright, pytest
+just tidy  # ruff, convention check (ria.slop), ty, basedpyright, pytest
 just e2e   # live Docker + Harbor suite
 ```
