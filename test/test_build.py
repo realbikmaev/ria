@@ -208,6 +208,7 @@ def test_toml_and_yaml_round_trip() -> None:
 
 def test_uv_image_is_digest_pinned_and_runtime_requirements_match_lock() -> None:
     assert image.from_base(uv_image).is_pinned is True
+    assert ":" not in uv_image.split("@", 1)[0].rsplit("/", 1)[-1]
     repo_root = Path(__file__).resolve().parent.parent
     committed = (repo_root / "ria" / "runtime_requirements.txt").read_text(
         encoding="utf-8"
