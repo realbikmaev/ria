@@ -20,6 +20,10 @@ dev = ["pytest>=9.2.0,<10.0.0"]
 [tool.uv.build-backend]
 module-root = ""
 
+[tool.pytest.ini_options]
+addopts = "-m 'not docker'"
+markers = ["docker: end-to-end tests requiring Docker and harbor"]
+
 [tool.ty.environment]
 python = "./.venv"
 
