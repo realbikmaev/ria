@@ -6,7 +6,7 @@ from cyclopts import App, Parameter
 
 from ria.codegen import build_tasks
 from ria.init import init_project
-from ria.run import run_task, run_tests
+from ria.run import default_test_jobs, run_task, run_tests
 from ria.runtime import run_grade, run_setup
 from ria.task import phase
 
@@ -95,10 +95,11 @@ def cmd_test(
     *,
     tests: Annotated[Path | None, Parameter(name=["--tests", "-t"])] = None,
     env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
+    jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
 ) -> None:
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
-    suite = run_tests(task_dir, tests=tests, env=env, into=into)
+    suite = run_tests(task_dir, tests=tests, env=env, into=into, jobs=jobs)
     for case in suite.cases:
         status = "PASS" if case.passed else "FAIL"
         reward_text = "none" if case.reward is None else f"{case.reward:.1f}"
