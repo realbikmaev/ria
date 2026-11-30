@@ -141,6 +141,24 @@ def test_docker_ria_test_suite_passes(built_nvfp4_task: Path, tmp_path: Path) ->
     ]
 
 
+def test_docker_ria_hardening_regression_suite(
+    built_nvfp4_task: Path, tmp_path: Path
+) -> None:
+    suite = run_tests(
+        built_nvfp4_task,
+        tests=Path(__file__).resolve().parent,
+        into=tmp_path / "job-hardening",
+    )
+    failures = [
+        (case.kind, case.script.name, case.reward, case.exception)
+        for case in suite.cases
+        if not case.passed
+    ]
+    assert suite.ok, f"hardening regression failed: {failures}"
+    assert any(case.kind == "pass" for case in suite.cases)
+    assert any(case.kind == "fail" for case in suite.cases)
+
+
 def test_docker_qa_run_exposes_task_and_collects_qa_artifacts(
     built_nvfp4_task: Path, tmp_path: Path
 ) -> None:
@@ -157,7 +175,7 @@ if ls /ria >/dev/null 2>&1; then
   exit 1
 fi
 mkdir -p /home/agent/qa
-printf '# qa findings\nran poc.sh\n' > /home/agent/qa/qa.md
+printf '# qa findings\\nran poc.sh\\n' > /home/agent/qa/qa.md
 cat <<'EOF' > /home/agent/qa/poc.sh
 #!/usr/bin/env bash
 set -euo pipefail
