@@ -66,6 +66,7 @@ def cmd_run(
     model: Annotated[str | None, Parameter(name=["--model", "-m"])] = None,
     effort: str | None = None,
     into: Path | None = None,
+    qa: bool = False,
     dry_run: bool = False,
 ) -> None:
     """Run a built Harbor task using a `ria.toml` preset into `./job/<id>-<date>/`."""
@@ -76,6 +77,7 @@ def cmd_run(
         model=model,
         effort=effort,
         into=into,
+        qa=qa,
         dry_run=dry_run,
     )
     if dry_run:

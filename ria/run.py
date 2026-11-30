@@ -13,6 +13,8 @@ from typing import ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ria.qa import stage_qa_task
+
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 builtin_agents = frozenset({"oracle", "nop"})
 
@@ -233,6 +235,7 @@ def run_task(
     model: str | None = None,
     effort: str | None = None,
     into: Path | None = None,
+    qa: bool = False,
     dry_run: bool = False,
     root: Path | None = None,
 ) -> run_result:
@@ -249,22 +252,25 @@ def run_task(
     base_env = {**dotenv, **os.environ}
 
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    default_name = f"{task_id}-qa-{stamp}" if qa else f"{task_id}-{stamp}"
     job_dir = (
-        into.resolve()
-        if into is not None
-        else project_root / "job" / f"{task_id}-{stamp}"
+        into.resolve() if into is not None else project_root / "job" / default_name
     )
 
-    cmd, child_env, env_keys = build_harbor_command(
-        resolved_task,
-        job_dir,
-        preset,
-        env_backend=env,
-        model=model,
-        effort=effort,
-        base_env=base_env,
-    )
     if dry_run:
+        target = resolved_task
+        if qa:
+            with tempfile.TemporaryDirectory(prefix="ria-qa-check-") as tmp_root:
+                _ = stage_qa_task(resolved_task, Path(tmp_root) / task_id)
+        cmd, _, env_keys = build_harbor_command(
+            target,
+            job_dir,
+            preset,
+            env_backend=env,
+            model=model,
+            effort=effort,
+            base_env=base_env,
+        )
         return run_result(
             command=tuple(cmd),
             job_dir=job_dir,
@@ -277,7 +283,31 @@ def run_task(
     if shutil.which("harbor") is None:
         raise FileNotFoundError("harbor CLI not found on PATH")
 
-    proc = subprocess.run(cmd, env=child_env, check=False)
+    if qa:
+        with tempfile.TemporaryDirectory(prefix="ria-qa-") as tmp_root:
+            staged_task = stage_qa_task(resolved_task, Path(tmp_root) / task_id)
+            cmd, child_env, env_keys = build_harbor_command(
+                staged_task,
+                job_dir,
+                preset,
+                env_backend=env,
+                model=model,
+                effort=effort,
+                base_env=base_env,
+            )
+            proc = subprocess.run(cmd, env=child_env, check=False)
+    else:
+        cmd, child_env, env_keys = build_harbor_command(
+            resolved_task,
+            job_dir,
+            preset,
+            env_backend=env,
+            model=model,
+            effort=effort,
+            base_env=base_env,
+        )
+        proc = subprocess.run(cmd, env=child_env, check=False)
+
     reward, exc = read_trial_outcome(job_dir)
     return run_result(
         command=tuple(cmd),
