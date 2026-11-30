@@ -11,7 +11,8 @@ opinionated, hardened typed Python package for generating vanilla Harbor (`0.27.
   - `phase` = runtime enum (`phase.agent`, `phase.verifier`); `stage` = Harbor config model (`agent=stage(...)`, `verifier=stage(...)`).
 - **formatting & aesthetics**:
   - triple-quoted multiline strings only — never paren-concatenated multiline strings.
-  - best-effort downward length-sorted fields and declarations so models scan cleanly — keep logically related fields colocated (no dogmatic scattering).
+  - best-effort downward length-sorted fields and parameters so models scan cleanly — keep logically related fields colocated (no dogmatic scattering).
+  - methods on classes and CLI commands follow logical execution/lifecycle order (e.g. `init` → `build` → `run` → `test` → `setup` → `grade`).
 - **dependencies**:
   - `ria` itself must have zero `harbor` or `modal` dependencies in `pyproject.toml` so container installs stay small.
   - add dependencies only via `uv add <pkg>` (never hand-edit dependencies in `pyproject.toml`).

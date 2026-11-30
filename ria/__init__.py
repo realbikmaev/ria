@@ -4,6 +4,7 @@ from ria.container import container, image, image_step
 from ria.dataset import dataset
 from ria.generator import generator
 from ria.harbor import harbor, setup_config, stage, submission
+from ria.runtime import run_grade, run_setup
 from ria.task import phase, task
 
 __all__ = [
@@ -18,6 +19,8 @@ __all__ = [
     "image",
     "image_step",
     "phase",
+    "run_grade",
+    "run_setup",
     "setup_config",
     "stage",
     "submission",

@@ -4,11 +4,13 @@ from typing import Annotated
 from cyclopts import App, Parameter
 
 from ria.codegen import build_tasks
+from ria.runtime import run_grade, run_setup
+from ria.task import phase
 
 ria = App(name="ria")
 
 
-@ria.command(name="build")
+@ria.command(name="build", sort_key=1)
 def cmd_build(
     target: str,
     *,
@@ -39,3 +41,24 @@ def cmd_build(
     else:
         for path in result.written:
             print(f"  {path}")
+
+
+@ria.command(name="setup", sort_key=2)
+def cmd_setup(
+    *,
+    phase: phase,
+    task: str,
+    config: Path,
+) -> None:
+    """Run idempotent container setup for the given runtime phase."""
+    _ = run_setup(phase, task, config)
+
+
+@ria.command(name="grade", sort_key=3)
+def cmd_grade(
+    *,
+    task: str,
+    config: Path,
+) -> None:
+    """Stage agent submissions under custody, grade, and write reward.json atomically."""
+    _ = run_grade(task, config)
