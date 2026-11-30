@@ -1,4 +1,5 @@
 from ria.axis import axis
+from ria.codegen import build_result, build_task, build_tasks
 from ria.container import container, image, image_step
 from ria.dataset import dataset
 from ria.generator import generator
@@ -7,6 +8,9 @@ from ria.task import phase, task
 
 __all__ = [
     "axis",
+    "build_result",
+    "build_task",
+    "build_tasks",
     "container",
     "dataset",
     "generator",
