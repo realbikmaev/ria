@@ -14,10 +14,9 @@ from typing import ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ria.qa import stage_qa_task
+from ria.qa import copy_task_tree_safe, stage_qa_task, validate_task_id
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-task_id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 builtin_agents = frozenset({"oracle", "nop"})
 default_test_jobs = 4
 
@@ -48,15 +47,6 @@ blocked_host_env_names = frozenset(
 
 def is_blocked_host_env_key(key: str) -> bool:
     return key in blocked_host_env_names or key.startswith(blocked_host_env_prefixes)
-
-
-def validate_task_id(task_id: str) -> str:
-    cleaned = task_id.strip()
-    if not cleaned or cleaned != task_id or not task_id_re.fullmatch(cleaned):
-        raise ValueError(
-            f"invalid task_id {task_id!r}: must match {task_id_re.pattern}"
-        )
-    return cleaned
 
 
 class agent_preset(BaseModel):
@@ -457,7 +447,7 @@ def run_one_test_case(
     capture_log: bool,
 ) -> test_case_result:
     staged_task = tmp_base / f"{idx:02d}-{kind}-{script.stem}"
-    _ = shutil.copytree(resolved_task, staged_task)
+    copy_task_tree_safe(resolved_task, staged_task)
     solve_path = staged_task / "solution" / "solve.sh"
     solve_path.parent.mkdir(parents=True, exist_ok=True)
     _ = solve_path.write_text(

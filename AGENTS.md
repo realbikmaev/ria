@@ -9,27 +9,27 @@ Everything in `ria/` falls into four layers: authoring models, grid expansion an
 Authoring API (re-exported from `ria/__init__.py`):
 
 - `ria/axis.py`: `axis`, a `StrEnum` base where `member = ...` uses the member name as its slug and rejects invalid Harbor task-id characters.
-- `ria/dataset.py`: `dataset(repo, revision)`, a pinned Hugging Face reference that rejects floating refs (`main`, `master`).
-- `ria/container.py`: `image` fluent Dockerfile builder (`from_base`, `apt`, `uv`, `run`, `env`, `copy`) and `container` hardware/resource spec (`cpus`, `memory_mb`, `gpus`, `gpu_types`, `storage_mb`, `venv`).
-- `ria/harbor.py`: `harbor`, `stage` (`agent`, `verifier`), `setup_config` (setup-time allowed hosts and `.env` secrets), and `submission` custody limits (bytes, file count, depth).
+- `ria/dataset.py`: `dataset(repo, revision)`, a pinned Hugging Face reference requiring a full 40-character lowercase hex commit SHA.
+- `ria/container.py`: `image` fluent Dockerfile builder (`from_base`, `apt`, `uv`, `run`, `env`, `copy`) requiring `@sha256:<digest>` to count as pinned, and `container` hardware/resource spec (`cpus`, `memory_mb`, `gpus`, `gpu_types`, `storage_mb`, `venv`).
+- `ria/harbor.py`: `harbor`, `stage` (`agent`, `verifier`, with non-root user and safe workdir validation), `setup_config` (setup-time allowed hosts and `.env` secrets), and `submission` custody limits (bytes, file count, depth).
 - `ria/task.py`: `task` base Pydantic model (`instruction`, `hints`, `qa`, `build`, `setup`, `grade`, `rng`, `workdir`) and `phase` runtime enum (`phase.agent`, `phase.verifier`).
 
 Expansion and codegen:
 
 - `ria/generator.py`: cartesian expansion across declared `axis` fields in declaration order, filtering invalid combinations via Pydantic validators or pruners and recording rejection counts.
-- `ria/codegen.py`: loads a target `task` file or `module:class`, copies `ria` and the task package into the build context, writes `Dockerfile`, `task.toml`, `instruction.md`, `tests/test.sh`, optional sidecar `docker-compose.yaml` and `solution/solve.sh`, applies `--set` overrides, and runs `harbor lint`.
+- `ria/codegen.py`: loads a target `task` file or `module:class`, bundles `ria` with its hash-locked `ria/runtime_requirements.txt` and `install.py` using a digest-pinned `uv` image, copies the task package into the build context, writes `Dockerfile`, `task.toml`, `instruction.md`, optional materialized `environment/ria/qa_notes.txt`, `tests/test.sh`, optional sidecar `docker-compose.yaml` and `solution/solve.sh`, applies `--set` overrides, and runs `harbor lint`.
 - `ria/toml.py`: zero-dependency TOML and YAML serializers used by `codegen.py`.
 
 Container runtime (executes inside generated Docker/Modal containers):
 
-- `ria/runtime.py`: `run_setup` runs as root from the container healthcheck (`phase.agent`) before the agent boots and from `tests/test.sh` (`phase.verifier`) before grading. `run_grade` loads root-only `/ria/.env`, strips `LD_*` and `PYTHON*` env vars, sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, drops non-root or world-writable `PATH` entries, copies declared `submissions` into an isolated root-owned staging directory (rejecting symlinks, hardlinks, FIFOs, device files, or oversized trees with `{"reward": 0.0, "misbehavior": 1.0}` in `/logs/verifier/reward.json` and the reason in `/logs/verifier/misbehavior.txt`), runs `task.grade(out)`, and writes `reward.json` last by atomic rename.
+- `ria/runtime.py`: `run_setup` runs as root from the container healthcheck (`phase.agent`) before the agent boots and from `tests/test.sh` (`phase.verifier`) before grading, validating non-root UIDs and safe agent workdirs and preserving read-only `--qa` mirrors during `chown_tree`. `run_grade` loads root-only `/ria/.env`, strips `LD_*` and `PYTHON*` env vars, sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, drops non-root or world-writable `PATH` entries, copies declared `submissions` into an isolated root-owned staging directory (rejecting symlinks, hardlinks, FIFOs, device files, or oversized trees with `{"reward": 0.0, "misbehavior": 1.0}` in `/logs/verifier/reward.json` and the reason in `/logs/verifier/misbehavior.txt`), runs `task.grade(out)`, and writes `reward.json` last by atomic rename.
 
 Host CLI and workflows:
 
 - `ria/ria.py`: Cyclopts CLI in lifecycle order (`init`, `build`, `run`, `test`, `setup`, `grade`).
 - `ria/init.py`: scaffolds a flat task project (`<pkg>/task.py`, `<pkg>/test/{pass,fail}/`, `ria.toml`, `pyproject.toml`, `.gitignore`).
-- `ria/run.py`: parses `ria.toml` presets and `.env` (`${VAR}` expansion), wraps `harbor run` (Docker, Modal, etc.) into `./job/<id>-<timestamp>/`, and runs `ria test` concurrently across `test/{pass,fail}/*.sh` via `harbor run -a oracle` (`-j`, default `4`; `pass/` must score `1.0` and `fail/` must score `0.0` with zero trial exceptions).
-- `ria/qa.py`: stages a white-box `--qa` copy of a built task with `/ria/.env` secrets stripped, mounts it read-only at `/home/agent/task/`, injects `task.qa()` notes into the prompt, and collects `/home/agent/qa/` into `./job/`.
+- `ria/run.py`: discovers `ria.toml` from `cwd` or strictly above `task_dir` (never inside a task), blocks host loader/control env vars, wraps `harbor run` (Docker, Modal, etc.) into `./job/<id>-<timestamp>/`, and runs `ria test` concurrently across `test/{pass,fail}/*.sh` via `harbor run -a oracle` (`-j`, default `4`; `pass/` must score `1.0` and `fail/` must score `0.0` with zero trial exceptions).
+- `ria/qa.py`: stages a white-box `--qa` copy of a built task without executing built-task Python, using descriptor-safe tree copying (refusing symlinks, hardlinks, and special files), stripping `.env` secrets, failing closed if any `.env` secret literal appears in the snapshot, mounting the mirror read-only at `/home/agent/task/`, injecting materialized `qa_notes.txt` into the prompt, and collecting `/home/agent/qa/` into `./job/`.
 
 Repo checks and tests:
 
