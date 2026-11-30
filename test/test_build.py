@@ -233,10 +233,8 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert parsed_toml["verifier"]["user"] == "root"
     assert parsed_toml["environment"]["network_mode"] == "allowlist"
     assert parsed_toml["environment"]["allowed_hosts"] == ["huggingface.co"]
-    assert (
-        "/opt/venv/bin/ria setup --phase agent"
-        in parsed_toml["environment"]["healthcheck"]["command"]
-    )
+    hc_cmd = cast(str, parsed_toml["environment"]["healthcheck"]["command"])
+    assert hc_cmd.startswith("/opt/venv/bin/ria setup --phase agent ")
 
     cfg_path = task_dir / "environment" / "ria" / "nvfp4-8k.json"
     cfg = cast(dict[str, object], json.loads(cfg_path.read_text(encoding="utf-8")))
@@ -258,8 +256,9 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     test_sh = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
     assert '"${!LD_@}" "${!PYTHON@}"' in test_sh
     assert "export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1" in test_sh
-    assert "/opt/venv/bin/ria setup --phase verifier" in test_sh
-    assert "/opt/venv/bin/ria grade --task" in test_sh
+    test_lines = test_sh.splitlines()
+    assert test_lines[-2].startswith("/opt/venv/bin/ria setup --phase verifier ")
+    assert test_lines[-1].startswith("/opt/venv/bin/ria grade --task ")
     assert shutil.which("harbor") is not None
 
 
