@@ -85,7 +85,7 @@ class harbor(BaseModel):
     agent: stage
     verifier: stage
     sidecar: container | None = None
-    solve: str | Path | None = None
+    solve: Path | None = None
     setup: setup_config = Field(default_factory=setup_config)
     submissions: Sequence[str | submission] = ()
     metadata: dict[str, object] = Field(default_factory=dict)
