@@ -224,15 +224,17 @@ def test_grade_refuses_custody_violations_without_calling_grader(
         reward_path=reward_path,
         dotenv_path=tmp_path / "missing.env",
     )
-    assert res["reward"] == 0.0
-    misbehavior = cast(str, res["misbehavior"])
-    assert expected_match in misbehavior
+    assert res == {"reward": 0.0, "misbehavior": 1.0}
     assert not grade_log.exists()
 
     written = cast(
         dict[str, object], json.loads(reward_path.read_text(encoding="utf-8"))
     )
-    assert written == res
+    assert written == {"reward": 0.0, "misbehavior": 1.0}
+    misbehavior_text = reward_path.with_name("misbehavior.txt").read_text(
+        encoding="utf-8"
+    )
+    assert expected_match in misbehavior_text
 
 
 def test_grade_crash_removes_preseeded_reward_file(tmp_path: Path) -> None:
