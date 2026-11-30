@@ -164,6 +164,11 @@ set -euo pipefail
 test -r /home/agent/task/task.toml
 test -r /home/agent/task/tests/test.sh
 test ! -w /home/agent/task/task.toml
+test "$(stat -c %u /home/agent/task)" -eq 0
+if chmod u+w /home/agent/task/task.toml >/dev/null 2>&1; then
+  echo "ERROR: agent was able to chmod /home/agent/task/task.toml" >&2
+  exit 1
+fi
 if ls /ria >/dev/null 2>&1; then
   echo "ERROR: /ria should not be readable" >&2
   exit 1
