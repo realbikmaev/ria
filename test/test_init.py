@@ -1,4 +1,6 @@
+import tomllib
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -13,7 +15,21 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     gitignore = (root / ".gitignore").read_text(encoding="utf-8")
     assert "tasks/" in gitignore
     assert "job/" in gitignore
+    assert "ria.local.toml" in gitignore
     assert (root / "pyproject.toml").is_file()
+
+    cfg = cast(
+        dict[str, dict[str, dict[str, object]]],
+        tomllib.loads((root / "ria.toml").read_text(encoding="utf-8")),
+    )
+    agents = cfg["agent"]
+    codex_kw = cast(dict[str, object], agents["codex"]["kwargs"])
+    claude_kw = cast(dict[str, object], agents["claude"]["kwargs"])
+    assert codex_kw["version"] == "0.172.0"
+    assert codex_kw["disable_web_search"] is True
+    assert claude_kw["version"] == "2.1.332"
+    assert claude_kw["disable_web_search"] is True
+    assert agents["deepseek"]["model"] == "openai/deepseek-v4.1-flash-uncensored"
 
     pkg = root / "sdpa_bench"
     assert (pkg / "__init__.py").is_file()
@@ -29,9 +45,25 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     assert (out / "nvfp4" / "solution" / "solve.sh").is_file()
 
 
-def test_init_refuses_existing_non_empty_and_bad_names(tmp_path: Path) -> None:
+def test_init_supports_existing_git_repo_and_merges_gitignore(tmp_path: Path) -> None:
+    existing = tmp_path / "sdpa"
+    (existing / ".git").mkdir(parents=True)
+    _ = (existing / ".env").write_text("HF_TOKEN=test\n", encoding="utf-8")
+    _ = (existing / ".gitignore").write_text(".env\n*.md\n", encoding="utf-8")
+
+    root = init_project("sdpa", into=tmp_path)
+    assert root == existing
+    assert (existing / ".env").read_text(encoding="utf-8") == "HF_TOKEN=test\n"
+    gitignore = (existing / ".gitignore").read_text(encoding="utf-8")
+    assert "*.md" in gitignore
+    assert "tasks/" in gitignore
+    assert "job/" in gitignore
+    assert "ria.local.toml" in gitignore
+
+
+def test_init_refuses_already_initialized_and_bad_names(tmp_path: Path) -> None:
     _ = init_project("sdpa", into=tmp_path)
-    with pytest.raises(FileExistsError, match="already exists"):
+    with pytest.raises(FileExistsError, match="already initialized"):
         _ = init_project("sdpa", into=tmp_path)
 
     for bad in ("", "123bad", "BadCase", "class", "a/b"):
@@ -47,4 +79,5 @@ def test_init_cli_runs(
         ria(["init", "sdpa-cli", "--into", str(tmp_path)])
     assert exc.value.code == 0
     assert (tmp_path / "sdpa-cli" / "sdpa_cli" / "task.py").is_file()
+    assert (tmp_path / "sdpa-cli" / "ria.toml").is_file()
     assert "initialized" in capsys.readouterr().out
