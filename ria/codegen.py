@@ -445,7 +445,7 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     assert spec.verifier.workdir is not None
 
     agent_ria = ria_bin_path(spec.agent.container)
-    setup_cmd = f"{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
+    setup_cmd = f"{agent_ria}{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
 
     env_net: dict[str, object] = (
         {"network_mode": "allowlist", "allowed_hosts": list(spec.setup.hosts)}
@@ -514,8 +514,12 @@ def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
 set -euo pipefail
 unset LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE
 export PYTHONSAFEPATH=1
+{verifier_ria}for var in "${{!LD_@}}" "${{!PYTHON@}}"; do
+  unset "$var"
+done
+export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1
 {verifier_ria} setup --phase verifier --task {quoted} --config /ria/{item.id}.json
-{verifier_ria} grade --task {quoted} --config /ria/{item.id}.json
+{verifier_ria}{verifier_ria} grade --task {quoted} --config /ria/{item.id}.json
 """
 
 

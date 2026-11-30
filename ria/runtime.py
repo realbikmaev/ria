@@ -17,19 +17,11 @@ default_marker = Path("/ria/.setup")
 default_dotenv = Path("/ria/.env")
 default_reward = Path("/logs/verifier/reward.json")
 
-dangerous_env_vars = (
-    "LD_AUDIT",
-    "LD_LIBRARY_PATH",
-    "LD_PRELOAD",
-    "PYTHONHOME",
-    "PYTHONPATH",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-)
+dangerous_env_prefixes = ("LD_", "PYTHON")
 
 
 def load_dotenv(path: Path) -> None:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -48,9 +40,11 @@ def load_dotenv(path: Path) -> None:
 
 
 def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
-    for key in dangerous_env_vars:
-        _ = os.environ.pop(key, None)
+    for key in list(os.environ):
+        if key.startswith(dangerous_env_prefixes):
+            _ = os.environ.pop(key, None)
     os.environ["PYTHONSAFEPATH"] = "1"
+    os.environ["PYTHONNOUSERSITE"] = "1"
 
     blocked = [root.resolve() for root in blocked_roots]
     raw_path = os.environ.get("PATH", "")
