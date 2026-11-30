@@ -174,6 +174,7 @@ def test_grade_pass_deterministic_rng_and_missing_submission(tmp_path: Path) -> 
         ("fifo", "special file"),
         ("oversized", "max_bytes"),
         ("too_many_files", "max_files"),
+        ("too_many_dirs", "max_dirs"),
         ("too_deep", "max_depth"),
     ],
 )
@@ -207,6 +208,11 @@ def test_grade_refuses_custody_violations_without_calling_grader(
         out_dir.mkdir()
         for idx in range(3):
             _ = (out_dir / f"f{idx}.txt").write_text("a", encoding="utf-8")
+    elif kind == "too_many_dirs":
+        out_dir = workdir / "out"
+        out_dir.mkdir()
+        for idx in range(3):
+            (out_dir / f"d{idx}").mkdir()
     elif kind == "too_deep":
         nested = workdir / "out" / "a" / "b"
         nested.mkdir(parents=True)
@@ -245,6 +251,26 @@ def test_grade_crash_removes_preseeded_reward_file(tmp_path: Path) -> None:
             dotenv_path=tmp_path / "missing.env",
         )
     assert not reward_path.exists()
+
+
+def test_grade_overwrites_preseeded_reward_directory(tmp_path: Path) -> None:
+    workdir = tmp_path / "home"
+    workdir.mkdir()
+    reward_path = tmp_path / "logs" / "reward.json"
+    nested = reward_path / "nested"
+    nested.mkdir(parents=True)
+    _ = (nested / "trap.txt").write_text("dos", encoding="utf-8")
+    task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir)
+
+    res = run_grade(
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        reward_path=reward_path,
+        dotenv_path=tmp_path / "missing.env",
+    )
+    assert res == {"reward": 0.0}
+    assert reward_path.is_file()
+    assert json.loads(reward_path.read_text(encoding="utf-8")) == {"reward": 0.0}
 
 
 def test_sanitize_env_strips_poisoned_vars_and_workdir_path(

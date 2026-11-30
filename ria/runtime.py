@@ -2,6 +2,7 @@ import json
 import math
 import os
 import pwd
+import shutil
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -67,6 +68,17 @@ def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     os.environ["PATH"] = os.pathsep.join(clean_entries)
 
 
+def remove_path_force(path: Path) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+
 def touch_atomic(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".ria-tmp-", dir=path.parent)
@@ -87,6 +99,11 @@ def write_reward_atomic(path: Path, payload: Mapping[str, object]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_name, 0o644)
+        try:
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
         os.replace(tmp_name, path)
     except BaseException:
         if os.path.exists(tmp_name):
@@ -186,7 +203,9 @@ def stage_one_submission(
         return f"special file refused for submission: {sub.path}"
 
     files_seen = 0
+    dirs_seen = 0
     bytes_seen = 0
+    max_dirs = sub.max_files * sub.max_depth
     dst_root = staging_root / Path(*rel.parts)
     dst_root.mkdir(parents=True, exist_ok=True)
     stack: list[tuple[Path, Path, int]] = [(target, dst_root, 0)]
@@ -195,7 +214,11 @@ def stage_one_submission(
         cur_src, cur_dst, depth = stack.pop()
         if depth > sub.max_depth:
             return f"submission {sub.path} exceeds max_depth ({sub.max_depth})"
-        with os.scandir(cur_src) as entries:
+        try:
+            scandir_ctx = os.scandir(cur_src)
+        except OSError as err:
+            return f"refused reading submission {sub.path}: {err.strerror or err}"
+        with scandir_ctx as entries:
             for entry in entries:
                 entry_path = Path(entry.path)
                 entry_st = os.lstat(entry_path)
@@ -208,6 +231,9 @@ def stage_one_submission(
                         return (
                             f"submission {sub.path} exceeds max_depth ({sub.max_depth})"
                         )
+                    dirs_seen += 1
+                    if dirs_seen > max_dirs:
+                        return f"submission {sub.path} exceeds max_dirs ({max_dirs})"
                     next_dst = cur_dst / entry.name
                     next_dst.mkdir(parents=True, exist_ok=True)
                     stack.append((entry_path, next_dst, next_depth))
@@ -293,11 +319,7 @@ def run_grade(
     reward_file = reward_path if reward_path is not None else default_reward
     dotenv = dotenv_path if dotenv_path is not None else default_dotenv
 
-    if reward_file.is_symlink() or reward_file.exists():
-        reward_file.unlink()
-
-    if reward_file.is_symlink() or reward_file.exists():
-        reward_file.unlink()
+    remove_path_force(reward_file)
 
     sanitize_env()
     load_dotenv(dotenv)
