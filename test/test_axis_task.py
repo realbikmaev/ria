@@ -30,7 +30,7 @@ class sdpa(task):
     op: op
     dtype: dtype
     shape: shape
-    seed: int = 0
+    warmup: int = 5
 
     @computed_field
     @property
@@ -51,7 +51,7 @@ class sdpa(task):
 
 
 class smoke(task):
-    seed: int = 7
+    warmup: int = 1
 
 
 def test_axis_ellipsis_members_and_str_values() -> None:
@@ -110,6 +110,7 @@ def test_task_axis_fields_and_declaration_order_id() -> None:
     t = sdpa(op=op.gqa, dtype=dtype.nvfp4, shape=shape.s8k)
     assert t.id == "gqa-nvfp4-8k"
     assert t.atol == 5e-2
+    assert "seed" not in sdpa.field_names()
 
 
 def test_zero_axis_task_id_uses_class_name() -> None:
@@ -132,25 +133,44 @@ def test_task_validator_refuses_ngmi_and_forbids_extra() -> None:
         )
 
 
-def test_task_config_json_round_trip_excludes_computed_fields(tmp_path: Path) -> None:
-    t = sdpa(op=op.mqa, dtype=dtype.fp8, shape=shape.s1k, seed=42)
+def test_task_config_json_round_trip_and_deterministic_rng(tmp_path: Path) -> None:
+    t = sdpa(op=op.mqa, dtype=dtype.fp8, shape=shape.s1k, warmup=10)
     raw = t.dump_config()
     parsed = cast(dict[str, object], json.loads(raw))
-    assert parsed == {
+    assert set(parsed) == {"seed", "config"}
+    assert isinstance(parsed["seed"], int)
+    assert parsed["config"] == {
         "op": "mqa",
         "dtype": "fp8",
         "shape": "1k",
-        "seed": 42,
+        "warmup": 10,
     }
 
     cfg_path = tmp_path / f"{t.id}.json"
     _ = cfg_path.write_text(raw, encoding="utf-8")
 
-    restored_from_str = sdpa.load_config(raw)
-    restored_from_path = sdpa.load_config(cfg_path)
-    assert restored_from_str == t
-    assert restored_from_path == t
-    assert restored_from_path.atol == 2e-2
+    r1 = sdpa.load_config(raw)
+    r2 = sdpa.load_config(cfg_path)
+    assert r1 == t
+    assert r2 == t
+    assert r2.atol == 2e-2
+
+    sample_1 = r1.rng.sample(range(1000), 8)
+    sample_2 = r2.rng.sample(range(1000), 8)
+    assert sample_1 == sample_2
+    assert r1.rng.sample(range(1000), 8) != sample_1
+
+    assert r1.seed_for("tensors") == r2.seed_for("tensors")
+    assert r1.seed_for("tensors") != r1.seed_for("setup")
+    assert 0 <= r1.seed_for("tensors") < 2**32
+
+
+def test_load_config_rejects_malformed_envelope() -> None:
+    with pytest.raises(ValueError, match="exactly 'seed' and 'config'"):
+        _ = smoke.load_config('{"warmup": 1}')
+
+    with pytest.raises(TypeError, match="'seed' must be an integer"):
+        _ = smoke.load_config('{"seed": true, "config": {"warmup": 1}}')
 
 
 def test_optional_and_required_hooks() -> None:
