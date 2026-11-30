@@ -1,10 +1,15 @@
+import hashlib
+import json
+import random
+import secrets
 from pathlib import Path
-from typing import ClassVar, Self, cast
+from typing import ClassVar, Self, cast, override
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from ria.axis import axis
 from ria.generator import generate_tasks, generator
+from ria.harbor import harbor
 
 
 class phase(axis):
@@ -14,10 +19,35 @@ class phase(axis):
     verifier = ...
 
 
+class rng_holder:
+    """Lazy per-task RNG container ignored by model equality."""
+
+    def __init__(self) -> None:
+        self.seed: int | None = None
+        self.rng: random.Random | None = None
+
+    def bind(self, seed: int) -> None:
+        self.seed = seed
+        self.rng = random.Random(seed)
+
+    def ensure(self) -> tuple[int, random.Random]:
+        if self.seed is None or self.rng is None:
+            self.bind(secrets.randbits(64))
+        assert self.seed is not None
+        assert self.rng is not None
+        return self.seed, self.rng
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, rng_holder)
+
+
 class task(BaseModel):
     """Base class for a typed ria task template."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+
+    _rng: rng_holder = PrivateAttr(default_factory=rng_holder)
 
     @classmethod
     def field_names(cls) -> set[str]:
@@ -42,6 +72,22 @@ class task(BaseModel):
             return type(self).__name__
         return "-".join(str(cast(axis, getattr(self, name))) for name, _ in fields)
 
+    def bind_seed(self, seed: int) -> Self:
+        """Bind a deterministic RNG seed to this task instance."""
+        self._rng.bind(seed)
+        return self
+
+    @property
+    def rng(self) -> random.Random:
+        """Per-instance deterministic RNG seeded from `{task.id}.json`."""
+        return self._rng.ensure()[1]
+
+    def seed_for(self, tag: str = "") -> int:
+        """Derive a deterministic uint32 seed for external RNGs (numpy, torch, jax)."""
+        seed = self._rng.ensure()[0]
+        digest = hashlib.sha256(f"{seed}:{self.id}:{tag}".encode()).digest()
+        return int.from_bytes(digest[:4], "big")
+
     def instruction(self) -> str:
         raise NotImplementedError(
             f"{type(self).__name__}.instruction() must be implemented"
@@ -53,7 +99,7 @@ class task(BaseModel):
     def qa(self) -> str | None:
         return None
 
-    def build(self) -> object:
+    def build(self) -> harbor:
         raise NotImplementedError(f"{type(self).__name__}.build() must be implemented")
 
     def setup(self, phase: phase, workdir: Path) -> None:
@@ -68,13 +114,31 @@ class task(BaseModel):
         """Enumerate all axis combinations, group invalid combos, and run optional prune."""
         return generate_tasks(cls, prune=prune, **knobs)
 
-    def dump_config(self) -> str:
-        """Serialize real model fields (excluding computed fields) to JSON."""
+    def dump_config(self, *, seed: int | None = None) -> str:
+        """Serialize `{seed, config}` envelope (excluding computed fields) to JSON."""
+        if seed is not None:
+            _ = self.bind_seed(seed)
+        actual_seed = self._rng.ensure()[0]
         computed = set(type(self).model_computed_fields)
-        return self.model_dump_json(exclude=computed, indent=2)
+        config = self.model_dump(mode="json", exclude=computed)
+        return json.dumps({"seed": actual_seed, "config": config}, indent=2)
 
     @classmethod
     def load_config(cls, source: str | Path) -> Self:
-        """Validate a `{task.id}.json` payload or file path back into this task class."""
+        """Validate a `{task.id}.json` envelope or file path back into this task class."""
         raw = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
-        return cls.model_validate_json(raw)
+        payload = cast(object, json.loads(raw))
+        if not isinstance(payload, dict):
+            raise TypeError(
+                "task config JSON must be an object with 'seed' and 'config'"
+            )
+        payload_dict = cast(dict[str, object], payload)
+        if set(payload_dict) != {"seed", "config"}:
+            raise ValueError(
+                "task config JSON must contain exactly 'seed' and 'config'"
+            )
+        seed = payload_dict["seed"]
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError("task config 'seed' must be an integer")
+        item = cls.model_validate(payload_dict["config"])
+        return item.bind_seed(seed)

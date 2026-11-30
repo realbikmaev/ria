@@ -1,7 +1,9 @@
+!AGENTS.md
+!README.md
 **/__pycache__
 *.md
-.DS_Store
 .claude
+.DS_Store
 .env
 .memory
 .venv
@@ -10,5 +12,3 @@ node_modules
 ref
 research
 target
-!AGENTS.md
-!README.md

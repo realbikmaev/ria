@@ -1,0 +1,160 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from ria import (
+    container,
+    dataset,
+    harbor,
+    image,
+    image_step,
+    setup_config,
+    stage,
+    submission,
+)
+
+
+def test_dataset_validates_repo_and_pinned_revision() -> None:
+    ds = dataset(repo="flashinfer/sdpa-bench", revision="a1b2c3d4", split="test")
+    assert ds.repo == "flashinfer/sdpa-bench"
+    assert ds.revision == "a1b2c3d4"
+    assert ds.split == "test"
+
+    for bad_repo in ("", "noslash", "a/b/c", "org/ name"):
+        with pytest.raises(ValidationError, match="owner/name"):
+            _ = dataset(repo=bad_repo, revision="v1.0")
+
+    for bad_rev in ("", "main", "MAIN", "master", "HEAD", " v1.0"):
+        with pytest.raises(ValidationError, match="pinned commit or tag"):
+            _ = dataset(repo="org/bench", revision=bad_rev)
+
+    with pytest.raises(ValidationError):
+        _ = dataset.model_validate(
+            {"repo": "org/bench", "revision": "v1.0", "subset": "default"}
+        )
+
+
+def test_image_dsl_immutable_and_pin_detection() -> None:
+    base = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04")
+    derived = (
+        base.apt("git", "ninja-build")
+        .env(CUDA_HOME="/usr/local/cuda", TORCH_CUDA_ARCH_LIST="10.0a")
+        .run("echo ready")
+        .copy("sdpa/ref.py", "/opt/ref.py")
+    )
+
+    assert base.steps == ()
+    assert derived.steps == (
+        image_step(kind="apt", args=("git", "ninja-build")),
+        image_step(kind="env", args=("CUDA_HOME", "/usr/local/cuda")),
+        image_step(kind="env", args=("TORCH_CUDA_ARCH_LIST", "10.0a")),
+        image_step(kind="run", args=("echo ready",)),
+        image_step(kind="copy", args=("sdpa/ref.py", "/opt/ref.py")),
+    )
+
+    assert base.is_pinned is True
+    assert image.from_base("python@sha256:deadbeef").is_pinned is True
+    assert image.from_base("python:latest").is_pinned is False
+    assert image.from_base("python").is_pinned is False
+    assert image.from_base("localhost:5000/sdpa").is_pinned is False
+    assert image.from_base("localhost:5000/sdpa:1.2").is_pinned is True
+
+
+def test_image_from_dockerfile_forbids_layering() -> None:
+    raw = image.from_dockerfile(Path("sdpa/Dockerfile"))
+    assert raw.is_pinned is True
+    assert raw.dockerfile == Path("sdpa/Dockerfile")
+
+    with pytest.raises(ValueError, match="from_dockerfile"):
+        _ = raw.apt("git")
+
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = image()
+
+
+def test_container_validates_resources_and_venv() -> None:
+    img = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04")
+    box = container(
+        image=img,
+        venv=Path("sdpa/venv/agent"),
+        cpus=8,
+        gpus=1,
+        memory_mb=32768,
+        storage_mb=20480,
+        gpu_types=["B200"],
+        env={"TORCH_COMPILE_CACHE_DIR": "/tmp/cache"},
+        ports=[8000],
+        command=["vllm", "serve", "model"],
+    )
+    assert box.venv == Path("sdpa/venv/agent")
+    assert box.gpu_types == ["B200"]
+
+    with pytest.raises(ValidationError, match="gpu_types requires gpus > 0"):
+        _ = container(image=img, gpu_types=["B200"])
+
+    with pytest.raises(ValidationError, match="cpus must be > 0"):
+        _ = container(image=img, cpus=0)
+
+    with pytest.raises(ValidationError, match="port must be in 1..65535"):
+        _ = container(image=img, ports=[70000])
+
+
+def test_harbor_defaults_submissions_and_root_guard() -> None:
+    base = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04").apt("ninja-build")
+    agent_box = container(image=base, venv=Path("sdpa/venv/agent"), gpus=1)
+    verifier_box = container(image=base, venv=Path("sdpa/venv/verifier"), gpus=1)
+    sidecar_box = container(
+        image=image.from_base("vllm/vllm-openai:v0.8.5"),
+        gpus=1,
+        gpu_types=["B200"],
+        env={"HF_TOKEN": "${HF_TOKEN}"},
+        ports=[8000],
+        command=["vllm", "serve", "org/judge"],
+    )
+
+    spec = harbor(
+        agent=stage(container=agent_box, timeout_sec=1800),
+        verifier=stage(container=verifier_box, timeout_sec=600),
+        sidecar=sidecar_box,
+        setup=setup_config(timeout_sec=1200, hosts=["huggingface.co"]),
+        submissions=["kernel.py", submission(path="out/", max_bytes=1024)],
+        metadata={"difficulty": "hard"},
+    )
+
+    assert spec.agent.user == "agent"
+    assert spec.agent.workdir == "/home/agent"
+    assert spec.verifier.user == "root"
+    assert spec.verifier.workdir == "/home/agent"
+    assert spec.submissions == (
+        submission(path="kernel.py"),
+        submission(path="out/", max_bytes=1024),
+    )
+
+    with pytest.raises(ValidationError, match="cannot run as root"):
+        _ = harbor(
+            agent=stage(container=agent_box, user="root"),
+            verifier=stage(container=verifier_box),
+        )
+
+    with pytest.raises(ValidationError, match="cannot run as root"):
+        _ = harbor(
+            agent=stage(container=agent_box, user=0),
+            verifier=stage(container=verifier_box),
+        )
+
+
+def test_submission_path_custody_validation() -> None:
+    base = image.from_base("python:3.12-slim")
+    box = container(image=base)
+
+    for bad in ("", "/etc/passwd", "../escape.py", "a/../b", "."):
+        with pytest.raises(ValidationError):
+            _ = submission(path=bad)
+
+    with pytest.raises(ValidationError, match="duplicate submission path"):
+        _ = harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            submissions=["kernel.py", "./kernel.py"],
+        )
