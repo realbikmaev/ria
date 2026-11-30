@@ -21,7 +21,7 @@ from ria.harbor import harbor, submission
 from ria.task import task
 from ria.toml import dump_toml, dump_yaml
 
-uv_image = "ghcr.io/astral-sh/uv:0.12.1@sha256:cf4eedcaa81655197f625739489effcbe71b61ceb1506f332c3facae5deceded"
+uv_image = "ghcr.io/astral-sh/uv@sha256:cf4eedcaa81655197f625739489effcbe71b61ceb1506f332c3facae5deceded"
 
 
 @dataclass(frozen=True)
