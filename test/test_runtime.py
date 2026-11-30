@@ -279,9 +279,16 @@ def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
 ) -> None:
     agent_dir = tmp_path / "home"
     agent_dir.mkdir()
+    world_writable = tmp_path / "world_bin"
+    world_writable.mkdir()
+    os.chmod(world_writable, 0o777)
+
     monkeypatch.setenv("LD_PRELOAD", "/home/agent/evil.so")
     monkeypatch.setenv("PYTHONPATH", "/home/agent")
-    monkeypatch.setenv("PATH", f".:{agent_dir}:{agent_dir / 'bin'}:/usr/bin")
+    monkeypatch.setenv(
+        "PATH",
+        f".:{agent_dir}:{agent_dir / 'bin'}:{world_writable}:/tmp:/usr/bin",
+    )
 
     sanitize_env(blocked_roots=(agent_dir,))
 

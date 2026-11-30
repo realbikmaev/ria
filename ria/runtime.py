@@ -57,12 +57,21 @@ def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     if not raw_path:
         return
 
+    running_as_root = os.geteuid() == 0
     clean_entries: list[str] = []
     for entry in raw_path.split(os.pathsep):
         if not entry or not entry.startswith("/"):
             continue
         resolved = Path(entry).resolve()
         if any(resolved == root or resolved.is_relative_to(root) for root in blocked):
+            continue
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            continue
+        if st.st_mode & stat.S_IWOTH:
+            continue
+        if running_as_root and st.st_uid != 0:
             continue
         clean_entries.append(entry)
     os.environ["PATH"] = os.pathsep.join(clean_entries)
@@ -132,7 +141,9 @@ def copy_regular_file_limited(
     remaining_bytes: int,
     label: str,
 ) -> tuple[int, str | None]:
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(src, open_flags)
     except OSError as err:
