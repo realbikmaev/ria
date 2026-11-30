@@ -291,6 +291,9 @@ def run_grade(
     reward_file = reward_path if reward_path is not None else default_reward
     dotenv = dotenv_path if dotenv_path is not None else default_dotenv
 
+    if reward_file.is_symlink() or reward_file.exists():
+        reward_file.unlink()
+
     sanitize_env()
     load_dotenv(dotenv)
 
