@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-from ria import build_tasks, init_project
+from ria import build_tasks, init_project, run_tests
 
 pytestmark = pytest.mark.docker
 
@@ -130,3 +130,12 @@ mkfifo /home/agent/answer.txt
         "special file" in str(reward.get("misbehavior", ""))
         or "special file" in trial_log
     )
+
+
+def test_docker_ria_test_suite_passes(built_nvfp4_task: Path, tmp_path: Path) -> None:
+    suite = run_tests(built_nvfp4_task, into=tmp_path / "job-suite")
+    assert suite.ok
+    assert [(case.kind, case.script.name, case.reward) for case in suite.cases] == [
+        ("pass", "pass.sh", 1.0),
+        ("fail", "fail.sh", 0.0),
+    ]

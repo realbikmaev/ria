@@ -6,7 +6,6 @@ name_re = re.compile(r"^[a-z][a-z0-9_-]*$")
 
 ria_gitignore_entries = (
     "job/",
-    "ria.local.toml",
     "tasks/",
 )
 
@@ -15,7 +14,6 @@ default_gitignore = """**/__pycache__
 .env
 .venv
 job/
-ria.local.toml
 tasks/
 """
 
