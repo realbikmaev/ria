@@ -447,13 +447,8 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     agent_ria = ria_bin_path(spec.agent.container)
     setup_cmd = f"{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
 
-    env_net: dict[str, object] = (
-        {"network_mode": "allowlist", "allowed_hosts": list(spec.setup.hosts)}
-        if spec.setup.hosts
-        else {"network_mode": "public"}
-    )
     env_table: dict[str, object] = {
-        **env_net,
+        **network_fields(spec.setup.hosts),
         **container_resource_fields(spec.agent.container),
         "workdir": spec.agent.workdir,
     }
