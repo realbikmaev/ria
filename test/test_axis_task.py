@@ -185,3 +185,20 @@ def test_optional_and_required_hooks() -> None:
         _ = t.build()
     with pytest.raises(NotImplementedError):
         _ = t.grade(Path("/home/agent"))
+
+
+def test_task_id_replaces_underscores_with_hyphens() -> None:
+    class schedule(axis):
+        split_k = ...
+        warp_spec = ...
+
+    class kernel_bench(task):
+        sched: schedule
+
+    assert kernel_bench(sched=schedule.split_k).id == "split-k"
+    assert kernel_bench(sched=schedule.warp_spec).id == "warp-spec"
+
+    class zero_axis_bench(task):
+        warmup: int = 1
+
+    assert zero_axis_bench().id == "zero-axis-bench"

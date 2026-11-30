@@ -69,8 +69,10 @@ class task(BaseModel):
         """Deterministic task id built from axis field values in declaration order."""
         fields = self.axis_fields()
         if not fields:
-            return type(self).__name__
-        return "-".join(str(cast(axis, getattr(self, name))) for name, _ in fields)
+            return type(self).__name__.replace("_", "-")
+        return "-".join(
+            str(cast(axis, getattr(self, name))).replace("_", "-") for name, _ in fields
+        )
 
     def bind_seed(self, seed: int) -> Self:
         """Bind a deterministic RNG seed to this task instance."""
