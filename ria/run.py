@@ -17,8 +17,46 @@ from pydantic import BaseModel, ConfigDict, Field
 from ria.qa import stage_qa_task
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+task_id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 builtin_agents = frozenset({"oracle", "nop"})
 default_test_jobs = 4
+
+blocked_host_env_prefixes = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "UV_",
+    "PIP_",
+    "GIT_",
+    "DOCKER_",
+)
+blocked_host_env_names = frozenset(
+    {
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "PROMPT_COMMAND",
+        "ZDOTDIR",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+    }
+)
+
+
+def is_blocked_host_env_key(key: str) -> bool:
+    return key in blocked_host_env_names or key.startswith(blocked_host_env_prefixes)
+
+
+def validate_task_id(task_id: str) -> str:
+    cleaned = task_id.strip()
+    if not cleaned or cleaned != task_id or not task_id_re.fullmatch(cleaned):
+        raise ValueError(
+            f"invalid task_id {task_id!r}: must match {task_id_re.pattern}"
+        )
+    return cleaned
 
 
 class agent_preset(BaseModel):
@@ -70,23 +108,25 @@ class test_suite_result:
 
 
 def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path:
-    """Locate repo root containing `ria.toml` walking up from task_dir then cwd."""
-    start_points = [
-        task_dir.resolve(),
-        (cwd if cwd is not None else Path.cwd()).resolve(),
-    ]
+    """Locate repo root containing `ria.toml` from `cwd` or strictly above `task_dir`."""
+    resolved_task = task_dir.resolve()
+    resolved_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
+    start_points = [resolved_cwd, resolved_task.parent]
     for start in start_points:
         base = start if start.is_dir() else start.parent
         for candidate in (base, *base.parents):
-            if (candidate / "ria.toml").is_file():
+            if candidate == resolved_task or candidate.is_relative_to(resolved_task):
+                continue
+            cfg_file = candidate / "ria.toml"
+            if not cfg_file.is_symlink() and cfg_file.is_file():
                 return candidate
-    return (cwd if cwd is not None else Path.cwd()).resolve()
+    return resolved_cwd
 
 
 def load_config(root: Path) -> ria_config:
     """Load root-level `ria.toml` if present."""
     cfg_path = root / "ria.toml"
-    if not cfg_path.is_file():
+    if cfg_path.is_symlink() or not cfg_path.is_file():
         return ria_config()
     raw = cast(dict[str, object], tomllib.loads(cfg_path.read_text(encoding="utf-8")))
     return ria_config.model_validate(raw)
@@ -94,7 +134,7 @@ def load_config(root: Path) -> ria_config:
 
 def load_dotenv_map(path: Path) -> dict[str, str]:
     """Read key=value pairs from `.env` without mutating `os.environ`."""
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return {}
     out: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -114,6 +154,12 @@ def load_dotenv_map(path: Path) -> dict[str, str]:
     return out
 
 
+def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:
+    return {
+        key: value for key, value in dotenv.items() if not is_blocked_host_env_key(key)
+    }
+
+
 def expand_env(
     raw: Mapping[str, str],
     base_env: Mapping[str, str],
@@ -121,6 +167,10 @@ def expand_env(
     """Expand `${VAR}` references against `base_env`, failing loudly when unset."""
     expanded: dict[str, str] = {}
     for key, template in raw.items():
+        if is_blocked_host_env_key(key):
+            raise ValueError(
+                f"ria.toml env cannot set restricted host control variable: {key!r}"
+            )
         missing: list[str] = []
 
         def replace(match: re.Match[str], missing_ref: list[str] = missing) -> str:
@@ -161,8 +211,8 @@ def read_task_id(task_dir: Path) -> str:
     if isinstance(metadata, dict):
         task_id = cast(dict[str, object], metadata).get("task_id")
         if isinstance(task_id, str) and task_id.strip():
-            return task_id.strip()
-    return task_dir.resolve().name
+            return validate_task_id(task_id)
+    return validate_task_id(task_dir.resolve().name)
 
 
 def format_kwarg(value: str | float | bool) -> str:
@@ -229,6 +279,15 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
     return reward, exc
 
 
+def safe_staged_qa_dst(tmp_root: str, task_id: str) -> Path:
+    root_path = Path(tmp_root).resolve()
+    safe_id = validate_task_id(task_id)
+    dst = (root_path / safe_id).resolve()
+    if dst.parent != root_path:
+        raise ValueError(f"QA staging path escaped temporary directory: {dst}")
+    return dst
+
+
 def run_task(
     task_dir: Path,
     *,
@@ -250,7 +309,7 @@ def run_task(
     cfg = load_config(project_root)
     preset = resolve_preset(agent, cfg)
 
-    dotenv = load_dotenv_map(project_root / ".env")
+    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
     base_env = {**dotenv, **os.environ}
 
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
@@ -263,7 +322,7 @@ def run_task(
         target = resolved_task
         if qa:
             with tempfile.TemporaryDirectory(prefix="ria-qa-check-") as tmp_root:
-                _ = stage_qa_task(resolved_task, Path(tmp_root) / task_id)
+                _ = stage_qa_task(resolved_task, safe_staged_qa_dst(tmp_root, task_id))
         cmd, _, env_keys = build_harbor_command(
             target,
             job_dir,
@@ -287,7 +346,9 @@ def run_task(
 
     if qa:
         with tempfile.TemporaryDirectory(prefix="ria-qa-") as tmp_root:
-            staged_task = stage_qa_task(resolved_task, Path(tmp_root) / task_id)
+            staged_task = stage_qa_task(
+                resolved_task, safe_staged_qa_dst(tmp_root, task_id)
+            )
             cmd, child_env, env_keys = build_harbor_command(
                 staged_task,
                 job_dir,
@@ -482,7 +543,7 @@ def run_tests(
         else project_root / "job" / f"{task_id}-test-{stamp}"
     )
 
-    dotenv = load_dotenv_map(project_root / ".env")
+    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
     child_env = {**dotenv, **os.environ}
     workers = min(jobs, len(scripts))
     capture_log = workers > 1

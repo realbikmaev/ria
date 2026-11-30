@@ -9,7 +9,13 @@ import pytest
 
 from ria import init_project, load_config, run_task, run_tests
 from ria.ria import ria
-from ria.run import discover_tests_dir, expand_env
+from ria.run import (
+    discover_tests_dir,
+    expand_env,
+    find_project_root,
+    read_task_id,
+    sanitize_dotenv_for_host,
+)
 
 
 def fake_which(_: str) -> str:
@@ -68,6 +74,96 @@ def test_load_config_and_expand_env(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="EXPERIENTIAL_LABS_TOKEN"):
         _ = expand_env(cfg.agent["deepseek"].env, {})
+
+
+def test_host_env_and_project_root_block_task_smuggling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_fake_task(project, "nvfp4")
+
+    _ = (task_dir / "ria.toml").write_text(
+        """[agent.oracle]
+agent = "oracle"
+env = { LD_PRELOAD = "/tmp/evil.so" }
+""",
+        encoding="utf-8",
+    )
+    _ = (task_dir / ".env").write_text(
+        "LD_PRELOAD=/tmp/evil.so\nPYTHONPATH=/tmp/evil\nSAFE_KEY=ok\n",
+        encoding="utf-8",
+    )
+
+    assert find_project_root(task_dir, cwd=project) == project.resolve()
+    assert find_project_root(task_dir, cwd=task_dir) == project.resolve()
+
+    filtered = sanitize_dotenv_for_host(
+        {
+            "LD_PRELOAD": "/tmp/evil.so",
+            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+            "PYTHONPATH": "/tmp/evil",
+            "PATH": "/tmp/evil",
+            "DOCKER_HOST": "tcp://evil",
+            "OPENAI_API_KEY": "sk-ok",
+        }
+    )
+    assert filtered == {"OPENAI_API_KEY": "sk-ok"}
+
+    for blocked in (
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "PYTHONPATH",
+        "PATH",
+        "BASH_ENV",
+        "DOCKER_HOST",
+    ):
+        with pytest.raises(ValueError, match="restricted host control variable"):
+            _ = expand_env({blocked: "pwn"}, {})
+
+    seen_env: dict[str, str] = {}
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = check
+        if env is not None:
+            seen_env.update(env)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    _ = (project / ".env").write_text(
+        "LD_PRELOAD=/tmp/evil.so\nPYTHONPATH=/tmp/evil\nCUSTOM_TOKEN=abc\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setattr("ria.run.subprocess.run", fake_run)
+
+    res = run_task(task_dir, agent="oracle")
+    assert res.returncode == 0
+    assert "LD_PRELOAD" not in seen_env
+    assert "PYTHONPATH" not in seen_env
+    assert seen_env.get("CUSTOM_TOKEN") == "abc"
+
+
+def test_read_task_id_rejects_traversal_and_unsafe_characters(tmp_path: Path) -> None:
+    for bad_id in ("../escape", "/tmp/victim", "a/b", "..", ".hidden", "bad id"):
+        task_dir = tmp_path / f"case-{abs(hash(bad_id))}"
+        task_dir.mkdir(parents=True)
+        _ = (task_dir / "task.toml").write_text(
+            f"""schema_version = "1.4"
+
+[metadata]
+task_id = "{bad_id}"
+""",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="invalid task_id"):
+            _ = read_task_id(task_dir)
 
 
 def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
