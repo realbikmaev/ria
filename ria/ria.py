@@ -4,13 +4,25 @@ from typing import Annotated
 from cyclopts import App, Parameter
 
 from ria.codegen import build_tasks
+from ria.init import init_project
 from ria.runtime import run_grade, run_setup
 from ria.task import phase
 
 ria = App(name="ria")
 
 
-@ria.command(name="build", sort_key=1)
+@ria.command(name="init", sort_key=1)
+def cmd_init(
+    name: str,
+    *,
+    into: Path | None = None,
+) -> None:
+    """Scaffold a new flat ria task project."""
+    root = init_project(name, into=into)
+    print(f"initialized {root}")
+
+
+@ria.command(name="build", sort_key=2)
 def cmd_build(
     target: str,
     *,
@@ -43,7 +55,7 @@ def cmd_build(
             print(f"  {path}")
 
 
-@ria.command(name="setup", sort_key=2)
+@ria.command(name="setup", sort_key=3)
 def cmd_setup(
     *,
     phase: phase,
@@ -54,7 +66,7 @@ def cmd_setup(
     _ = run_setup(phase, task, config)
 
 
-@ria.command(name="grade", sort_key=3)
+@ria.command(name="grade", sort_key=4)
 def cmd_grade(
     *,
     task: str,

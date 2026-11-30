@@ -156,5 +156,5 @@ def test_duplicate_ids_after_prune_fail_loudly() -> None:
         def prune(cls, tasks: list[Self]) -> list[Self]:
             return [*tasks, *tasks]
 
-    with pytest.raises(ValueError, match="duplicate task id 'dup_prune' after"):
+    with pytest.raises(ValueError, match="duplicate task id 'dup-prune' after"):
         _ = dup_prune.generate()

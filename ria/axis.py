@@ -2,13 +2,13 @@ import re
 from enum import Enum, EnumType
 from typing import TYPE_CHECKING, override
 
-slug_re = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+slug_re = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
 
 
 def validate_slug(value: str, *, owner: str, member: str) -> str:
-    if ".." in value or not slug_re.match(value):
+    if not slug_re.match(value):
         raise ValueError(
-            f"""invalid axis value {value!r} on {owner}.{member}: must match {slug_re.pattern} and not contain '..'"""
+            f"""invalid axis value {value!r} on {owner}.{member}: must match {slug_re.pattern}"""
         )
     return value
 
