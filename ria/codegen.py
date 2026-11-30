@@ -604,6 +604,12 @@ def build_task(
         setup_env=spec.setup.env,
         include_tests=False,
     )
+    qa_text = item.qa()
+    if qa_text is not None and qa_text.strip():
+        qa_notes_path = env_dir / "ria" / "qa_notes.txt"
+        qa_notes_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = qa_notes_path.write_text(qa_text.strip() + "\n", encoding="utf-8")
+
     if spec.sidecar is not None:
         _ = (env_dir / "docker-compose.yaml").write_text(
             render_compose(spec.sidecar),
