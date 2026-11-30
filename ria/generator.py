@@ -1,9 +1,10 @@
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import product
-from typing import ClassVar, Protocol, Self, cast
+from typing import Protocol, Self, cast
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import ValidationError
 
 from ria.axis import axis
 
@@ -39,10 +40,9 @@ def clean_error(err: ValidationError) -> str:
     return "; ".join(reasons)
 
 
-class generator[T](BaseModel):
+@dataclass(frozen=True)
+class generator[T]:
     """Result of enumerating, validating, and pruning a task template."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
     template: str
     total: int
