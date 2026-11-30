@@ -1,0 +1,168 @@
+import json
+from pathlib import Path
+from typing import Self, cast
+
+import pytest
+from pydantic import ValidationError, computed_field, model_validator
+
+from ria import axis, phase, task
+
+
+class op(axis):
+    mha = ...
+    gqa = ...
+    mqa = ...
+
+
+class dtype(axis):
+    nvfp4 = ...
+    fp8 = ...
+    bf16 = ...
+
+
+class shape(axis):
+    s1k = "1k"
+    s8k = "8k"
+    s32k = "32k"
+
+
+class sdpa(task):
+    op: op
+    dtype: dtype
+    shape: shape
+    seed: int = 0
+
+    @computed_field
+    @property
+    def atol(self) -> float:
+        match self.dtype:
+            case dtype.nvfp4:
+                return 5e-2
+            case dtype.fp8:
+                return 2e-2
+            case dtype.bf16:
+                return 1e-3
+
+    @model_validator(mode="after")
+    def reject_low_precision_32k(self) -> Self:
+        if self.dtype in (dtype.nvfp4, dtype.fp8) and self.shape is shape.s32k:
+            raise ValueError("nvfp4 and fp8 stop at 8k")
+        return self
+
+
+class smoke(task):
+    seed: int = 7
+
+
+def test_axis_ellipsis_members_and_str_values() -> None:
+    assert list(op) == [op.mha, op.gqa, op.mqa]
+    assert list(dtype) == [dtype.nvfp4, dtype.fp8, dtype.bf16]
+    assert str(op.gqa) == "gqa"
+    assert str(dtype.nvfp4) == "nvfp4"
+    assert str(shape.s8k) == "8k"
+    assert list(phase) == [phase.agent, phase.verifier]
+    assert str(phase.agent) == "agent"
+    assert str(phase.verifier) == "verifier"
+
+
+def test_axis_exhaustive_match() -> None:
+    def bits(d: dtype) -> int:
+        match d:
+            case dtype.nvfp4:
+                return 4
+            case dtype.fp8:
+                return 8
+            case dtype.bf16:
+                return 16
+
+    assert bits(dtype.nvfp4) == 4
+
+
+def test_axis_rejects_invalid_slug_and_non_str() -> None:
+    with pytest.raises(ValueError, match="invalid axis value"):
+
+        class bad_dots(axis):
+            bad = "a..b"
+
+        _ = bad_dots
+
+    with pytest.raises(ValueError, match="invalid axis value"):
+
+        class bad_slash(axis):
+            bad = "a/b"
+
+        _ = bad_slash
+
+    with pytest.raises(TypeError, match="must be `...` or str"):
+
+        class bad_int(axis):
+            bad = 123
+
+        _ = bad_int
+
+
+def test_task_axis_fields_and_declaration_order_id() -> None:
+    assert sdpa.axis_fields() == [
+        ("op", op),
+        ("dtype", dtype),
+        ("shape", shape),
+    ]
+    t = sdpa(op=op.gqa, dtype=dtype.nvfp4, shape=shape.s8k)
+    assert t.id == "gqa-nvfp4-8k"
+    assert t.atol == 5e-2
+
+
+def test_zero_axis_task_id_uses_class_name() -> None:
+    assert smoke.axis_fields() == []
+    assert smoke().id == "smoke"
+
+
+def test_task_validator_refuses_ngmi_and_forbids_extra() -> None:
+    with pytest.raises(ValidationError, match="nvfp4 and fp8 stop at 8k"):
+        _ = sdpa(op=op.mha, dtype=dtype.nvfp4, shape=shape.s32k)
+
+    with pytest.raises(ValidationError):
+        _ = sdpa.model_validate(
+            {
+                "op": "mha",
+                "dtype": "bf16",
+                "shape": "8k",
+                "unknown": 1,
+            }
+        )
+
+
+def test_task_config_json_round_trip_excludes_computed_fields(tmp_path: Path) -> None:
+    t = sdpa(op=op.mqa, dtype=dtype.fp8, shape=shape.s1k, seed=42)
+    raw = t.dump_config()
+    parsed = cast(dict[str, object], json.loads(raw))
+    assert parsed == {
+        "op": "mqa",
+        "dtype": "fp8",
+        "shape": "1k",
+        "seed": 42,
+    }
+
+    cfg_path = tmp_path / f"{t.id}.json"
+    _ = cfg_path.write_text(raw, encoding="utf-8")
+
+    restored_from_str = sdpa.load_config(raw)
+    restored_from_path = sdpa.load_config(cfg_path)
+    assert restored_from_str == t
+    assert restored_from_path == t
+    assert restored_from_path.atol == 2e-2
+
+
+def test_optional_and_required_hooks() -> None:
+    t = sdpa(op=op.mha, dtype=dtype.bf16, shape=shape.s8k)
+    assert t.hints() is None
+    assert t.qa() is None
+    assert t.setup(phase.agent, Path("/home/agent")) is None
+    assert sdpa.prune([t]) == [t]
+
+    with pytest.raises(NotImplementedError):
+        _ = t.instruction()
+    with pytest.raises(NotImplementedError):
+        _ = t.build()
+    with pytest.raises(NotImplementedError):
+        _ = t.grade(Path("/home/agent"))
