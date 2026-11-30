@@ -9,10 +9,11 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import ClassVar, cast
+from typing import cast
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 from ria.container import container
 from ria.generator import generator
@@ -23,10 +24,9 @@ from ria.toml import dump_toml, dump_yaml
 uv_image = "ghcr.io/astral-sh/uv:0.12.1"
 
 
-class build_result(BaseModel):
+@dataclass(frozen=True)
+class build_result:
     """Summary returned by `build_tasks`."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
 
     gen: generator[task]
     written: list[Path]
@@ -440,8 +440,13 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
 
     setup_cmd = f"ria setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
 
+    env_net: dict[str, object] = (
+        {"network_mode": "allowlist", "allowed_hosts": list(spec.setup.hosts)}
+        if spec.setup.hosts
+        else {"network_mode": "public"}
+    )
     env_table: dict[str, object] = {
-        **network_fields(spec.setup.hosts),
+        **env_net,
         **container_resource_fields(spec.agent.container),
         "workdir": spec.agent.workdir,
     }
