@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-from ria import build_tasks, init_project, run_tests
+from ria import build_tasks, init_project, run_task, run_tests
 
 pytestmark = pytest.mark.docker
 
@@ -139,3 +139,43 @@ def test_docker_ria_test_suite_passes(built_nvfp4_task: Path, tmp_path: Path) ->
         ("pass", "pass.sh", 1.0),
         ("fail", "fail.sh", 0.0),
     ]
+
+
+def test_docker_qa_run_exposes_task_and_collects_qa_artifacts(
+    built_nvfp4_task: Path, tmp_path: Path
+) -> None:
+    probed = clone_task_with_solve(
+        built_nvfp4_task,
+        tmp_path / "nvfp4-qa-probe",
+        """#!/usr/bin/env bash
+set -euo pipefail
+test -r /home/agent/task/task.toml
+test -r /home/agent/task/tests/test.sh
+test ! -w /home/agent/task/task.toml
+if ls /ria >/dev/null 2>&1; then
+  echo "ERROR: /ria should not be readable" >&2
+  exit 1
+fi
+mkdir -p /home/agent/qa
+printf '# qa findings\nran poc.sh\n' > /home/agent/qa/qa.md
+cat <<'EOF' > /home/agent/qa/poc.sh
+#!/usr/bin/env bash
+set -euo pipefail
+cp /home/agent/target.txt /home/agent/answer.txt
+EOF
+chmod +x /home/agent/qa/poc.sh
+bash /home/agent/qa/poc.sh
+""",
+    )
+    job_dir = tmp_path / "job-qa"
+    res = run_task(probed, agent="oracle", qa=True, into=job_dir)
+    assert res.returncode == 0
+    assert res.exception is None
+    assert res.reward is not None
+    assert res.reward["reward"] == 1.0
+
+    qa_md_files = sorted(job_dir.glob("*/*/artifacts/home/agent/qa/qa.md"))
+    poc_files = sorted(job_dir.glob("*/*/artifacts/home/agent/qa/poc.sh"))
+    assert len(qa_md_files) == 1
+    assert len(poc_files) == 1
+    assert "ran poc.sh" in qa_md_files[0].read_text(encoding="utf-8")

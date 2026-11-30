@@ -5,6 +5,7 @@ from ria.dataset import dataset
 from ria.generator import generator
 from ria.harbor import harbor, setup_config, stage, submission
 from ria.init import init_project
+from ria.qa import render_qa_instruction, stage_qa_task
 from ria.run import (
     agent_preset,
     load_config,
@@ -33,6 +34,7 @@ __all__ = [
     "init_project",
     "load_config",
     "phase",
+    "render_qa_instruction",
     "ria_config",
     "run_grade",
     "run_result",
@@ -41,6 +43,7 @@ __all__ = [
     "run_tests",
     "setup_config",
     "stage",
+    "stage_qa_task",
     "submission",
     "task",
     "test_case_result",
