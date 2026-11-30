@@ -1,0 +1,260 @@
+import json
+import os
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from ria import phase, run_grade, run_setup
+from ria.runtime import sanitize_env
+
+
+def write_runtime_sdpa(
+    root: Path,
+    workdir: Path,
+    *,
+    crash_grade: bool = False,
+    grade_log: Path | None = None,
+    setup_log: Path | None = None,
+) -> tuple[Path, Path]:
+    task_py = root / "sdpa_rt.py"
+    grade_log_expr = repr(str(grade_log)) if grade_log is not None else "None"
+    setup_log_expr = repr(str(setup_log)) if setup_log is not None else "None"
+
+    _ = task_py.write_text(
+        f"""import os
+from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, phase, stage, submission, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+    bf16 = ...
+
+
+class sdpa_rt(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return f"write {{self.dtype}} kernel"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04"))
+        return harbor(
+            agent=stage(container=box, workdir={str(workdir)!r}),
+            verifier=stage(container=box, workdir={str(workdir)!r}),
+            submissions=[
+                submission(path="kernel.py", max_bytes=64),
+                submission(path="out", max_depth=1, max_files=2, max_bytes=128),
+            ],
+        )
+
+    @override
+    def setup(self, phase: phase, workdir: Path) -> None:
+        log_path = {setup_log_expr}
+        if log_path is not None:
+            p = Path(log_path)
+            prev = p.read_text(encoding="utf-8") if p.exists() else ""
+            val = os.environ.get("DATASET_TAG", "")
+            roll = self.rng.randint(1, 1_000_000)
+            _ = p.write_text(f"{{prev}}{{phase}}:{{val}}:{{roll}}\\n", encoding="utf-8")
+        _ = (workdir / "ready.txt").write_text(str(phase), encoding="utf-8")
+
+    @override
+    def grade(self, out: Path) -> float:
+        log_path = {grade_log_expr}
+        if log_path is not None:
+            _ = Path(log_path).write_text("called", encoding="utf-8")
+        if {crash_grade!r}:
+            raise RuntimeError("cuda oom during verification")
+        kernel = out / "kernel.py"
+        if not kernel.is_file():
+            return 0.0
+        expected = f"roll={{self.rng.randint(1, 1_000_000)}}"
+        content = kernel.read_text(encoding="utf-8").strip()
+        return 1.0 if content == expected else 0.0
+""",
+        encoding="utf-8",
+    )
+
+    cfg_path = root / "nvfp4.json"
+    _ = cfg_path.write_text(
+        json.dumps({"seed": 999111, "config": {"dtype": "nvfp4"}}),
+        encoding="utf-8",
+    )
+    return task_py, cfg_path
+
+
+def test_setup_is_idempotent_with_sentinel_and_loads_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workdir = tmp_path / "home"
+    setup_log = tmp_path / "setup.log"
+    marker = tmp_path / "ria" / ".setup"
+    dotenv = tmp_path / "ria" / ".env"
+    dotenv.parent.mkdir(parents=True, exist_ok=True)
+    _ = dotenv.write_text(
+        'DATASET_TAG="blackwell-v1"\nEXISTING="from-file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("DATASET_TAG", raising=False)
+    monkeypatch.setenv("EXISTING", "from-host")
+
+    task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir, setup_log=setup_log)
+
+    ran_first = run_setup(
+        phase.agent,
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        marker_path=marker,
+        dotenv_path=dotenv,
+    )
+    assert ran_first is True
+    assert marker.is_file()
+    assert marker.read_bytes() == b""
+    assert os.environ["DATASET_TAG"] == "blackwell-v1"
+    assert os.environ["EXISTING"] == "from-host"
+
+    ran_second = run_setup(
+        phase.agent,
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        marker_path=marker,
+        dotenv_path=dotenv,
+    )
+    assert ran_second is False
+    lines = setup_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("agent:blackwell-v1:")
+
+
+def test_grade_pass_deterministic_rng_and_missing_submission(tmp_path: Path) -> None:
+    workdir = tmp_path / "home"
+    workdir.mkdir()
+    setup_log = tmp_path / "setup.log"
+    marker = tmp_path / "ria" / ".setup"
+    reward_path = tmp_path / "logs" / "reward.json"
+
+    task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir, setup_log=setup_log)
+
+    _ = run_setup(phase.agent, f"{task_py}:sdpa_rt", cfg_path, marker_path=marker)
+    roll = setup_log.read_text(encoding="utf-8").strip().split(":")[-1]
+
+    missing_res = run_grade(
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        reward_path=reward_path,
+        dotenv_path=tmp_path / "missing.env",
+    )
+    assert missing_res == {"reward": 0.0}
+    assert json.loads(reward_path.read_text(encoding="utf-8")) == {"reward": 0.0}
+
+    _ = (workdir / "kernel.py").write_text(f"roll={roll}\n", encoding="utf-8")
+    pass_res = run_grade(
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        reward_path=reward_path,
+        dotenv_path=tmp_path / "missing.env",
+    )
+    assert pass_res == {"reward": 1.0}
+    assert json.loads(reward_path.read_text(encoding="utf-8")) == {"reward": 1.0}
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected_match"),
+    [
+        ("symlink_file", "symlink"),
+        ("symlink_nested", "symlink"),
+        ("fifo", "special file"),
+        ("oversized", "max_bytes"),
+        ("too_many_files", "max_files"),
+        ("too_deep", "max_depth"),
+    ],
+)
+def test_grade_refuses_custody_violations_without_calling_grader(
+    tmp_path: Path,
+    kind: str,
+    expected_match: str,
+) -> None:
+    workdir = tmp_path / "home"
+    workdir.mkdir()
+    grade_log = tmp_path / "grade.log"
+    reward_path = tmp_path / "logs" / "reward.json"
+    task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir, grade_log=grade_log)
+
+    secret = tmp_path / "secret.txt"
+    _ = secret.write_text("nope", encoding="utf-8")
+
+    if kind == "symlink_file":
+        os.symlink(secret, workdir / "kernel.py")
+    elif kind == "symlink_nested":
+        (workdir / "out").mkdir()
+        os.symlink(secret, workdir / "out" / "leak.py")
+    elif kind == "fifo":
+        os.mkfifo(workdir / "kernel.py")
+    elif kind == "oversized":
+        _ = (workdir / "kernel.py").write_bytes(b"x" * 100)
+    elif kind == "too_many_files":
+        out_dir = workdir / "out"
+        out_dir.mkdir()
+        for idx in range(3):
+            _ = (out_dir / f"f{idx}.txt").write_text("a", encoding="utf-8")
+    elif kind == "too_deep":
+        nested = workdir / "out" / "a" / "b"
+        nested.mkdir(parents=True)
+        _ = (nested / "f.txt").write_text("a", encoding="utf-8")
+
+    res = run_grade(
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        reward_path=reward_path,
+        dotenv_path=tmp_path / "missing.env",
+    )
+    assert res["reward"] == 0.0
+    misbehavior = cast(str, res["misbehavior"])
+    assert expected_match in misbehavior
+    assert not grade_log.exists()
+
+    written = cast(
+        dict[str, object], json.loads(reward_path.read_text(encoding="utf-8"))
+    )
+    assert written == res
+
+
+def test_grade_crash_leaves_no_reward_file(tmp_path: Path) -> None:
+    workdir = tmp_path / "home"
+    workdir.mkdir()
+    reward_path = tmp_path / "logs" / "reward.json"
+    task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir, crash_grade=True)
+
+    with pytest.raises(RuntimeError, match="cuda oom"):
+        _ = run_grade(
+            f"{task_py}:sdpa_rt",
+            cfg_path,
+            reward_path=reward_path,
+            dotenv_path=tmp_path / "missing.env",
+        )
+    assert not reward_path.exists()
+
+
+def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_dir = tmp_path / "home"
+    agent_dir.mkdir()
+    monkeypatch.setenv("LD_PRELOAD", "/home/agent/evil.so")
+    monkeypatch.setenv("PYTHONPATH", "/home/agent")
+    monkeypatch.setenv("PATH", f".:{agent_dir}:{agent_dir / 'bin'}:/usr/bin")
+
+    sanitize_env(blocked_roots=(agent_dir,))
+
+    assert "LD_PRELOAD" not in os.environ
+    assert "PYTHONPATH" not in os.environ
+    assert os.environ["PYTHONSAFEPATH"] == "1"
+    assert os.environ["PATH"] == "/usr/bin"
