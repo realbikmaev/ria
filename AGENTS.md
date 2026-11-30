@@ -1,23 +1,72 @@
 # ria
 
-opinionated, hardened typed Python package for generating vanilla Harbor (`0.27.0`) RL task directories (`tasks/<id>/`).
+`ria` is a typed Python compiler that turns a declarative `task` family, defined over axes of variation, into hardened standard Harbor (`0.27.0`) RL task directories (`tasks/<id>/`).
+
+## architecture
+
+Everything in `ria/` falls into four layers: authoring models, grid expansion and codegen, container runtime, and host CLI workflows.
+
+Authoring API (re-exported from `ria/__init__.py`):
+
+- `ria/axis.py`: `axis`, a `StrEnum` base where `member = ...` uses the member name as its slug and rejects invalid Harbor task-id characters.
+- `ria/dataset.py`: `dataset(repo, revision)`, a pinned Hugging Face reference that rejects floating refs (`main`, `master`).
+- `ria/container.py`: `image` fluent Dockerfile builder (`from_base`, `apt`, `uv`, `run`, `env`, `copy`) and `container` hardware/resource spec (`cpus`, `memory_mb`, `gpus`, `gpu_types`, `storage_mb`, `venv`).
+- `ria/harbor.py`: `harbor`, `stage` (`agent`, `verifier`), `setup_config` (setup-time allowed hosts and `.env` secrets), and `submission` custody limits (bytes, file count, depth).
+- `ria/task.py`: `task` base Pydantic model (`instruction`, `hints`, `qa`, `build`, `setup`, `grade`, `rng`, `workdir`) and `phase` runtime enum (`phase.agent`, `phase.verifier`).
+
+Expansion and codegen:
+
+- `ria/generator.py`: cartesian expansion across declared `axis` fields in declaration order, filtering invalid combinations via Pydantic validators or pruners and recording rejection counts.
+- `ria/codegen.py`: loads a target `task` file or `module:class`, copies `ria` and the task package into the build context, writes `Dockerfile`, `task.toml`, `instruction.md`, `tests/test.sh`, optional sidecar `docker-compose.yaml` and `solution/solve.sh`, applies `--set` overrides, and runs `harbor lint`.
+- `ria/toml.py`: zero-dependency TOML and YAML serializers used by `codegen.py`.
+
+Container runtime (executes inside generated Docker/Modal containers):
+
+- `ria/runtime.py`: `run_setup` runs as root from the container healthcheck (`phase.agent`) before the agent boots and from `tests/test.sh` (`phase.verifier`) before grading. `run_grade` loads root-only `/ria/.env`, strips `LD_*` and `PYTHON*` env vars, sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, drops non-root or world-writable `PATH` entries, copies declared `submissions` into an isolated root-owned staging directory (rejecting symlinks, hardlinks, FIFOs, device files, or oversized trees with `{"reward": 0.0, "misbehavior": 1.0}` in `/logs/verifier/reward.json` and the reason in `/logs/verifier/misbehavior.txt`), runs `task.grade(out)`, and writes `reward.json` last by atomic rename.
+
+Host CLI and workflows:
+
+- `ria/ria.py`: Cyclopts CLI in lifecycle order (`init`, `build`, `run`, `test`, `setup`, `grade`).
+- `ria/init.py`: scaffolds a flat task project (`<pkg>/task.py`, `<pkg>/test/{pass,fail}/`, `ria.toml`, `pyproject.toml`, `.gitignore`).
+- `ria/run.py`: parses `ria.toml` presets and `.env` (`${VAR}` expansion), wraps `harbor run` (Docker, Modal, etc.) into `./job/<id>-<timestamp>/`, and runs `ria test` concurrently across `test/{pass,fail}/*.sh` via `harbor run -a oracle` (`-j`, default `4`; `pass/` must score `1.0` and `fail/` must score `0.0` with zero trial exceptions).
+- `ria/qa.py`: stages a white-box `--qa` copy of a built task with `/ria/.env` secrets stripped, mounts it read-only at `/home/agent/task/`, injects `task.qa()` notes into the prompt, and collects `/home/agent/qa/` into `./job/`.
+
+Repo checks and tests:
+
+- `ria/slop.py`: AST, token, and `pyproject.toml` convention linter (`uv run python -m ria.slop`), wired into `just tidy`.
+- `test/`: unit tests (`test_*.py`) plus live Docker and Harbor e2e tests (`test_docker_e2e.py`, marked `docker`) exercising `test/pass/pass.sh` and 11 exploit probes in `test/fail/*.sh`.
+
+## writing environments
+
+An RL environment comes down to three parts: instructions, the container environment (image, packages, files, datasets, and hardware), and grading. `task.py` is the review surface for external contributors and reviewers. Reading `task.py` alone should give a complete whiteboard model of the task family and how it grades.
+
+Keep `def grade(self, out: Path) -> float` around 10 to 20 lines. Trivial graders can stay inline; once grading has real mechanics, move the implementation details into a sibling `grade.py` module and import several descriptive `snake_case` verb-phrase functions into `task.py`. Never hide the grader behind a single opaque `return grade(out)` wrapper. Compose the top-level flow in story or Elm-style pipeline form (as documented in `~/yaitso/AGENTS.md` and the `code-style` skill) so every guard, anti-hack check, edge case, and scoring transition reads like executable pseudocode.
 
 ## conventions
 
-- **minimalism / yagni**: only add fields, abstractions, and knobs immediately needed. no speculative flags or plumbing.
-- **naming**:
-  - lowercase names everywhere; no leading-underscore private-prefix theater (only where framework-mandated, e.g. Pydantic `PrivateAttr`), no `SCREAMING_CAPS` constants.
-  - singular names for maintainer-facing internals (`test/`, `budget.py`, `sidecar`, `job/`); vanilla Harbor plurals for customer-facing output (`tasks/`, `tests/`, `solution/`, `task.toml`, `instruction.md`).
-  - `phase` = runtime enum (`phase.agent`, `phase.verifier`); `stage` = Harbor config model (`agent=stage(...)`, `verifier=stage(...)`).
-- **formatting & aesthetics**:
-  - triple-quoted multiline strings only — never paren-concatenated multiline strings.
-  - best-effort downward length-sorted fields and parameters so models scan cleanly — keep logically related fields colocated (no dogmatic scattering).
-  - methods on classes and CLI commands follow logical execution/lifecycle order (e.g. `init` → `build` → `run` → `test` → `setup` → `grade`).
-- **dependencies**:
-  - `ria` itself must have zero `harbor` or `modal` dependencies in `pyproject.toml` so container installs stay small.
-  - add dependencies only via `uv add <pkg>` (never hand-edit dependencies in `pyproject.toml`).
-- **tests**:
-  - use Blackwell SDPA kernel examples (`nvfp4`/`fp8`/`bf16`, `mha`/`gqa`/`mqa`, `1k`/`8k`/`32k`), never SP.
-- **workflow**:
-  - roadmap lives in local `PLAN.md` (gitignored, never `TODO.md`).
-  - `just tidy` (`ruff format`, `ruff check`, `ty check`, `basedpyright`, `pytest`) must pass 100% before every commit.
+Minimalism and YAGNI: only add fields and knobs needed right now. Do not add speculative flags or plumbing.
+
+Code style:
+
+- Write story-shaped or pipelined orchestration code with descriptive `snake_case` verb phrases; keep terse names for leaf functions only.
+- Write no agent code comments; rename or restructure until the code explains itself.
+- Use lowercase names everywhere (classes, functions, variables, module constants). No leading-underscore private names except where a framework requires them (Pydantic `PrivateAttr`), no `SCREAMING_CAPS`, no `# type: ignore` or `# noqa` comments, and no `from __future__ import ...`. All of these are checked by `ria.slop`.
+- Use singular names for maintainer-facing internals (`test/`, `job/`, `sidecar`) and standard Harbor plurals for generated output (`tasks/`, `tests/`, `solution/`, `task.toml`, `instruction.md`).
+- Keep `phase` (`phase.agent`, `phase.verifier`) distinct from `stage` (`agent=stage(...)`, `verifier=stage(...)`).
+- Use triple-quoted multiline strings only, never adjacent implicit string concatenation or `+` on string literals (checked by `ria.slop`).
+- Sort fields and parameters roughly shortest-to-longest while keeping logically related fields together.
+- Order class methods and CLI commands by lifecycle (`init`, `build`, `run`, `test`, `setup`, `grade`).
+
+Dependencies and tests:
+
+- `ria` itself must have zero `harbor` or `modal` dependencies in `pyproject.toml` so container installs stay small (checked by `ria.slop`).
+- Add dependencies only with `uv add <pkg>`, never by editing `pyproject.toml` by hand.
+- Use Blackwell SDPA kernel examples (`nvfp4`/`fp8`/`bf16`, `mha`/`gqa`/`mqa`, `1k`/`8k`/`32k`) in tests and docs, never SP (checked by `ria.slop`).
+
+## workflow
+
+- `just tidy`: runs `ruff format`, `ruff check --fix`, `ria.slop`, `ty check`, `basedpyright`, and unit `pytest`. Must pass 100% before every commit.
+- `just e2e`: runs live Docker and Harbor integration tests (`uv run pytest -m docker -v`).
+- `just install`: editable-installs `ria` via `uv tool`.
+- Keep the local roadmap in gitignored `PLAN.md`, never `TODO.md` (checked by `ria.slop`).
+- Harbor `0.27.0` requires every value in `/logs/verifier/reward.json` to be a finite number; never write string fields into `reward.json` (write human-readable reasons to `/logs/verifier/misbehavior.txt` and stderr instead).

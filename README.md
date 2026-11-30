@@ -2,7 +2,9 @@
 
 `ria` compiles a declarative Python task family, defined over axes of variation, into standard Harbor RL task directories (`tasks/<id>/`).
 
-Harbor stores each task as its own directory of disconnected files (`Dockerfile`, `task.toml`, `instruction.md`, `tests/test.sh`), a layout built for authoring tasks by hand. RL environments at scale are driven by axes of variation: you start from a base problem, expand it across typed axes into dozens or hundreds of tasks, and prune combinations that make no sense. Without a compiler, every environment ends up rewriting the same generator, setup, and hardening code. `ria` keeps the whole environment in one file (axes, validity rules, prompt, setup, and grader) and generates the Harbor tasks and shared plumbing from it.
+Harbor stores each task as its own directory of disconnected files (`Dockerfile`, `task.toml`, `instruction.md`, `tests/test.sh`), a layout built for authoring tasks by hand. RL environments at scale are driven by axes of variation: you start from a base problem, expand it across typed axes into dozens or hundreds of tasks, and prune combinations that make no sense. Without a compiler, every environment ends up rewriting the same generator, setup, and hardening code.
+
+An RL environment comes down to three things: instructions, the container environment (image, packages, files, datasets, and hardware), and the grader. `ria` keeps the whole environment spec in one `task.py` file and generates the Harbor directories and shared plumbing from it.
 
 ```bash
 uv tool install harbor
@@ -27,6 +29,14 @@ from ria import (
     setup_config,
     stage,
     task,
+)
+from sdpa.grade import (
+    benchmark_kernel_against_cublas_baseline,
+    compile_kernel_in_isolated_subprocess,
+    load_heldout_sdpa_reference_cases,
+    reject_kernel_if_calling_torch_sdpa_or_flash_attn,
+    stage_public_sdpa_benchmarks_into_workdir,
+    verify_numerical_accuracy_within_dtype_tolerance,
 )
 
 
@@ -88,16 +98,26 @@ class sdpa(task):
     @override
     def setup(self, phase: phase, workdir: Path) -> None:
         if phase is phase.agent:
-            # pull pinned HF inputs from self.data into workdir
-            ...
+            stage_public_sdpa_benchmarks_into_workdir(
+                self.data, workdir, self.dtype, self.layout, self.seq
+            )
 
     @override
     def grade(self, out: Path) -> float:
-        # `out` contains staged copies of declared submissions (`kernel.py`)
-        ...
+        kernel = compile_kernel_in_isolated_subprocess(out / "kernel.py")
+        if reject_kernel_if_calling_torch_sdpa_or_flash_attn(kernel):
+            return 0.0
+        cases = load_heldout_sdpa_reference_cases(
+            self.data, self.dtype, self.layout, self.seq
+        )
+        if not verify_numerical_accuracy_within_dtype_tolerance(kernel, cases, self.dtype):
+            return 0.0
+        return benchmark_kernel_against_cublas_baseline(kernel, cases)
 ```
 
 `ria build` expands `sdpa` across its `axis` fields into 24 Harbor directories (`tasks/nvfp4-mha-1k/`, etc.; 3×3×3 minus the three `nvfp4` + `32k` cells rejected by `check_grid`), so scaling any axis is adding one enum member.
+
+Treat `task.py` as the review surface for the whole environment. Keep `grade()` short (roughly 10 to 20 lines) and push low-level mechanics into a sibling module like `grade.py`, without hiding the grading logic behind a single `return grade(out)` call. Import descriptive `snake_case` verb-phrase functions and compose them in story or pipeline style so every guard, anti-hack check, and scoring step is visible right in `task.py`. A reviewer who reads only `task.py` should walk away with a whiteboard-level model of how the environment works and how solutions are scored.
 
 ```bash
 ria init sdpa                             # scaffold task, tests, and ria.toml
