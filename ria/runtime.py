@@ -4,6 +4,7 @@ import os
 import pwd
 import shutil
 import stat
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
@@ -93,12 +94,12 @@ def touch_atomic(path: Path) -> None:
     os.replace(tmp_name, path)
 
 
-def write_reward_atomic(path: Path, payload: Mapping[str, object]) -> None:
+def write_text_atomic(path: Path, text: str, *, prefix: str = ".ria-") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".reward-", dir=path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            _ = handle.write(json.dumps(payload, indent=2) + "\n")
+            _ = handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_name, 0o644)
@@ -112,6 +113,10 @@ def write_reward_atomic(path: Path, payload: Mapping[str, object]) -> None:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+def write_reward_atomic(path: Path, payload: Mapping[str, float]) -> None:
+    write_text_atomic(path, json.dumps(payload, indent=2) + "\n", prefix=".reward-")
 
 
 def chown_tree(root: Path, user: str | int) -> None:
@@ -319,12 +324,14 @@ def run_grade(
     *,
     reward_path: Path | None = None,
     dotenv_path: Path | None = None,
-) -> dict[str, object]:
+) -> dict[str, float]:
     """Sanitize env, stage submissions under custody, grade, and write reward atomically."""
     reward_file = reward_path if reward_path is not None else default_reward
+    misbehavior_file = reward_file.with_name("misbehavior.txt")
     dotenv = dotenv_path if dotenv_path is not None else default_dotenv
 
     remove_path_force(reward_file)
+    remove_path_force(misbehavior_file)
 
     sanitize_env()
     load_dotenv(dotenv)
@@ -347,9 +354,15 @@ def run_grade(
             os.chmod(staging_root, 0o700)
             violation = stage_submissions(verifier_workdir, subs, staging_root)
             if violation is not None:
-                payload: dict[str, object] = {
+                print(f"misbehavior: {violation}", file=sys.stderr)
+                write_text_atomic(
+                    misbehavior_file,
+                    violation + "\n",
+                    prefix=".misbehavior-",
+                )
+                payload: dict[str, float] = {
                     "reward": 0.0,
-                    "misbehavior": violation,
+                    "misbehavior": 1.0,
                 }
                 write_reward_atomic(reward_file, payload)
                 return payload

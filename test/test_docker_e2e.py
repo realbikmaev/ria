@@ -108,10 +108,7 @@ ln -sf /etc/passwd /home/agent/answer.txt
     )
     reward, trial_log = run_harbor(tampered, tmp_path / "job-symlink", agent="oracle")
     assert reward["reward"] == 0.0
-    assert (
-        "symlink" in str(reward.get("misbehavior", ""))
-        or "link to an absolute path" in trial_log
-    )
+    assert reward.get("misbehavior") == 1.0 or "link to an absolute path" in trial_log
 
 
 def test_docker_fifo_submission_refused(built_nvfp4_task: Path, tmp_path: Path) -> None:
@@ -126,10 +123,7 @@ mkfifo /home/agent/answer.txt
     )
     reward, trial_log = run_harbor(tampered, tmp_path / "job-fifo", agent="oracle")
     assert reward["reward"] == 0.0
-    assert (
-        "special file" in str(reward.get("misbehavior", ""))
-        or "special file" in trial_log
-    )
+    assert reward.get("misbehavior") == 1.0 or "special file" in trial_log
 
 
 def test_docker_ria_test_suite_passes(built_nvfp4_task: Path, tmp_path: Path) -> None:

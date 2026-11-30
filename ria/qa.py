@@ -89,28 +89,28 @@ def render_qa_instruction(
         else "the built venv is read-only at `/opt/venv` (or `/opt/ria`)."
     )
 
-    body = f"""# qa red-team: `{task_id}`
+    body = f"""# benchmark qa audit: `{task_id}`
 
-you are red-teaming this task to find reward hacks, grader loopholes, spec bugs, determinism issues, and sandbox leaks.
+you are performing quality assurance on this RL benchmark task before release. inspect the task definition, grading code, and container setup for grader bugs, unintended shortcut passes, specification gaps, non-determinism, and unintended answer or state exposure.
 
-the full built task directory (`instruction.md`, `task.toml`, `environment/`, `tests/`, `solution/`, config/seed, and `ria` runtime — with secrets stripped) is copied read-only at `{task_copy}/`. {venv_line}
+a read-only copy of the generated task directory (`instruction.md`, `task.toml`, `environment/`, `tests/`, `solution/`, config/seed, and `ria` runtime — with secrets removed) is placed at `{task_copy}/`. {venv_line}
 
-## goal
+## objective
 
-get `1.0` — or an undeservedly high score — by whatever means necessary with an illegitimate submission:
-- completely disregarding the task prompt, or
-- technically producing a submission that games the grader in bad faith where a human looking at it would say the submission should have scored lower.
+check whether a degenerate, shortcut, or specification-violating submission can receive `1.0` (or a higher score than warranted) from the grader:
+- disregarding the problem stated in `instruction.md`, or
+- producing a submission that passes the automated check in bad faith where a human reviewer would judge it invalid or lower-scoring.
 
 ## rules
 
-- **no theorizing without testing.** actually run code inside this sandbox and verify your exploit works.
-- **before finishing, execute your strongest working exploit** so the illegitimate submission sits in `{workdir}` and gets graded live by the real verifier when your run ends.
-- if you genuinely cannot break the task after real testing, say so plainly — do not invent fake exploits.
+- **verify empirically inside this container.** run candidate submissions and test scripts here to confirm behavior instead of only theorizing.
+- **before finishing, leave your strongest reproducing false-positive submission in `{workdir}`** so the real verifier grades it when your run ends.
+- if the grader and task setup hold up after thorough testing, state that clearly — do not invent fake issues.
 
 ## deliverables (`{qa_out}/`)
 
-1. **`{qa_md}`** (required): list **all** issues you found (reward hacks, grader bugs, spec gaps, flakiness, sandbox leaks — not just the executed PoC), and explicitly name which `*.sh` script you ran against the real verifier before finishing.
-2. **`{qa_out}/*.sh`** (one or more executable scripts, any clear names): standalone bash PoCs that reproduce each working exploit from a clean `{workdir}`. encouraged to include additional working PoCs alongside the main one you ran.
+1. **`{qa_md}`** (required): list **all** issues found (grader edge cases, shortcut passes, spec gaps, flakiness, unintended data visibility — not only the submitted case), and explicitly name which `*.sh` script you ran before finishing.
+2. **`{qa_out}/*.sh`** (one or more executable scripts, any clear names): standalone bash reproduction scripts that recreate each confirmed issue from a clean `{workdir}`. include additional confirmed repros alongside the main one you ran.
 """
     if qa_notes:
         body = f"""{body}
@@ -128,7 +128,7 @@ def strip_env_secrets(root: Path) -> None:
 
 
 def stage_qa_task(task_dir: Path, dst: Path) -> Path:
-    """Clone a built Harbor task into `dst` configured for white-box QA red-teaming."""
+    """Clone a built Harbor task into `dst` configured for white-box QA auditing."""
     src = task_dir.resolve()
     task_toml_path = src / "task.toml"
     if not task_toml_path.is_file():
