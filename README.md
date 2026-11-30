@@ -62,7 +62,10 @@ class sdpa(task):
     dtype: dtype
     layout: layout
     seq: seq
-    data: dataset = dataset(repo="org/sdpa-benchmarks", revision="9f3c2a1")
+    data: dataset = dataset(
+        repo="org/sdpa-benchmarks",
+        revision="9f3c2a1b4d5e6f708192a3b4c5d6e7f8091a2b3c",
+    )
 
     @model_validator(mode="after")
     def check_grid(self) -> Self:
@@ -129,6 +132,6 @@ ria run tasks/nvfp4-mha-1k -a codex --qa  # audit the built task for reward hack
 
 Generated tasks are hardened by default. Agents run as non-root (`agent`) with no network access beyond allowed API hosts, verifiers run in a separate container, and task code, configs, and `.env` secrets stay root-only under `/ria/`. Before `grade(out)` runs, `ria` copies declared `submissions` into an isolated root-owned directory (scoring `0.0` on symlinks, hardlinks, FIFOs, device files, or size violations), strips untrusted loader and Python env vars, and writes the reward file last by atomic rename.
 
-`dataset(repo=..., revision=...)` pins a Hugging Face revision and rejects floating refs (`main`, `master`). Heavy files stay out of Docker layers and download during `setup()` using `setup_config(hosts=[...])`.
+`dataset(repo=..., revision=...)` requires a 40-character Hugging Face commit SHA and rejects branches and tags. Heavy files stay out of Docker layers and download during `setup()` using `setup_config(hosts=[...])`.
 
 `ria run --qa` gives an agent a read-only, secret-stripped copy of the built task alongside `task.qa()` so it can probe the task and grader for reward hacks.

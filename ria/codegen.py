@@ -21,7 +21,7 @@ from ria.harbor import harbor, submission
 from ria.task import task
 from ria.toml import dump_toml, dump_yaml
 
-uv_image = "ghcr.io/astral-sh/uv:0.12.1"
+uv_image = "ghcr.io/astral-sh/uv:0.12.1@sha256:cf4eedcaa81655197f625739489effcbe71b61ceb1506f332c3facae5deceded"
 
 
 @dataclass(frozen=True)
@@ -207,35 +207,62 @@ def resolve_task_source(task_cls: type[task]) -> tuple[Path, bool, str]:
     return file_path, False, f"/ria/src/{file_path.name}:{task_cls.__name__}"
 
 
+def render_runtime_installer(ria_ver: str) -> str:
+    return f"""import shutil
+import sys
+import sysconfig
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+purelib = Path(sysconfig.get_path("purelib"))
+scripts = Path(sysconfig.get_path("scripts"))
+
+pkg_dst = purelib / "ria"
+if pkg_dst.exists():
+    shutil.rmtree(pkg_dst)
+shutil.copytree(root / "ria", pkg_dst)
+
+dist_info = purelib / "ria-{ria_ver}.dist-info"
+if dist_info.exists():
+    shutil.rmtree(dist_info)
+dist_info.mkdir(parents=True)
+(dist_info / "METADATA").write_text(
+    "Metadata-Version: 2.1\\nName: ria\\nVersion: {ria_ver}\\n",
+    encoding="utf-8",
+)
+(dist_info / "INSTALLER").write_text("ria\\n", encoding="utf-8")
+
+scripts.mkdir(parents=True, exist_ok=True)
+entry = scripts / "ria"
+entry.write_text(
+    f"#!{{sys.executable}}\\nfrom ria.ria import ria\\nif __name__ == '__main__':\\n    ria()\\n",
+    encoding="utf-8",
+)
+entry.chmod(0o755)
+"""
+
+
 def copy_ria_runtime(dst: Path) -> None:
-    """Bundle a self-contained copy of `ria` for container installation."""
+    """Bundle a self-contained, hash-locked copy of `ria` for container installation."""
     pkg_src = Path(__file__).resolve().parent
+    req_src = pkg_src / "runtime_requirements.txt"
+    if not req_src.is_file():
+        raise FileNotFoundError(f"runtime requirements lock not found: {req_src}")
+
     pkg_dst = dst / "ria"
     pkg_dst.mkdir(parents=True, exist_ok=True)
     for item in pkg_src.iterdir():
-        if item.is_file() and (item.suffix == ".py" or item.name == "py.typed"):
+        if item.is_file() and (
+            item.suffix == ".py"
+            or item.name in ("py.typed", "runtime_requirements.txt")
+        ):
             _ = shutil.copy2(item, pkg_dst / item.name)
 
-    pydantic_ver = importlib.metadata.version("pydantic")
-    cyclopts_ver = importlib.metadata.version("cyclopts")
+    _ = shutil.copy2(req_src, dst / "requirements.txt")
     ria_ver = importlib.metadata.version("ria")
-    pyproject = f"""[project]
-name = "ria"
-version = "{ria_ver}"
-requires-python = ">=3.12"
-dependencies = ["cyclopts=={cyclopts_ver}", "pydantic=={pydantic_ver}"]
-
-[project.scripts]
-ria = "ria.ria:ria"
-
-[build-system]
-requires = ["uv_build>=0.12.1,<0.13.0"]
-build-backend = "uv_build"
-
-[tool.uv.build-backend]
-module-root = ""
-"""
-    _ = (dst / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+    _ = (dst / "install.py").write_text(
+        render_runtime_installer(ria_ver), encoding="utf-8"
+    )
 
 
 def copy_task_source(
@@ -304,7 +331,7 @@ def prepare_context_and_dockerfile(
     assert box.image.base is not None
     if not box.image.is_pinned:
         warnings.warn(
-            f"base image {box.image.base!r} is unpinned; pin a tag or @sha256 digest",
+            f"base image {box.image.base!r} is unpinned; pin an @sha256:<digest>",
             stacklevel=3,
         )
 
@@ -356,12 +383,12 @@ def prepare_context_and_dockerfile(
         copy_venv_files(box.venv, context_dir / "venv")
         lines.append("COPY venv/pyproject.toml venv/uv.lock /opt/venv-src/")
         lines.append(
-            "RUN UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project /opt/venv-src --frozen --no-install-project --no-dev && uv pip install --python /opt/venv/bin/python /ria/runtime"
+            "RUN UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project /opt/venv-src --frozen --no-install-project --no-dev && uv pip install --python /opt/venv/bin/python --no-deps --require-hashes -r /ria/runtime/requirements.txt && /opt/venv/bin/python /ria/runtime/install.py"
         )
         lines.append('ENV PATH="/opt/venv/bin:${PATH}"')
     else:
         lines.append(
-            "RUN uv venv /opt/ria && uv pip install --python /opt/ria/bin/python /ria/runtime"
+            "RUN uv venv /opt/ria && uv pip install --python /opt/ria/bin/python --no-deps --require-hashes -r /ria/runtime/requirements.txt && /opt/ria/bin/python /ria/runtime/install.py"
         )
         lines.append('ENV PATH="/opt/ria/bin:${PATH}"')
 
@@ -393,6 +420,11 @@ def prepare_context_and_dockerfile(
 def render_compose(sidecar: container) -> str:
     if sidecar.image.base is None:
         raise ValueError("sidecar container requires image.from_base(...)")
+    if not sidecar.image.is_pinned:
+        warnings.warn(
+            f"sidecar image {sidecar.image.base!r} is unpinned; pin an @sha256:<digest>",
+            stacklevel=3,
+        )
     service: dict[str, object] = {"image": sidecar.image.base}
     if sidecar.env:
         service["environment"] = dict(sidecar.env)

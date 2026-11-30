@@ -1,8 +1,9 @@
+import re
 from typing import ClassVar, Self
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-unpinned_revisions = frozenset({"main", "master", "head"})
+commit_sha_re = re.compile(r"^[0-9a-f]{40}$")
 
 
 class dataset(BaseModel):
@@ -23,10 +24,9 @@ class dataset(BaseModel):
             or any(part.strip() != part for part in parts)
         ):
             raise ValueError(f"dataset repo must be 'owner/name', got {self.repo!r}")
-        rev = self.revision.strip()
-        if not rev or rev != self.revision or rev.lower() in unpinned_revisions:
+        if not commit_sha_re.fullmatch(self.revision):
             raise ValueError(
-                f"dataset revision must be a pinned commit or tag, got {self.revision!r}"
+                f"dataset revision must be a 40-character lowercase hex commit SHA, got {self.revision!r}"
             )
         if self.split is not None and (
             not self.split.strip() or self.split != self.split.strip()
