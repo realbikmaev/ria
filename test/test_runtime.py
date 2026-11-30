@@ -226,10 +226,12 @@ def test_grade_refuses_custody_violations_without_calling_grader(
     assert written == res
 
 
-def test_grade_crash_leaves_no_reward_file(tmp_path: Path) -> None:
+def test_grade_crash_removes_preseeded_reward_file(tmp_path: Path) -> None:
     workdir = tmp_path / "home"
     workdir.mkdir()
     reward_path = tmp_path / "logs" / "reward.json"
+    reward_path.parent.mkdir(parents=True, exist_ok=True)
+    _ = reward_path.write_text('{"reward": 1.0}\n', encoding="utf-8")
     task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir, crash_grade=True)
 
     with pytest.raises(RuntimeError, match="cuda oom"):
