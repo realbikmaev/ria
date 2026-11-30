@@ -4,6 +4,43 @@ from pathlib import Path
 
 name_re = re.compile(r"^[a-z][a-z0-9_-]*$")
 
+ria_gitignore_entries = (
+    "job/",
+    "ria.local.toml",
+    "tasks/",
+)
+
+default_gitignore = """**/__pycache__
+.DS_Store
+.env
+.venv
+job/
+ria.local.toml
+tasks/
+"""
+
+default_ria_toml = """[agent.codex]
+agent = "codex"
+model = "openai/gpt-6.1-sol"
+effort = "max"
+allow_hosts = ["chatgpt.com", "auth.openai.com", "api.openai.com"]
+kwargs = { version = "0.172.0", disable_web_search = true }
+
+[agent.claude]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+effort = "max"
+allow_hosts = ["api.anthropic.com"]
+kwargs = { version = "2.1.332", disable_web_search = true }
+
+[agent.deepseek]
+agent = "terminus-2"
+model = "openai/deepseek-v4.1-flash-uncensored"
+allow_hosts = ["api.experientiallabs.ai"]
+env = { OPENAI_BASE_URL = "https://api.experientiallabs.ai/v1", OPENAI_API_KEY = "${EXPERIENTIAL_LABS_TOKEN}" }
+kwargs = { record_terminal_session = false }
+"""
+
 
 def normalize_project_name(name: str) -> tuple[str, str]:
     """Return `(project_slug, package_name)` for a new ria project."""
@@ -16,31 +53,43 @@ def normalize_project_name(name: str) -> tuple[str, str]:
     return cleaned, pkg
 
 
+def merge_gitignore(path: Path) -> None:
+    if not path.exists():
+        _ = path.write_text(default_gitignore, encoding="utf-8")
+        return
+    existing_text = path.read_text(encoding="utf-8")
+    existing_lines = {line.strip() for line in existing_text.splitlines()}
+    missing = [entry for entry in ria_gitignore_entries if entry not in existing_lines]
+    if not missing:
+        return
+    sep = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
+    _ = path.write_text(
+        existing_text + sep + "\n".join(missing) + "\n", encoding="utf-8"
+    )
+
+
 def init_project(name: str, *, into: Path | None = None) -> Path:
     """Scaffold a minimal flat ria task project."""
     slug, pkg = normalize_project_name(name)
     root = (into if into is not None else Path.cwd()) / slug
-    if root.exists() and any(root.iterdir()):
-        raise FileExistsError(
-            f"target directory already exists and is non-empty: {root}"
-        )
-
     pkg_dir = root / pkg
+
+    collisions = [
+        path
+        for path in (root / "pyproject.toml", root / "ria.toml", pkg_dir)
+        if path.exists()
+    ]
+    if collisions:
+        joined = ", ".join(str(path) for path in collisions)
+        raise FileExistsError(f"target project already initialized: {joined}")
+
     pass_dir = pkg_dir / "test" / "pass"
     fail_dir = pkg_dir / "test" / "fail"
     pass_dir.mkdir(parents=True, exist_ok=True)
     fail_dir.mkdir(parents=True, exist_ok=True)
 
-    _ = (root / ".gitignore").write_text(
-        """**/__pycache__
-.DS_Store
-.env
-.venv
-job/
-tasks/
-""",
-        encoding="utf-8",
-    )
+    merge_gitignore(root / ".gitignore")
+    _ = (root / "ria.toml").write_text(default_ria_toml, encoding="utf-8")
 
     _ = (root / "pyproject.toml").write_text(
         f"""[project]
