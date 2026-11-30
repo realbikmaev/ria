@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ria.codegen import resolve_task_class
-from ria.harbor import submission
+from ria.harbor import submission, validate_agent_user, validate_stage_workdir
 from ria.task import phase
 
 default_marker = Path("/ria/.setup")
@@ -119,18 +119,85 @@ def write_reward_atomic(path: Path, payload: Mapping[str, float]) -> None:
     write_text_atomic(path, json.dumps(payload, indent=2) + "\n", prefix=".reward-")
 
 
-def chown_tree(root: Path, user: str | int) -> None:
+def resolve_non_root_uid_gid(user: str | int) -> tuple[int, int]:
+    _ = validate_agent_user(user)
+    if isinstance(user, int):
+        try:
+            pw = pwd.getpwuid(user)
+            uid, gid = pw.pw_uid, pw.pw_gid
+        except KeyError:
+            uid, gid = user, user
+    else:
+        user_part = user.split(":", 1)[0]
+        if user_part.isdigit():
+            uid = int(user_part)
+            try:
+                gid = pwd.getpwuid(uid).pw_gid
+            except KeyError:
+                gid = uid
+        else:
+            pw = pwd.getpwnam(user_part)
+            uid, gid = pw.pw_uid, pw.pw_gid
+    if uid <= 0:
+        raise RuntimeError(f"agent user {user!r} resolved to non-positive uid {uid}")
+    return uid, gid
+
+
+def is_readonly_qa_mirror(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_uid != 0:
+        return False
+    if st.st_mode & 0o222:
+        return False
+    toml_path = path / "task.toml"
+    try:
+        toml_st = os.lstat(toml_path)
+    except OSError:
+        return False
+    return stat.S_ISREG(toml_st.st_mode)
+
+
+def assert_safe_agent_workdir(workdir: Path) -> None:
+    _ = validate_stage_workdir(workdir.as_posix(), allow_system=False)
+    if workdir.is_symlink():
+        raise RuntimeError(f"agent workdir cannot be a symlink: {workdir}")
+    resolved = workdir.resolve()
+    _ = validate_stage_workdir(resolved.as_posix(), allow_system=False)
+
+
+def chown_tree(
+    root: Path,
+    user: str | int,
+    *,
+    skip: Sequence[Path] = (),
+) -> None:
+    _ = validate_agent_user(user)
     if os.geteuid() != 0:
         return
-    pw = pwd.getpwnam(user) if isinstance(user, str) else pwd.getpwuid(user)
-    uid, gid = pw.pw_uid, pw.pw_gid
+    uid, gid = resolve_non_root_uid_gid(user)
+    skipped = {path.resolve() for path in skip}
     os.lchown(root, uid, gid)
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = Path(dirpath)
+        resolved_base = base.resolve()
+        kept_dirs: list[str] = []
         for name in dirnames:
-            os.lchown(base / name, uid, gid)
+            child = base / name
+            if (resolved_base / name) in skipped:
+                continue
+            os.lchown(child, uid, gid)
+            kept_dirs.append(name)
+        dirnames[:] = kept_dirs
         for name in filenames:
-            os.lchown(base / name, uid, gid)
+            child = base / name
+            if (resolved_base / name) in skipped:
+                continue
+            os.lchown(child, uid, gid)
 
 
 def copy_regular_file_limited(
@@ -308,11 +375,17 @@ def run_setup(
         if phase is phase.agent
         else Path(spec.verifier.workdir)
     )
+    if phase is phase.agent:
+        assert_safe_agent_workdir(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+    qa_mirror = workdir / "task"
+    preserve_qa_mirror = phase is phase.agent and is_readonly_qa_mirror(qa_mirror)
     item.setup(phase, workdir)
 
     if phase is phase.agent:
-        chown_tree(workdir, spec.agent.user)
+        assert_safe_agent_workdir(workdir)
+        skip_paths = (qa_mirror,) if preserve_qa_mirror else ()
+        chown_tree(workdir, spec.agent.user, skip=skip_paths)
 
     touch_atomic(marker)
     return True

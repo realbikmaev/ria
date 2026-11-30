@@ -393,10 +393,12 @@ def prepare_context_and_dockerfile(
         lines.append('ENV PATH="/opt/ria/bin:${PATH}"')
 
     if isinstance(user, str) and user != "root":
-        quoted_user = shlex.quote(user)
-        lines.append(
-            f"RUN id -u {quoted_user} >/dev/null 2>&1 || useradd -m -s /bin/bash {quoted_user}"
-        )
+        user_name = user.split(":", 1)[0]
+        if not user_name.isdigit():
+            quoted_user = shlex.quote(user_name)
+            lines.append(
+                f'RUN (id -u {quoted_user} >/dev/null 2>&1 || useradd -m -s /bin/bash {quoted_user}) && test "$(id -u {quoted_user})" -ne 0'
+            )
 
     lines.append(f"RUN mkdir -p {shlex.quote(workdir)}")
     lines.append(f"WORKDIR {workdir}")

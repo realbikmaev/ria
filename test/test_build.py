@@ -286,6 +286,7 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert "uv sync --project /opt/venv-src --frozen" in dockerfile
     assert "--no-deps --require-hashes -r /ria/runtime/requirements.txt" in dockerfile
     assert "/opt/venv/bin/python /ria/runtime/install.py" in dockerfile
+    assert 'test "$(id -u agent)" -ne 0' in dockerfile
     assert (task_dir / "environment" / "ria" / ".env").is_file()
     assert (task_dir / "environment" / "ria" / "src" / "sdpa" / "helper.py").is_file()
     assert (task_dir / "environment" / "ria" / "runtime" / "requirements.txt").is_file()

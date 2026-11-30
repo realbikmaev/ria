@@ -157,17 +157,62 @@ def test_harbor_defaults_submissions_and_root_guard() -> None:
         submission(path="out/", max_bytes=1024),
     )
 
-    with pytest.raises(ValidationError, match="cannot run as root"):
-        _ = harbor(
-            agent=stage(container=agent_box, user="root"),
-            verifier=stage(container=verifier_box),
-        )
+    for bad_user in (
+        "root",
+        "ROOT",
+        "root:agent",
+        "agent:root",
+        "agent:0",
+        "0",
+        "00",
+        "+0",
+        "0:0",
+        "0:1000",
+        "-1",
+        0,
+        -1,
+        "",
+        " agent",
+    ):
+        with pytest.raises(ValidationError):
+            _ = harbor(
+                agent=stage(container=agent_box, user=bad_user),
+                verifier=stage(container=verifier_box),
+            )
 
-    with pytest.raises(ValidationError, match="cannot run as root"):
-        _ = harbor(
-            agent=stage(container=agent_box, user=0),
-            verifier=stage(container=verifier_box),
+
+def test_agent_workdir_rejects_reserved_and_dot_segment_paths() -> None:
+    box = container(image=image.from_base(f"python@sha256:{valid_digest}"))
+
+    for bad_dir in (
+        "/",
+        "/ria",
+        "/ria/src",
+        "/tests",
+        "/logs",
+        "/opt/venv",
+        "/etc",
+        "/usr/local",
+        "/root",
+        "/var",
+        "/var/lib/apt",
+        "/home/agent/../ria",
+        "/home/./agent",
+        "relative/dir",
+        "/home/agent\n",
+    ):
+        with pytest.raises(ValidationError):
+            _ = harbor(
+                agent=stage(container=box, workdir=bad_dir),
+                verifier=stage(container=box),
+            )
+
+    for ok_dir in ("/home/agent", "/workspace", "/app/sdpa", "/tmp/work"):
+        spec = harbor(
+            agent=stage(container=box, workdir=ok_dir),
+            verifier=stage(container=box),
         )
+        assert spec.agent.workdir == ok_dir
 
 
 def test_submission_path_custody_validation() -> None:
