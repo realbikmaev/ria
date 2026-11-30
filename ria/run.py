@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import tomllib
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from ria.qa import stage_qa_task
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 builtin_agents = frozenset({"oracle", "nop"})
+default_test_jobs = 4
 
 
 class agent_preset(BaseModel):
@@ -381,6 +383,72 @@ def format_exception(exc: object) -> str | None:
     return str(exc)
 
 
+def run_one_test_case(
+    idx: int,
+    kind: Literal["pass", "fail"],
+    script: Path,
+    *,
+    resolved_task: Path,
+    tmp_base: Path,
+    suite_job_dir: Path,
+    env: str,
+    child_env: Mapping[str, str],
+    capture_log: bool,
+) -> test_case_result:
+    staged_task = tmp_base / f"{idx:02d}-{kind}-{script.stem}"
+    _ = shutil.copytree(resolved_task, staged_task)
+    solve_path = staged_task / "solution" / "solve.sh"
+    solve_path.parent.mkdir(parents=True, exist_ok=True)
+    _ = solve_path.write_text(
+        script.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    solve_path.chmod(0o755)
+
+    case_job_dir = suite_job_dir / f"{kind}-{script.stem}"
+    cmd = [
+        "harbor",
+        "run",
+        "-p",
+        str(staged_task),
+        "-o",
+        str(case_job_dir),
+        "-a",
+        "oracle",
+        "-e",
+        env,
+    ]
+    if capture_log:
+        case_job_dir.mkdir(parents=True, exist_ok=True)
+        with (case_job_dir / "harbor.log").open("w", encoding="utf-8") as log_file:
+            proc = subprocess.run(
+                cmd,
+                env=child_env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+    else:
+        proc = subprocess.run(cmd, env=child_env, check=False)
+
+    reward_payload, exc = read_trial_outcome(case_job_dir)
+    score = extract_reward_float(reward_payload)
+    exc_text = format_exception(exc)
+    if proc.returncode != 0 and exc_text is None:
+        exc_text = f"harbor exited with code {proc.returncode}"
+
+    expected = 1.0 if kind == "pass" else 0.0
+    passed = proc.returncode == 0 and exc is None and score == expected
+    return test_case_result(
+        kind=kind,
+        script=script,
+        passed=passed,
+        reward=score,
+        exception=exc_text,
+        job_dir=case_job_dir,
+    )
+
+
 def run_tests(
     task_dir: Path,
     *,
@@ -388,8 +456,12 @@ def run_tests(
     env: str = "docker",
     into: Path | None = None,
     root: Path | None = None,
+    jobs: int = default_test_jobs,
 ) -> test_suite_result:
     """Run `<pkg>/test/{pass,fail}/*.sh` scripts via `harbor run -a oracle`."""
+    if jobs <= 0:
+        raise ValueError(f"jobs must be >= 1, got {jobs}")
+
     resolved_task = task_dir.resolve()
     task_id = read_task_id(resolved_task)
     project_root = (
@@ -412,53 +484,34 @@ def run_tests(
 
     dotenv = load_dotenv_map(project_root / ".env")
     child_env = {**dotenv, **os.environ}
+    workers = min(jobs, len(scripts))
+    capture_log = workers > 1
 
-    cases: list[test_case_result] = []
     with tempfile.TemporaryDirectory(prefix="ria-test-") as tmp_root:
         tmp_base = Path(tmp_root)
-        for idx, (kind, script) in enumerate(scripts):
-            staged_task = tmp_base / f"{idx:02d}-{kind}-{script.stem}"
-            _ = shutil.copytree(resolved_task, staged_task)
-            solve_path = staged_task / "solution" / "solve.sh"
-            solve_path.parent.mkdir(parents=True, exist_ok=True)
-            _ = solve_path.write_text(
-                script.read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            solve_path.chmod(0o755)
 
-            case_job_dir = suite_job_dir / f"{kind}-{script.stem}"
-            cmd = [
-                "harbor",
-                "run",
-                "-p",
-                str(staged_task),
-                "-o",
-                str(case_job_dir),
-                "-a",
-                "oracle",
-                "-e",
-                env,
-            ]
-            proc = subprocess.run(cmd, env=child_env, check=False)
-            reward_payload, exc = read_trial_outcome(case_job_dir)
-            score = extract_reward_float(reward_payload)
-            exc_text = format_exception(exc)
-            if proc.returncode != 0 and exc_text is None:
-                exc_text = f"harbor exited with code {proc.returncode}"
-
-            expected = 1.0 if kind == "pass" else 0.0
-            passed = proc.returncode == 0 and exc is None and score == expected
-            cases.append(
-                test_case_result(
-                    kind=kind,
-                    script=script,
-                    passed=passed,
-                    reward=score,
-                    exception=exc_text,
-                    job_dir=case_job_dir,
-                )
+        def execute(
+            entry: tuple[int, tuple[Literal["pass", "fail"], Path]],
+        ) -> test_case_result:
+            idx, (kind, script) = entry
+            return run_one_test_case(
+                idx,
+                kind,
+                script,
+                resolved_task=resolved_task,
+                tmp_base=tmp_base,
+                suite_job_dir=suite_job_dir,
+                env=env,
+                child_env=child_env,
+                capture_log=capture_log,
             )
+
+        indexed = list(enumerate(scripts))
+        if workers == 1:
+            cases = [execute(entry) for entry in indexed]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                cases = list(pool.map(execute, indexed))
 
     return test_suite_result(
         task_id=task_id,

@@ -1,5 +1,7 @@
 import json
 import subprocess
+import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -136,9 +138,11 @@ def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
         cmd: list[str],
         *,
         env: Mapping[str, str] | None = None,
+        stdout: object = None,
+        stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (env, check)
+        _ = (env, stdout, stderr, check)
         staged = Path(cmd[cmd.index("-p") + 1])
         out_dir = Path(cmd[cmd.index("-o") + 1])
         script_body = (staged / "solution" / "solve.sh").read_text(encoding="utf-8")
@@ -159,6 +163,65 @@ def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
         ("fail", "fail.sh", True, 0.0),
     ]
     assert len(seen_scripts) == 2
+    assert all((case.job_dir / "harbor.log").is_file() for case in suite.cases)
+
+
+def test_run_tests_runs_cases_concurrently_and_preserves_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    fail_dir = project / "sdpa" / "test" / "fail"
+    _ = (fail_dir / "fail_two.sh").write_text(
+        "#!/usr/bin/env bash\necho fail2\n",
+        encoding="utf-8",
+    )
+    _ = (fail_dir / "fail_three.sh").write_text(
+        "#!/usr/bin/env bash\necho fail3\n",
+        encoding="utf-8",
+    )
+    task_dir = write_fake_task(project, "nvfp4")
+
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        stdout: object = None,
+        stderr: object = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal active, peak_active
+        _ = (env, stdout, stderr, check)
+        with lock:
+            active += 1
+            peak_active = max(peak_active, active)
+        time.sleep(0.08)
+        with lock:
+            active -= 1
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        reward = 1.0 if out_dir.name.startswith("pass-") else 0.0
+        write_trial_result(out_dir, reward=reward)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setattr("ria.run.subprocess.run", fake_run)
+
+    suite = run_tests(task_dir, jobs=4)
+    assert suite.ok
+    assert peak_active >= 2
+    assert [(c.kind, c.script.name) for c in suite.cases] == [
+        ("pass", "pass.sh"),
+        ("fail", "fail.sh"),
+        ("fail", "fail_three.sh"),
+        ("fail", "fail_two.sh"),
+    ]
+
+    with pytest.raises(ValueError, match="jobs must be >= 1"):
+        _ = run_tests(task_dir, jobs=0)
 
 
 def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
@@ -172,9 +235,11 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
         cmd: list[str],
         *,
         env: Mapping[str, str] | None = None,
+        stdout: object = None,
+        stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (env, check)
+        _ = (env, stdout, stderr, check)
         out_dir = Path(cmd[cmd.index("-o") + 1])
         if out_dir.name.startswith("pass-"):
             write_trial_result(out_dir, reward=0.0)
@@ -185,7 +250,7 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
-    suite = run_tests(task_dir)
+    suite = run_tests(task_dir, jobs=1)
     assert not suite.ok
     assert [case.passed for case in suite.cases] == [False, False]
 
