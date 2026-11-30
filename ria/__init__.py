@@ -5,10 +5,21 @@ from ria.dataset import dataset
 from ria.generator import generator
 from ria.harbor import harbor, setup_config, stage, submission
 from ria.init import init_project
+from ria.run import (
+    agent_preset,
+    load_config,
+    ria_config,
+    run_result,
+    run_task,
+    run_tests,
+    test_case_result,
+    test_suite_result,
+)
 from ria.runtime import run_grade, run_setup
 from ria.task import phase, task
 
 __all__ = [
+    "agent_preset",
     "axis",
     "build_result",
     "build_task",
@@ -20,11 +31,18 @@ __all__ = [
     "image",
     "image_step",
     "init_project",
+    "load_config",
     "phase",
+    "ria_config",
     "run_grade",
+    "run_result",
     "run_setup",
+    "run_task",
+    "run_tests",
     "setup_config",
     "stage",
     "submission",
     "task",
+    "test_case_result",
+    "test_suite_result",
 ]

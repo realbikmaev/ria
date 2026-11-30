@@ -1,0 +1,214 @@
+import json
+import subprocess
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+
+from ria import init_project, load_config, run_task, run_tests
+from ria.ria import ria
+from ria.run import discover_tests_dir, expand_env
+
+
+def fake_which(_: str) -> str:
+    return "/usr/local/bin/harbor"
+
+
+def write_fake_task(root: Path, task_id: str = "nvfp4") -> Path:
+    task_dir = root / "tasks" / task_id
+    (task_dir / "solution").mkdir(parents=True, exist_ok=True)
+    _ = (task_dir / "task.toml").write_text(
+        f"""schema_version = "1.4"
+
+[metadata]
+task_id = "{task_id}"
+""",
+        encoding="utf-8",
+    )
+    _ = (task_dir / "solution" / "solve.sh").write_text(
+        "#!/usr/bin/env bash\necho ok\n",
+        encoding="utf-8",
+    )
+    return task_dir
+
+
+def write_trial_result(
+    job_dir: Path,
+    *,
+    reward: float | None,
+    exc: dict[str, object] | None = None,
+) -> None:
+    trial_dir = job_dir / "2026-11-30__22-00-00" / "nvfp4__abc"
+    (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+    _ = (trial_dir / "result.json").write_text(
+        json.dumps({"exception_info": exc}),
+        encoding="utf-8",
+    )
+    if reward is not None:
+        _ = (trial_dir / "verifier" / "reward.json").write_text(
+            json.dumps({"reward": reward}),
+            encoding="utf-8",
+        )
+
+
+def test_load_config_and_expand_env(tmp_path: Path) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    cfg = load_config(project)
+    assert set(cfg.agent.keys()) == {"codex", "claude", "deepseek"}
+    assert cfg.agent["codex"].kwargs["disable_web_search"] is True
+
+    expanded = expand_env(
+        cfg.agent["deepseek"].env,
+        {"EXPERIENTIAL_LABS_TOKEN": "tok-123"},
+    )
+    assert expanded["OPENAI_API_KEY"] == "tok-123"
+    assert expanded["OPENAI_BASE_URL"] == "https://api.experientiallabs.ai/v1"
+
+    with pytest.raises(ValueError, match="EXPERIENTIAL_LABS_TOKEN"):
+        _ = expand_env(cfg.agent["deepseek"].env, {})
+
+
+def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    _ = (project / ".env").write_text(
+        "EXPERIENTIAL_LABS_TOKEN=xpl-secret\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
+    task_dir = write_fake_task(project, "nvfp4")
+
+    res = run_task(task_dir, agent="deepseek", dry_run=True)
+    assert res.returncode == 0
+    assert res.job_dir.parent == project / "job"
+    assert res.job_dir.name.startswith("nvfp4-")
+    assert res.env_keys == ("OPENAI_API_KEY", "OPENAI_BASE_URL")
+    assert res.command[:4] == ("harbor", "run", "-p", str(task_dir.resolve()))
+    assert "-a" in res.command
+    assert "terminus-2" in res.command
+    assert "-m" in res.command
+    assert "openai/deepseek-v4.1-flash-uncensored" in res.command
+    assert "--allow-agent-host" in res.command
+    assert "api.experientiallabs.ai" in res.command
+    assert "--ak" in res.command
+    assert "record_terminal_session=false" in res.command
+
+    codex = run_task(
+        task_dir,
+        agent="codex",
+        effort="low",
+        model="openai/custom-model",
+        dry_run=True,
+    )
+    assert "--effort" in codex.command
+    assert "low" in codex.command
+    assert "openai/custom-model" in codex.command
+    assert "disable_web_search=true" in codex.command
+    assert "chatgpt.com" in codex.command
+
+    oracle = run_task(task_dir, agent="oracle", dry_run=True)
+    assert oracle.command[oracle.command.index("-a") + 1] == "oracle"
+
+
+def test_run_task_rejects_unknown_preset_and_missing_task_toml(tmp_path: Path) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    with pytest.raises(FileNotFoundError, match="task.toml"):
+        _ = run_task(project / "tasks" / "missing", dry_run=True)
+
+    task_dir = write_fake_task(project, "nvfp4")
+    with pytest.raises(ValueError, match="unknown agent preset"):
+        _ = run_task(task_dir, agent="bogus", dry_run=True)
+
+
+def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_fake_task(project, "nvfp4")
+    assert discover_tests_dir(project) == project / "sdpa" / "test"
+
+    seen_scripts: list[str] = []
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (env, check)
+        staged = Path(cmd[cmd.index("-p") + 1])
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        script_body = (staged / "solution" / "solve.sh").read_text(encoding="utf-8")
+        seen_scripts.append(script_body)
+        assert cmd[cmd.index("-a") + 1] == "oracle"
+        reward = 1.0 if "cp /home/agent/target.txt" in script_body else 0.0
+        write_trial_result(out_dir, reward=reward)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setattr("ria.run.subprocess.run", fake_run)
+
+    suite = run_tests(task_dir)
+    assert suite.ok
+    assert len(suite.cases) == 2
+    assert [(c.kind, c.script.name, c.passed, c.reward) for c in suite.cases] == [
+        ("pass", "pass.sh", True, 1.0),
+        ("fail", "fail.sh", True, 0.0),
+    ]
+    assert len(seen_scripts) == 2
+
+
+def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_fake_task(project, "nvfp4")
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (env, check)
+        out_dir = Path(cmd[cmd.index("-o") + 1])
+        if out_dir.name.startswith("pass-"):
+            write_trial_result(out_dir, reward=0.0)
+        else:
+            write_trial_result(out_dir, reward=1.0)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setattr("ria.run.subprocess.run", fake_run)
+
+    suite = run_tests(task_dir)
+    assert not suite.ok
+    assert [case.passed for case in suite.cases] == [False, False]
+
+
+def test_cli_lifecycle_order_and_dry_run_command(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        ria(["--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    positions = [
+        help_text.index(name)
+        for name in ("init", "build", "run", "test", "setup", "grade")
+    ]
+    assert positions == sorted(positions)
+
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_fake_task(project, "nvfp4")
+    with pytest.raises(SystemExit) as run_exc:
+        ria(["run", str(task_dir), "--dry-run"])
+    assert run_exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "harbor run" in out
+    assert "-a oracle" in out

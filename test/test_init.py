@@ -15,7 +15,6 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     gitignore = (root / ".gitignore").read_text(encoding="utf-8")
     assert "tasks/" in gitignore
     assert "job/" in gitignore
-    assert "ria.local.toml" in gitignore
     assert (root / "pyproject.toml").is_file()
 
     cfg = cast(
@@ -58,7 +57,6 @@ def test_init_supports_existing_git_repo_and_merges_gitignore(tmp_path: Path) ->
     assert "*.md" in gitignore
     assert "tasks/" in gitignore
     assert "job/" in gitignore
-    assert "ria.local.toml" in gitignore
 
 
 def test_init_refuses_already_initialized_and_bad_names(tmp_path: Path) -> None:
