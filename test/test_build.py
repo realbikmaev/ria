@@ -234,7 +234,7 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert parsed_toml["environment"]["network_mode"] == "allowlist"
     assert parsed_toml["environment"]["allowed_hosts"] == ["huggingface.co"]
     assert (
-        "ria setup --phase agent"
+        "/opt/venv/bin/ria setup --phase agent"
         in parsed_toml["environment"]["healthcheck"]["command"]
     )
 
@@ -256,8 +256,10 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert not (task_dir / "tests" / "Dockerfile").exists()
 
     test_sh = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
-    assert "ria setup --phase verifier" in test_sh
-    assert "ria grade --task" in test_sh
+    assert "unset LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD" in test_sh
+    assert "export PYTHONSAFEPATH=1" in test_sh
+    assert "/opt/venv/bin/ria setup --phase verifier" in test_sh
+    assert "/opt/venv/bin/ria grade --task" in test_sh
     assert shutil.which("harbor") is not None
 
 

@@ -274,6 +274,12 @@ def format_dotenv(env: Mapping[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def ria_bin_path(box: container) -> str:
+    if box.image.dockerfile is not None:
+        return "ria"
+    return "/opt/venv/bin/ria" if box.venv is not None else "/opt/ria/bin/ria"
+
+
 def prepare_context_and_dockerfile(
     box: container,
     *,
@@ -438,7 +444,8 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     assert spec.verifier.user is not None
     assert spec.verifier.workdir is not None
 
-    setup_cmd = f"ria setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
+    agent_ria = ria_bin_path(spec.agent.container)
+    setup_cmd = f"{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
 
     env_net: dict[str, object] = (
         {"network_mode": "allowlist", "allowed_hosts": list(spec.setup.hosts)}
@@ -500,12 +507,15 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     return dump_toml(root)
 
 
-def render_test_sh(item: task, *, task_spec: str) -> str:
+def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
     quoted = shlex.quote(task_spec)
+    verifier_ria = ria_bin_path(spec.verifier.container)
     return f"""#!/usr/bin/env bash
 set -euo pipefail
-ria setup --phase verifier --task {quoted} --config /ria/{item.id}.json
-ria grade --task {quoted} --config /ria/{item.id}.json
+unset LD_AUDIT LD_LIBRARY_PATH LD_PRELOAD PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE
+export PYTHONSAFEPATH=1
+{verifier_ria} setup --phase verifier --task {quoted} --config /ria/{item.id}.json
+{verifier_ria} grade --task {quoted} --config /ria/{item.id}.json
 """
 
 
@@ -576,7 +586,9 @@ def build_task(
     tests_dir = task_dir / "tests"
     tests_dir.mkdir(parents=True, exist_ok=True)
     test_sh = tests_dir / "test.sh"
-    _ = test_sh.write_text(render_test_sh(item, task_spec=task_spec), encoding="utf-8")
+    _ = test_sh.write_text(
+        render_test_sh(item, spec, task_spec=task_spec), encoding="utf-8"
+    )
     test_sh.chmod(0o755)
 
     if spec.verifier.container != spec.agent.container:
