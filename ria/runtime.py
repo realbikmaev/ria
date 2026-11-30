@@ -126,6 +126,8 @@ def copy_regular_file_limited(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return 0, f"submission {label} is not a regular file"
+        if st.st_nlink > 1:
+            return 0, f"hardlink refused for submission: {label}"
         if st.st_size > remaining_bytes:
             return 0, f"submission {label} exceeds max_bytes limit"
 
@@ -290,6 +292,9 @@ def run_grade(
     """Sanitize env, stage submissions under custody, grade, and write reward atomically."""
     reward_file = reward_path if reward_path is not None else default_reward
     dotenv = dotenv_path if dotenv_path is not None else default_dotenv
+
+    if reward_file.is_symlink() or reward_file.exists():
+        reward_file.unlink()
 
     if reward_file.is_symlink() or reward_file.exists():
         reward_file.unlink()

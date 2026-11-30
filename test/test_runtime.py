@@ -170,6 +170,7 @@ def test_grade_pass_deterministic_rng_and_missing_submission(tmp_path: Path) -> 
     [
         ("symlink_file", "symlink"),
         ("symlink_nested", "symlink"),
+        ("hardlink_file", "hardlink"),
         ("fifo", "special file"),
         ("oversized", "max_bytes"),
         ("too_many_files", "max_files"),
@@ -195,6 +196,8 @@ def test_grade_refuses_custody_violations_without_calling_grader(
     elif kind == "symlink_nested":
         (workdir / "out").mkdir()
         os.symlink(secret, workdir / "out" / "leak.py")
+    elif kind == "hardlink_file":
+        os.link(secret, workdir / "kernel.py")
     elif kind == "fifo":
         os.mkfifo(workdir / "kernel.py")
     elif kind == "oversized":
