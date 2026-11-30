@@ -19,7 +19,7 @@ tasks/
 
 default_ria_toml = """[agent.codex]
 agent = "codex"
-model = "openai/gpt-6.1-sol"
+model = "openai/gpt-6.2-sol"
 effort = "max"
 allow_hosts = ["chatgpt.com", "auth.openai.com", "api.openai.com"]
 kwargs = { version = "0.172.0", disable_web_search = true }
