@@ -14,29 +14,53 @@ from ria import (
     submission,
 )
 
+valid_commit_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+valid_digest = "a" * 64
+
 
 def test_dataset_validates_repo_and_pinned_revision() -> None:
-    ds = dataset(repo="flashinfer/sdpa-bench", revision="a1b2c3d4", split="test")
+    ds = dataset(
+        repo="flashinfer/sdpa-bench",
+        revision=valid_commit_sha,
+        split="test",
+    )
     assert ds.repo == "flashinfer/sdpa-bench"
-    assert ds.revision == "a1b2c3d4"
+    assert ds.revision == valid_commit_sha
     assert ds.split == "test"
 
     for bad_repo in ("", "noslash", "a/b/c", "org/ name"):
         with pytest.raises(ValidationError, match="owner/name"):
-            _ = dataset(repo=bad_repo, revision="v1.0")
+            _ = dataset(repo=bad_repo, revision=valid_commit_sha)
 
-    for bad_rev in ("", "main", "MAIN", "master", "HEAD", " v1.0"):
-        with pytest.raises(ValidationError, match="pinned commit or tag"):
+    for bad_rev in (
+        "",
+        "main",
+        "MAIN",
+        "master",
+        "HEAD",
+        "dev",
+        "v1.0",
+        "a1b2c3d4",
+        valid_commit_sha.upper(),
+        " " + valid_commit_sha,
+    ):
+        with pytest.raises(ValidationError, match="40-character lowercase hex"):
             _ = dataset(repo="org/bench", revision=bad_rev)
 
     with pytest.raises(ValidationError):
         _ = dataset.model_validate(
-            {"repo": "org/bench", "revision": "v1.0", "subset": "default"}
+            {
+                "repo": "org/bench",
+                "revision": valid_commit_sha,
+                "subset": "default",
+            }
         )
 
 
 def test_image_dsl_immutable_and_pin_detection() -> None:
-    base = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04")
+    base = image.from_base(
+        f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{valid_digest}"
+    )
     derived = (
         base.apt("git", "ninja-build")
         .env(CUDA_HOME="/usr/local/cuda", TORCH_CUDA_ARCH_LIST="10.0a")
@@ -54,11 +78,13 @@ def test_image_dsl_immutable_and_pin_detection() -> None:
     )
 
     assert base.is_pinned is True
-    assert image.from_base("python@sha256:deadbeef").is_pinned is True
+    assert image.from_base(f"python@sha256:{valid_digest}").is_pinned is True
+    assert image.from_base("python@sha256:deadbeef").is_pinned is False
+    assert image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04").is_pinned is False
     assert image.from_base("python:latest").is_pinned is False
     assert image.from_base("python").is_pinned is False
     assert image.from_base("localhost:5000/sdpa").is_pinned is False
-    assert image.from_base("localhost:5000/sdpa:1.2").is_pinned is True
+    assert image.from_base("localhost:5000/sdpa:1.2").is_pinned is False
 
 
 def test_image_from_dockerfile_forbids_layering() -> None:
@@ -74,7 +100,7 @@ def test_image_from_dockerfile_forbids_layering() -> None:
 
 
 def test_container_validates_resources_and_venv() -> None:
-    img = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04")
+    img = image.from_base(f"nvidia/cuda@sha256:{valid_digest}")
     box = container(
         image=img,
         venv=Path("sdpa/venv/agent"),
@@ -101,11 +127,11 @@ def test_container_validates_resources_and_venv() -> None:
 
 
 def test_harbor_defaults_submissions_and_root_guard() -> None:
-    base = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04").apt("ninja-build")
+    base = image.from_base(f"nvidia/cuda@sha256:{valid_digest}").apt("ninja-build")
     agent_box = container(image=base, venv=Path("sdpa/venv/agent"), gpus=1)
     verifier_box = container(image=base, venv=Path("sdpa/venv/verifier"), gpus=1)
     sidecar_box = container(
-        image=image.from_base("vllm/vllm-openai:v0.8.5"),
+        image=image.from_base(f"vllm/vllm-openai@sha256:{valid_digest}"),
         gpus=1,
         gpu_types=["B200"],
         env={"HF_TOKEN": "${HF_TOKEN}"},
@@ -145,7 +171,7 @@ def test_harbor_defaults_submissions_and_root_guard() -> None:
 
 
 def test_submission_path_custody_validation() -> None:
-    base = image.from_base("python:3.12-slim")
+    base = image.from_base(f"python@sha256:{valid_digest}")
     box = container(image=base)
 
     for bad in ("", "/etc/passwd", "../escape.py", "a/../b", "."):

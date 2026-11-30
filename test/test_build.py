@@ -1,5 +1,6 @@
 import json
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import cast
@@ -7,8 +8,12 @@ from typing import cast
 import pytest
 
 from ria import build_tasks
+from ria.codegen import uv_image
+from ria.container import image
 from ria.ria import ria
 from ria.toml import dump_toml, dump_yaml
+
+pinned_digest = "a" * 64
 
 
 def write_sdpa_project(
@@ -62,16 +67,19 @@ dependencies = []
     _ = (verifier_venv / "uv.lock").write_text("version = 1\n", encoding="utf-8")
 
     base_ref = (
-        "nvidia/cuda:latest" if unpinned else "nvidia/cuda:12.8.0-devel-ubuntu24.04"
+        "nvidia/cuda:12.8.0-devel-ubuntu24.04"
+        if unpinned
+        else f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
     )
     v_venv_expr = (
         f"Path({str(verifier_venv)!r})" if split_venv else f"Path({str(agent_venv)!r})"
     )
+    sidecar_ref = f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"
     sidecar_expr = (
-        """container(
-            image=image.from_base("vllm/vllm-openai:v0.8.5"),
+        f"""container(
+            image=image.from_base({sidecar_ref!r}),
             gpus=1,
-            env={"HF_TOKEN": "${HF_TOKEN}"},
+            env={{"HF_TOKEN": "${{HF_TOKEN}}"}},
             ports=[8000],
             command=["vllm", "serve", "org/judge"],
         )"""
@@ -188,14 +196,39 @@ def test_toml_and_yaml_round_trip() -> None:
         {
             "services": {
                 "sidecar": {
-                    "image": "vllm/vllm-openai:v0.8.5",
+                    "image": f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}",
                     "ports": ["8000:8000"],
                 }
             }
         }
     )
     assert "services:\n  sidecar:\n" in yaml_text
-    assert 'image: "vllm/vllm-openai:v0.8.5"' in yaml_text
+    assert f'image: "vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"' in yaml_text
+
+
+def test_uv_image_is_digest_pinned_and_runtime_requirements_match_lock() -> None:
+    assert image.from_base(uv_image).is_pinned is True
+    repo_root = Path(__file__).resolve().parent.parent
+    committed = (repo_root / "ria" / "runtime_requirements.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "--hash=sha256:" in committed
+    proc = subprocess.run(
+        [
+            "uv",
+            "export",
+            "--frozen",
+            "--no-dev",
+            "--no-emit-project",
+            "--no-header",
+            "--hashes",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert committed == proc.stdout
 
 
 def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -> None:
@@ -243,13 +276,20 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
 
     dockerfile = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
     df_lines = dockerfile.splitlines()
-    assert df_lines[0] == "FROM nvidia/cuda:12.8.0-devel-ubuntu24.04"
+    assert (
+        df_lines[0]
+        == f"FROM nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
+    )
+    assert df_lines[1] == f"COPY --from={uv_image} /uv /usr/local/bin/uv"
     assert df_lines[-2] == "COPY ria/nvfp4-8k.json /ria/nvfp4-8k.json"
     assert df_lines[-1] == "RUN chmod 0600 /ria/nvfp4-8k.json"
     assert "uv sync --project /opt/venv-src --frozen" in dockerfile
+    assert "--no-deps --require-hashes -r /ria/runtime/requirements.txt" in dockerfile
+    assert "/opt/venv/bin/python /ria/runtime/install.py" in dockerfile
     assert (task_dir / "environment" / "ria" / ".env").is_file()
     assert (task_dir / "environment" / "ria" / "src" / "sdpa" / "helper.py").is_file()
-    assert (task_dir / "environment" / "ria" / "runtime" / "pyproject.toml").is_file()
+    assert (task_dir / "environment" / "ria" / "runtime" / "requirements.txt").is_file()
+    assert (task_dir / "environment" / "ria" / "runtime" / "install.py").is_file()
     assert (task_dir / "solution" / "solve.sh").is_file()
     assert not (task_dir / "tests" / "Dockerfile").exists()
 

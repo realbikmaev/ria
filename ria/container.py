@@ -1,8 +1,11 @@
+import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+sha256_digest_re = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -80,19 +83,14 @@ class image:
 
     @property
     def is_pinned(self) -> bool:
-        """True if image uses a digest, explicit non-latest tag, or raw Dockerfile."""
+        """True if image uses an immutable `@sha256:<64-hex>` digest or raw Dockerfile."""
         if self.dockerfile is not None:
             return True
         assert self.base is not None
-        if "@sha256:" in self.base:
-            _, digest = self.base.split("@sha256:", 1)
-            return bool(digest)
-        last_slash = self.base.rfind("/")
-        last_colon = self.base.rfind(":")
-        if last_colon <= last_slash:
+        if "@sha256:" not in self.base:
             return False
-        tag = self.base[last_colon + 1 :]
-        return bool(tag) and tag.lower() != "latest"
+        _, digest = self.base.split("@sha256:", 1)
+        return bool(sha256_digest_re.fullmatch(digest))
 
 
 class container(BaseModel):
