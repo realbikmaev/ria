@@ -284,7 +284,10 @@ def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
     os.chmod(world_writable, 0o777)
 
     monkeypatch.setenv("LD_PRELOAD", "/home/agent/evil.so")
+    monkeypatch.setenv("LD_PROFILE", "evil")
     monkeypatch.setenv("PYTHONPATH", "/home/agent")
+    monkeypatch.setenv("PYTHONINSPECT", "1")
+    monkeypatch.setenv("PYTHONBREAKPOINT", "os.system")
     monkeypatch.setenv(
         "PATH",
         f".:{agent_dir}:{agent_dir / 'bin'}:{world_writable}:/tmp:/usr/bin",
@@ -293,6 +296,10 @@ def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
     sanitize_env(blocked_roots=(agent_dir,))
 
     assert "LD_PRELOAD" not in os.environ
+    assert "LD_PROFILE" not in os.environ
     assert "PYTHONPATH" not in os.environ
+    assert "PYTHONINSPECT" not in os.environ
+    assert "PYTHONBREAKPOINT" not in os.environ
     assert os.environ["PYTHONSAFEPATH"] == "1"
+    assert os.environ["PYTHONNOUSERSITE"] == "1"
     assert os.environ["PATH"] == "/usr/bin"
