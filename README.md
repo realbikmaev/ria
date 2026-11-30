@@ -1,8 +1,8 @@
 # ria
 
-`ria` compiles a typed Python task class into standard Harbor RL task directories (`tasks/<id>/`).
+`ria` compiles a declarative Python task family, defined over axes of variation, into standard Harbor RL task directories (`tasks/<id>/`).
 
-Harbor task families usually start as one hand-written task and turn into dozens of copy-pasted directories. Dockerfiles drift, someone leaves root or network access on during rollout, datasets sit unpinned on `main`, and every author writes a separate script to check for reward hacks.
+Harbor stores each task as its own directory of disconnected files (`Dockerfile`, `task.toml`, `instruction.md`, `tests/test.sh`), a layout built for authoring tasks by hand. RL environments at scale are driven by axes of variation: you start from a base problem, expand it across typed axes into dozens or hundreds of tasks, and prune combinations that make no sense. Without a compiler, every environment ends up rewriting the same generator, setup, and hardening code. `ria` keeps the whole environment in one file (axes, validity rules, prompt, setup, and grader) and generates the Harbor tasks and shared plumbing from it.
 
 ```bash
 uv tool install harbor
@@ -97,7 +97,7 @@ class sdpa(task):
         ...
 ```
 
-`ria build` expands `sdpa` across its `axis` fields into 24 Harbor directories (`tasks/nvfp4-mha-1k/`, etc.; 3×3×3 minus the three `nvfp4` + `32k` cells rejected by `check_grid`).
+`ria build` expands `sdpa` across its `axis` fields into 24 Harbor directories (`tasks/nvfp4-mha-1k/`, etc.; 3×3×3 minus the three `nvfp4` + `32k` cells rejected by `check_grid`), so scaling any axis is adding one enum member.
 
 ```bash
 ria init sdpa                             # scaffold task, tests, and ria.toml
