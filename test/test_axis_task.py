@@ -93,6 +93,13 @@ def test_axis_rejects_invalid_slug_and_non_str() -> None:
 
         _ = bad_slash
 
+    with pytest.raises(ValueError, match="invalid axis value"):
+
+        class bad_newline(axis):
+            bad = "nvfp4\n"
+
+        _ = bad_newline
+
     with pytest.raises(TypeError, match="must be `...` or str"):
 
         class bad_int(axis):
