@@ -32,6 +32,7 @@ def cmd_build(
     prune: bool = True,
     dry_run: bool = False,
     with_hints: bool = False,
+    allow_unpinned: bool = False,
     into: Path | None = None,
     overrides: Annotated[
         tuple[str, ...],
@@ -46,6 +47,7 @@ def cmd_build(
         prune=prune,
         dry_run=dry_run,
         with_hints=with_hints,
+        allow_unpinned=allow_unpinned,
         overrides=overrides,
     )
     print(result.gen.stats())

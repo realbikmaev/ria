@@ -18,16 +18,79 @@ from ria.fs import (
     load_task_toml,
     load_toml_file,
     parse_dotenv,
+    read_regular_text,
     task_id_from_toml,
     write_executable,
 )
 from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+compose_var_re = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:[^}]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
+)
+compose_filenames = (
+    "docker-compose.yaml",
+    "docker-compose.yml",
+    "compose.yaml",
+    "compose.yml",
+)
 builtin_agents = frozenset({"oracle", "nop"})
 default_test_jobs = 4
 job_timestamp_format = "%Y%m%d-%H%M%S"
 ignored_project_dirs = frozenset({"job", "tasks", "dist", "build"})
+
+host_runtime_env_names = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+host_runtime_env_prefixes = ("LC_", "XDG_", "HARBOR_")
+backend_host_env_names: dict[str, frozenset[str]] = {
+    "docker": frozenset(
+        {
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "DOCKER_CONFIG",
+            "DOCKER_TLS_VERIFY",
+            "DOCKER_CERT_PATH",
+            "DOCKER_API_VERSION",
+            "DOCKER_BUILDKIT",
+            "COMPOSE_DOCKER_CLI_BUILD",
+        }
+    ),
+    "modal": frozenset(
+        {
+            "MODAL_TOKEN_ID",
+            "MODAL_TOKEN_SECRET",
+            "MODAL_ENVIRONMENT",
+            "MODAL_PROFILE",
+            "MODAL_CONFIG_PATH",
+        }
+    ),
+}
 
 blocked_host_env_prefixes = (
     "LD_",
@@ -72,6 +135,7 @@ class agent_preset(BaseModel):
 class ria_config(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
+    env: dict[str, str] = Field(default_factory=dict)
     agent: dict[str, agent_preset] = Field(default_factory=dict)
 
 
@@ -146,6 +210,61 @@ def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:
     return {
         key: value for key, value in dotenv.items() if not is_blocked_host_env_key(key)
     }
+
+
+def load_env_lookup(project_root: Path) -> dict[str, str]:
+    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
+    return {**dotenv, **os.environ}
+
+
+def select_harbor_host_env(
+    env_backend: str, host_env: Mapping[str, str]
+) -> dict[str, str]:
+    backend_names = backend_host_env_names.get(env_backend, frozenset())
+    return {
+        key: value
+        for key, value in host_env.items()
+        if key in host_runtime_env_names
+        or key in backend_names
+        or key.startswith(host_runtime_env_prefixes)
+    }
+
+
+def extract_compose_interpolated_vars(text: str) -> set[str]:
+    without_escaped = text.replace("$$", "")
+    found: set[str] = set()
+    for match in compose_var_re.finditer(without_escaped):
+        name = match.group(1) or match.group(2)
+        if name:
+            found.add(name)
+    return found
+
+
+def reject_compose_env_exposure(
+    task_dir: Path,
+    *,
+    child_env: Mapping[str, str],
+    allowed_vars: frozenset[str],
+) -> None:
+    env_dir = task_dir / "environment"
+    for filename in compose_filenames:
+        compose_path = env_dir / filename
+        try:
+            _ = os.lstat(compose_path)
+        except FileNotFoundError:
+            continue
+        compose_text = read_regular_text(compose_path, context=filename)
+        referenced = extract_compose_interpolated_vars(compose_text)
+        exposed = sorted(
+            name
+            for name in referenced
+            if name in child_env and name not in allowed_vars
+        )
+        if exposed:
+            joined = ", ".join(exposed)
+            raise ValueError(
+                f"{filename} interpolates unapproved host env var(s): {joined}; declare shared sidecar vars under [env] in ria.toml"
+            )
 
 
 def expand_env_value(key: str, template: str, base_env: Mapping[str, str]) -> str:
@@ -234,7 +353,8 @@ def build_harbor_command(
     env_backend: str,
     model: str | None,
     effort: str | None,
-    base_env: Mapping[str, str],
+    lookup_env: Mapping[str, str],
+    shared_env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     cmd = base_harbor_command(
         task_dir, job_dir, agent=preset.agent, env_backend=env_backend
@@ -250,8 +370,14 @@ def build_harbor_command(
     for key, val in preset.kwargs.items():
         cmd.extend(["--ak", f"{key}={format_kwarg(val)}"])
 
-    expanded = expand_env(preset.env, base_env)
-    return cmd, {**base_env, **expanded}, tuple(sorted(expanded.keys()))
+    expanded_shared = expand_env(shared_env or {}, lookup_env)
+    expanded_preset = expand_env(preset.env, lookup_env)
+    explicit_env = {**expanded_shared, **expanded_preset}
+    child_env = {
+        **select_harbor_host_env(env_backend, os.environ),
+        **explicit_env,
+    }
+    return cmd, child_env, tuple(sorted(explicit_env.keys()))
 
 
 def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]:
@@ -276,11 +402,6 @@ def resolve_task_context(
         root.resolve() if root is not None else find_project_root(resolved_task)
     )
     return resolved_task, task_id, project_root
-
-
-def load_host_env(project_root: Path) -> dict[str, str]:
-    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
-    return {**dotenv, **os.environ}
 
 
 def resolve_job_dir(
@@ -329,22 +450,28 @@ def run_task(
 ) -> run_result:
     """Run a built Harbor task via `harbor run` using a `ria.toml` preset."""
     resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
-    preset = resolve_preset(agent, load_config(project_root))
-    base_env = load_host_env(project_root)
+    cfg = load_config(project_root)
+    preset = resolve_preset(agent, cfg)
+    lookup_env = load_env_lookup(project_root)
+    allowed_compose_vars = frozenset(cfg.env.keys())
     job_dir = resolve_job_dir(project_root, task_id, tag="qa" if qa else "", into=into)
 
     if dry_run:
         if qa:
             with tempfile.TemporaryDirectory(prefix="ria-qa-check-") as tmp_root:
                 _ = stage_qa_task_in_tempdir(resolved_task, task_id, tmp_root)
-        cmd, _, env_keys = build_harbor_command(
+        cmd, child_env, env_keys = build_harbor_command(
             resolved_task,
             job_dir,
             preset,
             env_backend=env,
             model=model,
             effort=effort,
-            base_env=base_env,
+            lookup_env=lookup_env,
+            shared_env=cfg.env,
+        )
+        reject_compose_env_exposure(
+            resolved_task, child_env=child_env, allowed_vars=allowed_compose_vars
         )
         return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
 
@@ -358,7 +485,11 @@ def run_task(
             env_backend=env,
             model=model,
             effort=effort,
-            base_env=base_env,
+            lookup_env=lookup_env,
+            shared_env=cfg.env,
+        )
+        reject_compose_env_exposure(
+            target, child_env=child_env, allowed_vars=allowed_compose_vars
         )
         proc = subprocess.run(cmd, env=child_env, check=False)
 
@@ -497,10 +628,14 @@ def run_one_test_case(
     suite_job_dir: Path,
     env: str,
     child_env: Mapping[str, str],
+    allowed_compose_vars: frozenset[str],
     capture_log: bool,
 ) -> test_case_result:
     staged_task = tmp_base / f"{idx:02d}-{kind}-{script.stem}"
     stage_oracle_script_into_task(resolved_task, staged_task, script)
+    reject_compose_env_exposure(
+        staged_task, child_env=child_env, allowed_vars=allowed_compose_vars
+    )
     case_job_dir = suite_job_dir / f"{kind}-{script.stem}"
     cmd = base_harbor_command(
         staged_task, case_job_dir, agent="oracle", env_backend=env
@@ -520,6 +655,7 @@ def execute_test_cases(
     suite_job_dir: Path,
     env: str,
     child_env: Mapping[str, str],
+    allowed_compose_vars: frozenset[str],
     workers: int,
 ) -> tuple[test_case_result, ...]:
     capture_log = workers > 1
@@ -537,6 +673,7 @@ def execute_test_cases(
                     suite_job_dir=suite_job_dir,
                     env=env,
                     child_env=child_env,
+                    allowed_compose_vars=allowed_compose_vars,
                     capture_log=capture_log,
                 )
                 for idx, (kind, script) in indexed
@@ -553,6 +690,7 @@ def execute_test_cases(
                     suite_job_dir=suite_job_dir,
                     env=env,
                     child_env=child_env,
+                    allowed_compose_vars=allowed_compose_vars,
                     capture_log=capture_log,
                 )
                 for idx, (kind, script) in indexed
@@ -574,6 +712,12 @@ def run_tests(
         raise ValueError(f"jobs must be >= 1, got {jobs}")
 
     resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
+    cfg = load_config(project_root)
+    lookup_env = load_env_lookup(project_root)
+    allowed_compose_vars = frozenset(cfg.env.keys())
+    expanded_shared = expand_env(cfg.env, lookup_env)
+    child_env = {**select_harbor_host_env(env, os.environ), **expanded_shared}
+
     tests_dir = (
         tests.resolve() if tests is not None else discover_tests_dir(project_root)
     )
@@ -581,13 +725,13 @@ def run_tests(
     require_harbor_cli()
 
     suite_job_dir = resolve_job_dir(project_root, task_id, tag="test", into=into)
-    child_env = load_host_env(project_root)
     cases = execute_test_cases(
         scripts,
         resolved_task=resolved_task,
         suite_job_dir=suite_job_dir,
         env=env,
         child_env=child_env,
+        allowed_compose_vars=allowed_compose_vars,
         workers=min(jobs, len(scripts)),
     )
     return test_suite_result(task_id=task_id, job_dir=suite_job_dir, cases=cases)

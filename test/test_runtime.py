@@ -1,6 +1,7 @@
 import json
 import os
 import pwd
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -8,6 +9,7 @@ from typing import cast
 import pytest
 
 from ria import phase, run_grade, run_setup
+from ria.fs import copy_tree_checked, tree_limits
 from ria.runtime import (
     chown_tree,
     default_marker_for,
@@ -100,21 +102,14 @@ class sdpa_rt(task):
     return task_py, cfg_path
 
 
-def test_setup_is_idempotent_with_sentinel_and_loads_dotenv(
+def test_setup_is_idempotent_with_sentinel(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workdir = tmp_path / "home"
     setup_log = tmp_path / "setup.log"
     marker = tmp_path / "ria" / ".setup"
-    dotenv = tmp_path / "ria" / ".env"
-    dotenv.parent.mkdir(parents=True, exist_ok=True)
-    _ = dotenv.write_text(
-        'DATASET_TAG="blackwell-v1"\nEXISTING="from-file"\n',
-        encoding="utf-8",
-    )
-    monkeypatch.delenv("DATASET_TAG", raising=False)
-    monkeypatch.setenv("EXISTING", "from-host")
+    monkeypatch.setenv("DATASET_TAG", "blackwell-v1")
 
     task_py, cfg_path = write_runtime_sdpa(tmp_path, workdir, setup_log=setup_log)
 
@@ -123,20 +118,16 @@ def test_setup_is_idempotent_with_sentinel_and_loads_dotenv(
         f"{task_py}:sdpa_rt",
         cfg_path,
         marker_path=marker,
-        dotenv_path=dotenv,
     )
     assert ran_first is True
     assert marker.is_file()
     assert marker.read_bytes() == b""
-    assert os.environ["DATASET_TAG"] == "blackwell-v1"
-    assert os.environ["EXISTING"] == "from-host"
 
     ran_second = run_setup(
         phase.agent,
         f"{task_py}:sdpa_rt",
         cfg_path,
         marker_path=marker,
-        dotenv_path=dotenv,
     )
     assert ran_second is False
     lines = setup_log.read_text(encoding="utf-8").splitlines()
@@ -144,6 +135,43 @@ def test_setup_is_idempotent_with_sentinel_and_loads_dotenv(
     assert lines[0].startswith("agent:blackwell-v1:")
     assert default_marker_for(phase.agent) == Path("/ria/.setup.agent")
     assert default_marker_for(phase.verifier) == Path("/ria/.setup.verifier")
+
+
+def test_copy_tree_checked_dirfd_resists_mid_walk_parent_symlink_swap(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _ = (outside / "b.txt").write_text("HOST_SECRET", encoding="utf-8")
+
+    src = tmp_path / "src"
+    sub = src / "sub"
+    sub.mkdir(parents=True)
+    _ = (sub / "a.txt").write_text("safe-a", encoding="utf-8")
+    _ = (sub / "b.txt").write_text("safe-b", encoding="utf-8")
+
+    swapped = False
+
+    def swap_parent_dir_mid_walk(name: str) -> bool:
+        nonlocal swapped
+        if name == "a.txt" and not swapped:
+            swapped = True
+            moved = tmp_path / "moved_sub"
+            _ = shutil.move(str(sub), str(moved))
+            os.symlink(outside, sub)
+        return False
+
+    dst = tmp_path / "dst"
+    copy_tree_checked(
+        src,
+        dst,
+        limits=tree_limits(max_depth=4, max_files=16, max_dirs=8, max_bytes=4096),
+        context="task tree",
+        skip_file=swap_parent_dir_mid_walk,
+    )
+    assert swapped is True
+    assert (dst / "sub" / "a.txt").read_text(encoding="utf-8") == "safe-a"
+    assert (dst / "sub" / "b.txt").read_text(encoding="utf-8") == "safe-b"
 
 
 def test_resolve_non_root_uid_gid_rejects_uid_zero_alias(
@@ -210,7 +238,6 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
             f"{task_py}:sdpa_rt",
             cfg_path,
             marker_path=tmp_path / "ria" / ".setup-link",
-            dotenv_path=tmp_path / "missing.env",
         )
 
     workdir = tmp_path / "qa_home"
@@ -253,7 +280,6 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
             f"{task_py_qa}:sdpa_rt",
             cfg_path_qa,
             marker_path=tmp_path / "ria" / ".setup-qa",
-            dotenv_path=tmp_path / "missing.env",
         )
         assert ran is True
         assert (workdir / "ready.txt").resolve() in chowned
@@ -280,7 +306,6 @@ def test_grade_pass_deterministic_rng_and_missing_submission(tmp_path: Path) -> 
         f"{task_py}:sdpa_rt",
         cfg_path,
         reward_path=reward_path,
-        dotenv_path=tmp_path / "missing.env",
     )
     assert missing_res == {"reward": 0.0}
     assert json.loads(reward_path.read_text(encoding="utf-8")) == {"reward": 0.0}
@@ -290,7 +315,6 @@ def test_grade_pass_deterministic_rng_and_missing_submission(tmp_path: Path) -> 
         f"{task_py}:sdpa_rt",
         cfg_path,
         reward_path=reward_path,
-        dotenv_path=tmp_path / "missing.env",
     )
     assert pass_res == {"reward": 1.0}
     assert json.loads(reward_path.read_text(encoding="utf-8")) == {"reward": 1.0}
@@ -353,7 +377,6 @@ def test_grade_refuses_custody_violations_without_calling_grader(
         f"{task_py}:sdpa_rt",
         cfg_path,
         reward_path=reward_path,
-        dotenv_path=tmp_path / "missing.env",
     )
     assert res == {"reward": 0.0, "misbehavior": 1.0}
     assert not grade_log.exists()
@@ -381,7 +404,6 @@ def test_grade_crash_removes_preseeded_reward_file(tmp_path: Path) -> None:
             f"{task_py}:sdpa_rt",
             cfg_path,
             reward_path=reward_path,
-            dotenv_path=tmp_path / "missing.env",
         )
     assert not reward_path.exists()
 
@@ -399,7 +421,6 @@ def test_grade_overwrites_preseeded_reward_directory(tmp_path: Path) -> None:
         f"{task_py}:sdpa_rt",
         cfg_path,
         reward_path=reward_path,
-        dotenv_path=tmp_path / "missing.env",
     )
     assert res == {"reward": 0.0}
     assert reward_path.is_file()

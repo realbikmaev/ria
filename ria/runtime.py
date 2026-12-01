@@ -12,10 +12,10 @@ from typing import cast
 
 from ria.codegen import resolve_task_class
 from ria.fs import (
+    copy_dir_fd_checked,
     copy_regular_file,
-    copy_tree_checked,
     file_mode,
-    parse_dotenv,
+    open_dir_checked,
     private_dir_mode,
     private_file_mode,
     tree_limits,
@@ -25,7 +25,6 @@ from ria.harbor import harbor, submission, validate_agent_user, validate_stage_w
 from ria.task import phase, task
 
 default_marker_dir = Path("/ria")
-default_dotenv = Path("/ria/.env")
 default_reward = Path("/logs/verifier/reward.json")
 reward_json_indent = 2
 dangerous_env_prefixes = ("LD_", "PYTHON")
@@ -44,13 +43,6 @@ dangerous_env_names = frozenset(
 
 def default_marker_for(run_phase: phase) -> Path:
     return default_marker_dir / f".setup.{run_phase}"
-
-
-def load_dotenv(path: Path) -> None:
-    if path.is_symlink() or not path.is_file():
-        return
-    for key, value in parse_dotenv(path.read_text(encoding="utf-8")).items():
-        _ = os.environ.setdefault(key, value)
 
 
 def is_trusted_path_entry(
@@ -220,76 +212,107 @@ def chown_tree(
             os.lchown(base / name, uid, gid)
 
 
-def check_submission_parents(
-    workdir: Path, rel: PurePosixPath, label: str
-) -> tuple[bool, str | None]:
-    cursor = workdir
-    for part in rel.parts[:-1]:
-        cursor = cursor / part
-        try:
-            st = os.lstat(cursor)
-        except FileNotFoundError:
-            return False, None
-        if stat.S_ISLNK(st.st_mode):
-            return False, f"symlink in submission path: {label}"
-        if not stat.S_ISDIR(st.st_mode):
-            return False, f"non-directory parent in submission path: {label}"
-    return True, None
+def open_submission_parent_fd(
+    workdir_fd: int,
+    rel: PurePosixPath,
+    label: str,
+) -> tuple[int | None, str | None]:
+    cur_fd = workdir_fd
+    try:
+        for part in rel.parts[:-1]:
+            try:
+                st = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if cur_fd != workdir_fd:
+                    os.close(cur_fd)
+                return None, None
+            if stat.S_ISLNK(st.st_mode):
+                if cur_fd != workdir_fd:
+                    os.close(cur_fd)
+                return None, f"symlink in submission path: {label}"
+            if not stat.S_ISDIR(st.st_mode):
+                if cur_fd != workdir_fd:
+                    os.close(cur_fd)
+                return None, f"non-directory parent in submission path: {label}"
+            next_fd = open_dir_checked(
+                part, label=label, context=f"submission {label}", dir_fd=cur_fd
+            )
+            if cur_fd != workdir_fd:
+                os.close(cur_fd)
+            cur_fd = next_fd
+    except (ValueError, OSError) as err:
+        if cur_fd != workdir_fd:
+            os.close(cur_fd)
+        return None, str(err)
+    return cur_fd, None
 
 
 def stage_one_submission(
-    workdir: Path,
+    workdir_fd: int,
     sub: submission,
     staging_root: Path,
 ) -> str | None:
     rel = PurePosixPath(sub.path)
-    parents_ok, parent_err = check_submission_parents(workdir, rel, sub.path)
-    if not parents_ok:
+    parent_fd, parent_err = open_submission_parent_fd(workdir_fd, rel, sub.path)
+    if parent_fd is None:
         return parent_err
 
-    target = workdir / Path(*rel.parts)
     try:
-        st = os.lstat(target)
-    except FileNotFoundError:
-        return None
+        leaf = rel.parts[-1]
+        try:
+            st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
 
-    dst = staging_root / Path(*rel.parts)
-    context = f"submission {sub.path}"
-    match stat.S_IFMT(st.st_mode):
-        case stat.S_IFLNK:
-            return f"symlink refused for submission: {sub.path}"
-        case stat.S_IFREG:
-            try:
-                _ = copy_regular_file(
-                    target,
-                    dst,
-                    remaining_bytes=sub.max_bytes,
-                    label=sub.path,
-                    context=context,
+        dst = staging_root / Path(*rel.parts)
+        context = f"submission {sub.path}"
+        match stat.S_IFMT(st.st_mode):
+            case stat.S_IFLNK:
+                return f"symlink refused for submission: {sub.path}"
+            case stat.S_IFREG:
+                try:
+                    _ = copy_regular_file(
+                        leaf,
+                        dst,
+                        remaining_bytes=sub.max_bytes,
+                        label=sub.path,
+                        context=context,
+                        dir_fd=parent_fd,
+                    )
+                except (ValueError, OSError) as err:
+                    return str(err)
+                return None
+            case stat.S_IFDIR:
+                limits = tree_limits(
+                    max_depth=sub.max_depth,
+                    max_files=sub.max_files,
+                    max_bytes=sub.max_bytes,
+                    max_dirs=sub.max_files * sub.max_depth,
                 )
-            except (ValueError, OSError) as err:
-                return str(err)
-            return None
-        case stat.S_IFDIR:
-            limits = tree_limits(
-                max_depth=sub.max_depth,
-                max_files=sub.max_files,
-                max_bytes=sub.max_bytes,
-                max_dirs=sub.max_files * sub.max_depth,
-            )
-            try:
-                copy_tree_checked(
-                    target,
-                    dst,
-                    limits=limits,
-                    context=context,
-                    label_root=workdir,
-                )
-            except (ValueError, OSError) as err:
-                return str(err)
-            return None
-        case _:
-            return f"special file refused for submission: {sub.path}"
+                try:
+                    target_fd = open_dir_checked(
+                        leaf, label=sub.path, context=context, dir_fd=parent_fd
+                    )
+                except (ValueError, OSError) as err:
+                    return str(err)
+                try:
+                    copy_dir_fd_checked(
+                        target_fd,
+                        dst,
+                        limits=limits,
+                        context=context,
+                        rel_root=rel,
+                    )
+                except (ValueError, OSError) as err:
+                    return str(err)
+                finally:
+                    os.close(target_fd)
+                return None
+            case _:
+                return f"special file refused for submission: {sub.path}"
+    finally:
+        if parent_fd != workdir_fd:
+            os.close(parent_fd)
 
 
 def stage_submissions(
@@ -297,11 +320,22 @@ def stage_submissions(
     submissions: Sequence[submission],
     staging_root: Path,
 ) -> str | None:
-    for sub in submissions:
-        err = stage_one_submission(workdir, sub, staging_root)
-        if err is not None:
-            return err
-    return None
+    try:
+        workdir_fd = open_dir_checked(
+            workdir, label=str(workdir), context="submission workdir"
+        )
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError) as err:
+        return str(err)
+    try:
+        for sub in submissions:
+            err = stage_one_submission(workdir_fd, sub, staging_root)
+            if err is not None:
+                return err
+        return None
+    finally:
+        os.close(workdir_fd)
 
 
 def load_task_and_spec(task_spec: str, config_path: Path) -> tuple[task, harbor]:
@@ -316,14 +350,12 @@ def run_setup(
     config_path: Path,
     *,
     marker_path: Path | None = None,
-    dotenv_path: Path | None = None,
 ) -> bool:
     """Run idempotent phase setup; returns True if executed, False if already done."""
     marker = marker_path if marker_path is not None else default_marker_for(run_phase)
     if marker.exists():
         return False
 
-    load_dotenv(dotenv_path if dotenv_path is not None else default_dotenv)
     item, spec = load_task_and_spec(task_spec, config_path)
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
@@ -381,7 +413,6 @@ def run_grade(
     config_path: Path,
     *,
     reward_path: Path | None = None,
-    dotenv_path: Path | None = None,
 ) -> dict[str, float]:
     """Sanitize env, stage submissions under custody, grade, and write reward atomically."""
     reward_file = reward_path if reward_path is not None else default_reward
@@ -390,7 +421,6 @@ def run_grade(
     remove_path_force(misbehavior_file)
 
     sanitize_env()
-    load_dotenv(dotenv_path if dotenv_path is not None else default_dotenv)
     item, spec = load_task_and_spec(task_spec, config_path)
     assert spec.agent.workdir is not None
     assert spec.verifier.workdir is not None

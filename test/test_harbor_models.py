@@ -87,16 +87,52 @@ def test_image_dsl_immutable_and_pin_detection() -> None:
     assert image.from_base("localhost:5000/sdpa:1.2").is_pinned is False
 
 
-def test_image_from_dockerfile_forbids_layering() -> None:
-    raw = image.from_dockerfile(Path("sdpa/Dockerfile"))
+def test_image_from_dockerfile_forbids_layering_and_checks_pins(tmp_path: Path) -> None:
+    pinned_df = tmp_path / "Dockerfile.pinned"
+    _ = pinned_df.write_text(
+        f"""FROM --platform=linux/amd64 nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{valid_digest} AS builder
+COPY --from=ghcr.io/astral-sh/uv@sha256:{valid_digest} /uv /usr/local/bin/uv
+FROM scratch
+COPY --from=builder /usr/local/bin/uv /uv
+COPY --from=0 /usr/local/bin/uv /uv2
+""",
+        encoding="utf-8",
+    )
+    raw = image.from_dockerfile(pinned_df)
     assert raw.is_pinned is True
-    assert raw.dockerfile == Path("sdpa/Dockerfile")
+    assert raw.dockerfile == pinned_df
+
+    unpinned_from_df = tmp_path / "Dockerfile.unpinned_from"
+    _ = unpinned_from_df.write_text(
+        "FROM nvidia/cuda:12.8.0-devel-ubuntu24.04\n",
+        encoding="utf-8",
+    )
+    assert image.from_dockerfile(unpinned_from_df).is_pinned is False
+
+    unpinned_copy_df = tmp_path / "Dockerfile.unpinned_copy"
+    _ = unpinned_copy_df.write_text(
+        f"""FROM nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{valid_digest}
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+""",
+        encoding="utf-8",
+    )
+    assert image.from_dockerfile(unpinned_copy_df).is_pinned is False
+    assert image.from_dockerfile(tmp_path / "missing.Dockerfile").is_pinned is False
 
     with pytest.raises(ValueError, match="from_dockerfile"):
         _ = raw.apt("git")
 
     with pytest.raises(ValueError, match="exactly one"):
         _ = image()
+
+
+def test_setup_config_rejects_persisted_env_field() -> None:
+    cfg = setup_config(timeout_sec=300, hosts=["huggingface.co"])
+    assert cfg.timeout_sec == 300
+    assert cfg.hosts == ["huggingface.co"]
+
+    with pytest.raises(ValidationError):
+        _ = setup_config.model_validate({"env": {"HF_TOKEN": "secret"}})
 
 
 def test_container_validates_resources_and_venv() -> None:

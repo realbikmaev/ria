@@ -87,7 +87,9 @@ class sdpa(task):
     @override
     def build(self) -> harbor:
         box = container(
-            image=image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04").apt("ninja-build"),
+            image=image.from_base(
+                "nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ).apt("ninja-build"),
             gpus=1,
             gpu_types=["B200"],
         )
@@ -130,7 +132,7 @@ ria run tasks/nvfp4-mha-1k -a codex       # run a task using a ria.toml preset
 ria run tasks/nvfp4-mha-1k -a codex --qa  # audit the built task for reward hacks
 ```
 
-Generated tasks are hardened by default. Agents run as non-root (`agent`) with no network access beyond allowed API hosts, verifiers run in a separate container, and task code, configs, and `.env` secrets stay root-only under `/ria/`. Before `grade(out)` runs, `ria` copies declared `submissions` into an isolated root-owned directory (scoring `0.0` on symlinks, hardlinks, FIFOs, device files, or size violations), strips untrusted loader and Python env vars, and writes the reward file last by atomic rename.
+Generated tasks are hardened by default. Base, verifier, sidecar, and raw-Dockerfile images must be pinned by `@sha256:` digest (unless `--allow-unpinned` is passed). Agents run as non-root (`agent`) with no network access beyond allowed API hosts, verifiers run in a separate container, and task code and configs stay root-only under `/ria/` without baking credentials into build contexts or image layers (verifier runtime secrets are passed through `verifier=stage(env=...)` and `[env]` in `ria.toml`). Before `grade(out)` runs, `ria` strips untrusted loader and Python env vars, sanitizes `PATH`, copies declared `submissions` through pinned directory descriptors into an isolated root-owned directory (scoring `0.0` on symlinks, hardlinks, FIFOs, device files, or size violations), and writes the reward file last by atomic rename.
 
 `dataset(repo=..., revision=...)` requires a 40-character Hugging Face commit SHA and rejects branches and tags. Heavy files stay out of Docker layers and download during `setup()` using `setup_config(hosts=[...])`.
 
