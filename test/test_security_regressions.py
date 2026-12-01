@@ -251,6 +251,16 @@ COPY --from=evil:latest /etc/hostname /tmp/x
             f"\ufeff# syntax=evil/frontend:1\nFROM {pinned_image}\n",
             "evil/frontend:1",
         ),
+        (
+            "Dockerfile.tab_heredoc",
+            f"FROM {pinned_image}\nCOPY\t<<EOF /tmp/note\nFROM scratch AS unpin\nEOF\nCOPY --from=unpin /etc/hostname /tmp/x\n",
+            "unpin",
+        ),
+        (
+            "Dockerfile.arith_shift",
+            f"FROM {pinned_image}\nRUN x=$((1<<EOF))\nFROM evil:latest\nRUN <<EOF\ntrue\nEOF\n",
+            "evil:latest",
+        ),
     ):
         df = tmp_path / name
         _ = df.write_text(body, encoding="utf-8")

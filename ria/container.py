@@ -12,8 +12,11 @@ sha256_prefix = "@sha256:"
 sha256_digest_re = re.compile(r"[0-9a-f]{64}")
 env_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 parser_directive_re = re.compile(r"^#\s*([A-Za-z]+)\s*=\s*(.+?)\s*$")
+dockerfile_opcode_re = re.compile(r"^\s*([^\s]+)(?:\s+|$)")
+stage_name_re = re.compile(r"[a-z][a-z0-9._-]*")
 heredoc_instructions = frozenset({"RUN", "COPY", "ADD"})
 heredoc_stop_chars = frozenset(" \t\r\n'\"&|;<>()")
+heredoc_run_pre_chars = frozenset(" \t;&|(")
 min_port = 1
 max_port = 65_535
 ascii_space = 32
@@ -74,21 +77,70 @@ def parse_dockerfile_directives(
     return escape_char, unpinned_directives, idx
 
 
-def heredoc_scan_start(line: str) -> int | None:
-    stripped = line.lstrip()
-    lead = len(line) - len(stripped)
-    first, sep, rest = stripped.partition(" ")
-    opcode = first.upper()
-    offset = lead + len(first) + (1 if sep else 0)
+def heredoc_scan_start(line: str) -> tuple[str, int] | None:
+    match = dockerfile_opcode_re.match(line)
+    if match is None:
+        return None
+    opcode = match.group(1).upper()
+    offset = match.end()
     if opcode == "ONBUILD":
-        rest_stripped = rest.lstrip()
-        offset += len(rest) - len(rest_stripped)
-        second, sep2, _ = rest_stripped.partition(" ")
-        opcode = second.upper()
-        offset += len(second) + (1 if sep2 else 0)
+        second = dockerfile_opcode_re.match(line[offset:])
+        if second is None:
+            return None
+        opcode = second.group(1).upper()
+        offset += second.end()
     if opcode not in heredoc_instructions:
         return None
-    return offset
+    return opcode, offset
+
+
+def skip_double_paren_expr(line: str, start: int) -> int:
+    n = len(line)
+    idx = start
+    depth = 2
+    in_single = False
+    in_double = False
+    while idx < n and depth > 0:
+        ch = line[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if in_double:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "\\" and idx + 1 < n:
+            idx += 2
+            continue
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        idx += 1
+    return idx
+
+
+def is_heredoc_boundary(line: str, idx: int, start_offset: int, opcode: str) -> bool:
+    if idx == start_offset:
+        return True
+    prev = line[idx - 1]
+    if opcode in {"COPY", "ADD"}:
+        return prev.isspace()
+    if prev in heredoc_run_pre_chars:
+        return True
+    return prev.isdigit() and (
+        idx - 1 == start_offset or line[idx - 2] in heredoc_run_pre_chars
+    )
 
 
 def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
@@ -118,9 +170,10 @@ def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
 
 
 def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
-    start_offset = heredoc_scan_start(line)
-    if start_offset is None:
+    header = heredoc_scan_start(line)
+    if header is None:
         return []
+    opcode, start_offset = header
     found: list[tuple[str, bool]] = []
     idx = start_offset
     n = len(line)
@@ -152,7 +205,20 @@ def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
         if ch == "\\" and idx + 1 < n:
             idx += 2
             continue
-        if line[idx : idx + 2] == "<<" and line[idx : idx + 3] != "<<<":
+        if opcode == "RUN":
+            if line[idx : idx + 3] == "$((":
+                idx = skip_double_paren_expr(line, idx + 3)
+                continue
+            if line[idx : idx + 2] == "((" and (
+                idx == start_offset or line[idx - 1] in heredoc_run_pre_chars
+            ):
+                idx = skip_double_paren_expr(line, idx + 2)
+                continue
+        if (
+            line[idx : idx + 2] == "<<"
+            and line[idx : idx + 3] != "<<<"
+            and is_heredoc_boundary(line, idx, start_offset, opcode)
+        ):
             pos = idx + 2
             strip_tabs = False
             if pos < n and line[pos] == "-":
@@ -271,7 +337,9 @@ def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
                 ):
                     unpinned.append(ref)
                 if len(args) >= dockerfile_as_min_tokens and args[1].upper() == "AS":
-                    stages.add(args[2].lower())
+                    stage_name = args[2].lower()
+                    if stage_name_re.fullmatch(stage_name):
+                        stages.add(stage_name)
             case "COPY" | "ADD":
                 for tok in tokens[1:]:
                     if not tok.startswith("--"):
