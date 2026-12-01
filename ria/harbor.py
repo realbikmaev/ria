@@ -1,10 +1,13 @@
-from collections.abc import Sequence
+import ipaddress
+import math
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import ClassVar, Self
+from typing import ClassVar, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ria.container import container
+from ria.container import container, validate_env_key
 
 default_agent_user = "agent"
 default_verifier_user = "root"
@@ -15,12 +18,56 @@ default_submission_max_files = 1000
 default_submission_max_bytes = 10 * 1024 * 1024
 ascii_space = 32
 ascii_del = 127
+min_wildcard_labels = 2
+ascii_digits_re = re.compile(r"[0-9]+")
+posix_account_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+hostname_label_re = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+blocked_allowlist_hosts = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.goog",
+        "metadata.google.internal",
+        "host.docker.internal",
+        "gateway.docker.internal",
+        "host.containers.internal",
+    }
+)
+blocked_allowlist_suffixes = (".localhost", ".local", ".internal")
+
+protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("artifacts",),
+        ("metadata", "task_id"),
+        ("agent", "user"),
+        ("agent", "network_mode"),
+        ("agent", "allowed_hosts"),
+        ("environment", "workdir"),
+        ("environment", "healthcheck"),
+        ("environment", "network_mode"),
+        ("environment", "allowed_hosts"),
+        ("verifier", "environment_mode"),
+        ("verifier", "user"),
+        ("verifier", "network_mode"),
+        ("verifier", "allowed_hosts"),
+        ("verifier", "environment", "workdir"),
+        ("verifier", "environment", "network_mode"),
+        ("verifier", "environment", "allowed_hosts"),
+    }
+)
 
 reserved_agent_workdir_exact = frozenset(
     {
         PurePosixPath("/"),
+        PurePosixPath("/home"),
+        PurePosixPath("/tmp"),
+        PurePosixPath("/private/tmp"),
         PurePosixPath("/var"),
+        PurePosixPath("/var/tmp"),
         PurePosixPath("/private/var"),
+        PurePosixPath("/private/var/tmp"),
     }
 )
 
@@ -51,12 +98,97 @@ def has_control_chars(value: str) -> bool:
     return any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in value)
 
 
+def is_restricted_ip_or_network(raw: str) -> bool | None:
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+        except ValueError:
+            return None
+        return (
+            net.prefixlen == 0
+            or net.is_unspecified
+            or net.is_loopback
+            or net.is_link_local
+            or net.is_private
+            or net.is_multicast
+            or net.is_reserved
+            or not net.is_global
+        )
+    return (
+        addr.is_unspecified
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_private
+        or addr.is_multicast
+        or addr.is_reserved
+        or not addr.is_global
+    )
+
+
+def validate_allowed_host(host: str) -> str:
+    if (
+        not host
+        or host != host.strip()
+        or has_control_chars(host)
+        or any(ch.isspace() for ch in host)
+        or host.startswith("-")
+    ):
+        raise ValueError(f"invalid allowed host: {host!r}")
+    ip_check = is_restricted_ip_or_network(host)
+    if ip_check is True:
+        raise ValueError(
+            f"allowed host cannot target non-global/private/metadata IP or CIDR: {host!r}"
+        )
+    if ip_check is False:
+        return host
+
+    lowered = host.lower().rstrip(".")
+    if not lowered or any(ch in lowered for ch in ("/", ":", "@", "?", "#")):
+        raise ValueError(f"invalid allowed hostname: {host!r}")
+    if lowered in blocked_allowlist_hosts or lowered.endswith(
+        blocked_allowlist_suffixes
+    ):
+        raise ValueError(
+            f"allowed host cannot target local or metadata hostname: {host!r}"
+        )
+
+    is_wildcard = lowered.startswith("*.")
+    check_domain = lowered[2:] if is_wildcard else lowered
+    if "*" in check_domain:
+        raise ValueError(f"invalid wildcard host pattern: {host!r}")
+    labels = check_domain.split(".")
+    if is_wildcard and len(labels) < min_wildcard_labels:
+        raise ValueError(
+            f"wildcard allowed host must specify at least a domain and TLD: {host!r}"
+        )
+    if not all(hostname_label_re.fullmatch(label) for label in labels):
+        raise ValueError(f"invalid allowed hostname: {host!r}")
+    return host
+
+
+def validate_allowed_hosts(hosts: Sequence[str]) -> list[str]:
+    return [validate_allowed_host(host) for host in hosts]
+
+
 def validate_stage_workdir(workdir: str, *, allow_system: bool) -> str:
-    if not workdir or workdir != workdir.strip() or has_control_chars(workdir):
+    if (
+        not workdir
+        or workdir != workdir.strip()
+        or has_control_chars(workdir)
+        or any(ch.isspace() for ch in workdir)
+        or "\\" in workdir
+        or "$" in workdir
+    ):
         raise ValueError(f"stage workdir must be a clean POSIX path, got {workdir!r}")
     if not workdir.startswith("/"):
         raise ValueError(
             f"stage workdir must be an absolute POSIX path, got {workdir!r}"
+        )
+    if "//" in workdir:
+        raise ValueError(
+            f"stage workdir must not contain repeated slashes, got {workdir!r}"
         )
     raw_parts = [part for part in workdir.split("/") if part]
     if "." in raw_parts or ".." in raw_parts:
@@ -77,26 +209,28 @@ def validate_stage_workdir(workdir: str, *, allow_system: bool) -> str:
     return parsed.as_posix()
 
 
-def reject_root_id_token(token: str, *, label: str) -> None:
+def validate_account_token(token: str, *, label: str, allow_root: bool) -> None:
     if not token:
-        raise ValueError(f"invalid agent {label}: empty")
-    if token.lower() == "root":
-        raise ValueError("agent stage cannot run as root")
-    try:
+        raise ValueError(f"invalid {label}: empty")
+    if ascii_digits_re.fullmatch(token):
         numeric = int(token)
-    except ValueError:
+        if not allow_root and numeric <= 0:
+            raise ValueError("agent stage cannot run as root or non-positive uid")
         return
-    if numeric <= 0:
-        raise ValueError("agent stage cannot run as root or non-positive uid")
+    if not posix_account_re.fullmatch(token):
+        raise ValueError(f"invalid {label}: {token!r}")
+    if not allow_root and token.lower() == "root":
+        raise ValueError("agent stage cannot run as root")
 
 
-def validate_agent_user(user: str | int) -> str | int:
+def validate_stage_user(user: str | int, *, allow_root: bool) -> str | int:
+    role = "stage" if allow_root else "agent"
     match user:
         case bool():
-            raise TypeError("agent user cannot be a boolean")
-        case int() if user <= 0:
-            raise ValueError("agent stage cannot run as root or non-positive uid")
+            raise TypeError(f"{role} user cannot be a boolean")
         case int():
+            if user < 0 or (not allow_root and user == 0):
+                raise ValueError("agent stage cannot run as root or non-positive uid")
             return user
         case str():
             if (
@@ -105,16 +239,40 @@ def validate_agent_user(user: str | int) -> str | int:
                 or has_control_chars(user)
                 or any(ch.isspace() for ch in user)
             ):
-                raise ValueError(f"invalid agent user: {user!r}")
+                raise ValueError(f"invalid {role} user: {user!r}")
             match user.split(":"):
                 case [user_token]:
-                    reject_root_id_token(user_token, label="user")
+                    validate_account_token(
+                        user_token, label=f"{role} user", allow_root=allow_root
+                    )
                 case [user_token, group_token]:
-                    reject_root_id_token(user_token, label="user")
-                    reject_root_id_token(group_token, label="group")
+                    validate_account_token(
+                        user_token, label=f"{role} user", allow_root=allow_root
+                    )
+                    validate_account_token(
+                        group_token, label=f"{role} group", allow_root=allow_root
+                    )
                 case _:
-                    raise ValueError(f"invalid agent user: {user!r}")
+                    raise ValueError(f"invalid {role} user: {user!r}")
             return user
+
+
+def validate_agent_user(user: str | int) -> str | int:
+    return validate_stage_user(user, allow_root=False)
+
+
+def validate_extra_toml(
+    extra: Mapping[str, object], prefix: tuple[str, ...] = ()
+) -> None:
+    for key, value in extra.items():
+        path = (*prefix, key)
+        if path in protected_extra_toml_paths:
+            dotted = ".".join(path)
+            raise ValueError(
+                f"extra_toml cannot override protected task.toml field: {dotted!r}"
+            )
+        if isinstance(value, Mapping):
+            validate_extra_toml(cast(Mapping[str, object], value), path)
 
 
 class setup_config(BaseModel):
@@ -127,8 +285,15 @@ class setup_config(BaseModel):
 
     @model_validator(mode="after")
     def check_timeout(self) -> Self:
-        if self.timeout_sec <= 0:
-            raise ValueError(f"setup timeout_sec must be > 0, got {self.timeout_sec}")
+        if (
+            isinstance(self.timeout_sec, bool)
+            or not math.isfinite(self.timeout_sec)
+            or self.timeout_sec <= 0
+        ):
+            raise ValueError(
+                f"setup timeout_sec must be finite and > 0, got {self.timeout_sec}"
+            )
+        _ = validate_allowed_hosts(self.hosts)
         return self
 
 
@@ -146,10 +311,19 @@ class stage(BaseModel):
 
     @model_validator(mode="after")
     def check_stage(self) -> Self:
-        if self.timeout_sec <= 0:
-            raise ValueError(f"stage timeout_sec must be > 0, got {self.timeout_sec}")
+        if (
+            isinstance(self.timeout_sec, bool)
+            or not math.isfinite(self.timeout_sec)
+            or self.timeout_sec <= 0
+        ):
+            raise ValueError(
+                f"stage timeout_sec must be finite and > 0, got {self.timeout_sec}"
+            )
         if self.workdir is not None:
             _ = validate_stage_workdir(self.workdir, allow_system=True)
+        for key in self.env:
+            _ = validate_env_key(key, label="stage env var")
+        _ = validate_allowed_hosts(self.hosts)
         return self
 
 
@@ -166,7 +340,7 @@ class submission(BaseModel):
     @model_validator(mode="after")
     def check_submission(self) -> Self:
         raw = self.path.strip()
-        if not raw or raw != self.path:
+        if not raw or raw != self.path or has_control_chars(self.path):
             raise ValueError(f"submission path must be non-empty, got {self.path!r}")
         if raw.startswith("/"):
             raise ValueError(
@@ -175,11 +349,11 @@ class submission(BaseModel):
         parsed = PurePosixPath(raw)
         if not parsed.parts or parsed.parts == (".",) or ".." in parsed.parts:
             raise ValueError(f"invalid submission path: {self.path!r}")
-        if self.max_depth <= 0:
+        if isinstance(self.max_depth, bool) or self.max_depth <= 0:
             raise ValueError(f"max_depth must be > 0, got {self.max_depth}")
-        if self.max_files <= 0:
+        if isinstance(self.max_files, bool) or self.max_files <= 0:
             raise ValueError(f"max_files must be > 0, got {self.max_files}")
-        if self.max_bytes <= 0:
+        if isinstance(self.max_bytes, bool) or self.max_bytes <= 0:
             raise ValueError(f"max_bytes must be > 0, got {self.max_bytes}")
         return self
 
@@ -225,14 +399,16 @@ class harbor(BaseModel):
         agent_workdir = validate_stage_workdir(
             self.agent.workdir or default_agent_workdir, allow_system=False
         )
-        verifier_user = (
+        verifier_user = validate_stage_user(
             self.verifier.user
             if self.verifier.user is not None
-            else default_verifier_user
+            else default_verifier_user,
+            allow_root=True,
         )
         verifier_workdir = validate_stage_workdir(
-            self.verifier.workdir or default_agent_workdir, allow_system=True
+            self.verifier.workdir or agent_workdir, allow_system=True
         )
+        validate_extra_toml(self.extra_toml)
         object.__setattr__(
             self,
             "agent",

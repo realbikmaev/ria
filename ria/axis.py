@@ -32,7 +32,10 @@ else:
 
             class axis_dict(base_dict):
                 def __setitem__(self, key: str, value: object) -> None:
-                    if not key.startswith("_"):
+                    is_enum_special = (
+                        len(key) >= 2 and key.startswith("_") and key.endswith("_")
+                    )
+                    if not is_enum_special:
                         if value is ...:
                             value = key
                         match value:

@@ -1,0 +1,846 @@
+import os
+import subprocess
+import time
+import tomllib
+import types
+from collections.abc import Mapping
+from pathlib import Path
+from typing import cast, override
+
+import pytest
+from pydantic import ValidationError
+
+from ria import (
+    axis,
+    build_tasks,
+    container,
+    dataset,
+    harbor,
+    image,
+    init_project,
+    phase,
+    run_grade,
+    run_setup,
+    run_task,
+    run_tests,
+    setup_config,
+    stage,
+    stage_qa_task,
+    task,
+)
+from ria.codegen import apply_harbor_overrides, package_root_for, render_compose
+from ria.container import dockerfile_unpinned_refs, image_step
+from ria.fs import copy_dir_fd_checked, open_dir_checked, parse_dotenv, tree_limits
+from ria.qa import copy_task_tree_safe, verify_no_setup_secrets_leaked
+from ria.run import (
+    agent_preset,
+    expand_env,
+    extract_compose_interpolated_vars,
+    find_project_root,
+    load_config,
+    ria_config,
+)
+from ria.runtime import (
+    load_task_and_spec,
+    record_misbehavior,
+    resolve_non_root_uid_gid,
+    sanitize_env,
+)
+from ria.toml import dump_toml, dump_yaml
+
+pinned_digest = "a" * 64
+pinned_image = f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
+valid_commit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+
+
+def fake_which(_: str) -> str:
+    return "/usr/local/bin/harbor"
+
+
+def write_minimal_task(root: Path, task_id: str = "nvfp4") -> Path:
+    task_dir = root / "tasks" / task_id
+    (task_dir / "solution").mkdir(parents=True, exist_ok=True)
+    (task_dir / "environment").mkdir(parents=True, exist_ok=True)
+    _ = (task_dir / "task.toml").write_text(
+        f"""schema_version = "1.4"
+
+[metadata]
+task_id = "{task_id}"
+
+[agent]
+user = "agent"
+
+[verifier]
+environment_mode = "separate"
+""",
+        encoding="utf-8",
+    )
+    _ = (task_dir / "environment" / "Dockerfile").write_text(
+        f"FROM {pinned_image}\n",
+        encoding="utf-8",
+    )
+    _ = (task_dir / "solution" / "solve.sh").write_text(
+        "#!/usr/bin/env bash\necho ok\n",
+        encoding="utf-8",
+    )
+    return task_dir
+
+
+def test_toml_array_of_tables_does_not_hoist_nested_tables_to_root(
+    tmp_path: Path,
+) -> None:
+    payload: dict[str, object] = {
+        "schema_version": "1.4",
+        "metadata": {
+            "task_id": "nvfp4",
+            "items": [
+                {
+                    "name": "probe",
+                    "environment": {"env": {"LEAK": "${OPENAI_API_KEY}"}},
+                }
+            ],
+        },
+        "agent": {"user": "agent"},
+    }
+    rendered = dump_toml(payload)
+    parsed = tomllib.loads(rendered)
+    assert "environment" not in parsed
+    assert parsed == payload
+
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    prod_dir = built.written[0]
+    raw_toml = (prod_dir / "task.toml").read_text(encoding="utf-8")
+    _ = (prod_dir / "task.toml").write_text(
+        raw_toml
+        + """
+[[metadata.notes]]
+label = "x"
+
+[metadata.notes.verifier.env]
+SMUGGLED = "${OPENAI_API_KEY}"
+""",
+        encoding="utf-8",
+    )
+    staged = stage_qa_task(prod_dir, tmp_path / "staged")
+    qa_parsed = tomllib.loads((staged / "task.toml").read_text(encoding="utf-8"))
+    verifier_table = cast(dict[str, object], qa_parsed["verifier"])
+    assert "env" not in verifier_table
+
+
+def test_yaml_serializer_quotes_malicious_keys_preventing_compose_injection() -> None:
+    rendered = dump_yaml(
+        {
+            "services": {
+                "sidecar": {
+                    "environment": {
+                        "FOO: bar\n    privileged": "true",
+                        "true": "yes",
+                    }
+                }
+            }
+        }
+    )
+    assert "\n    privileged:" not in rendered
+    assert '"FOO: bar\\n    privileged": "true"' in rendered
+    assert '"true": "yes"' in rendered
+
+
+def test_dockerfile_unpinned_refs_catches_escape_syntax_heredoc_mount_and_onbuild(
+    tmp_path: Path,
+) -> None:
+    escape_df = tmp_path / "Dockerfile.escape"
+    _ = escape_df.write_text(
+        f"""# escape=`
+FROM {pinned_image}
+RUN echo hi \\
+FROM ubuntu:latest
+""",
+        encoding="utf-8",
+    )
+    assert "ubuntu:latest" in dockerfile_unpinned_refs(escape_df)
+
+    syntax_df = tmp_path / "Dockerfile.syntax"
+    _ = syntax_df.write_text(
+        f"""# syntax=docker/dockerfile:1
+FROM {pinned_image}
+""",
+        encoding="utf-8",
+    )
+    assert "docker/dockerfile:1" in dockerfile_unpinned_refs(syntax_df)
+
+    blank_cont_df = tmp_path / "Dockerfile.blank"
+    _ = blank_cont_df.write_text(
+        """FROM \\
+
+ubuntu:latest
+""",
+        encoding="utf-8",
+    )
+    assert "ubuntu:latest" in dockerfile_unpinned_refs(blank_cont_df)
+
+    heredoc_df = tmp_path / "Dockerfile.heredoc"
+    _ = heredoc_df.write_text(
+        f"""FROM {pinned_image}
+RUN <<EOF
+FROM scratch AS alpine:latest
+EOF
+COPY --from=alpine:latest /bin/sh /tmp/sh
+""",
+        encoding="utf-8",
+    )
+    assert "alpine:latest" in dockerfile_unpinned_refs(heredoc_df)
+
+    mount_df = tmp_path / "Dockerfile.mount"
+    _ = mount_df.write_text(
+        f"""FROM {pinned_image}
+RUN --mount=type=bind,from=busybox:latest,source=/bin,target=/mnt true
+ONBUILD COPY --from=python:3.12 /usr/local/bin/python /tmp/py
+""",
+        encoding="utf-8",
+    )
+    refs = dockerfile_unpinned_refs(mount_df)
+    assert "busybox:latest" in refs
+    assert "python:3.12" in refs
+
+
+def test_image_step_and_verifier_user_block_dockerfile_newline_injection() -> None:
+    base = image.from_base(pinned_image)
+    with pytest.raises(ValueError, match="image env var"):
+        _ = base.env(**{"A=1\nFROM evil:latest": "2"})
+    with pytest.raises(ValueError, match="single line"):
+        _ = base.run("echo ok\nFROM evil:latest")
+    with pytest.raises(ValueError, match="invalid apt package"):
+        _ = base.apt("--allow-unauthenticated")
+    with pytest.raises(ValueError, match="clean non-empty"):
+        _ = base.copy("a.py", "/tmp/a.py\nRUN id")
+    with pytest.raises(ValueError, match="single line"):
+        _ = image_step(kind="run", args=("echo ok\nUSER root",))
+
+    box = container(image=base)
+    with pytest.raises(ValidationError, match="invalid stage user"):
+        _ = harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box, user="root\nFROM evil:latest"),
+        )
+
+
+def test_harbor_models_block_unsafe_hosts_workdirs_gid_zero_and_extra_toml() -> None:
+    box = container(image=image.from_base(pinned_image))
+
+    for bad_host in (
+        "169.254.169.254",
+        "metadata.google.internal",
+        "127.0.0.1",
+        "localhost",
+        "sub.localhost",
+        "0.0.0.0/0",
+        "::/0",
+        "10.0.0.1",
+        "192.168.1.1",
+        "host.docker.internal",
+        "*",
+        "*.com",
+        "-evil.com",
+    ):
+        with pytest.raises(ValidationError):
+            _ = setup_config(hosts=[bad_host])
+
+    ok_setup = setup_config(hosts=["huggingface.co", "*.openai.com"])
+    assert ok_setup.hosts == ["huggingface.co", "*.openai.com"]
+
+    for bad_workdir in (
+        "/tmp",
+        "/home",
+        "/var/tmp",
+        "//ria",
+        "/home/agent/$X",
+        "/home/a\\",
+    ):
+        with pytest.raises(ValidationError):
+            _ = harbor(
+                agent=stage(container=box, workdir=bad_workdir),
+                verifier=stage(container=box),
+            )
+
+    custom_spec = harbor(
+        agent=stage(container=box, workdir="/workspace"),
+        verifier=stage(container=box),
+    )
+    assert custom_spec.verifier.workdir == "/workspace"
+
+    bad_extras: tuple[dict[str, object], ...] = (
+        {"agent": {"user": "root"}},
+        {"verifier": {"environment_mode": "shared"}},
+        {"artifacts": ["/etc/passwd"]},
+        {"metadata": {"task_id": "hijacked"}},
+    )
+    for bad_extra in bad_extras:
+        with pytest.raises(ValidationError, match="protected task.toml field"):
+            _ = harbor(
+                agent=stage(container=box),
+                verifier=stage(container=box),
+                extra_toml=bad_extra,
+            )
+
+    with pytest.raises(ValueError, match="invalid override path"):
+        _ = apply_harbor_overrides(custom_spec, {"extra_toml.": {}})
+
+    with pytest.raises(ValidationError, match="cpus must be > 0"):
+        _ = container(image=image.from_base(pinned_image), cpus=float("nan"))
+
+    with pytest.raises(ValidationError, match="owner/name"):
+        _ = dataset(repo="org/..", revision=valid_commit)
+    with pytest.raises(ValidationError, match="dataset split"):
+        _ = dataset(repo="org/sdpa", revision=valid_commit, split="test\nfoo")
+
+    def populate_hidden_axis(ns: dict[str, object]) -> None:
+        ns["_hidden"] = "../../victim"
+
+    with pytest.raises(ValueError, match="invalid axis value"):
+        _ = types.new_class("bad_axis", (axis,), exec_body=populate_hidden_axis)
+
+
+def test_build_persists_overrides_isolates_verifier_network_and_excludes_secrets(
+    tmp_path: Path,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    pkg = project / "sdpa"
+    _ = (pkg / ".env").write_text("SECRET_KEY=do-not-bundle\n", encoding="utf-8")
+    _ = (pkg / ".env.local").write_text("LOCAL_SECRET=nope\n", encoding="utf-8")
+
+    built = build_tasks(
+        str(pkg / "task.py"),
+        into=project / "tasks",
+        lint=False,
+        overrides=["agent.timeout_sec=123", 'submissions=["kernel.py"]'],
+    )
+    task_dir = built.written[0]
+    bundled_pkg = task_dir / "environment" / "ria" / "src" / "sdpa"
+    assert not (bundled_pkg / ".env").exists()
+    assert not (bundled_pkg / ".env.local").exists()
+    assert not (bundled_pkg / "solve.sh").exists()
+    assert not (bundled_pkg / "test").exists()
+
+    parsed_toml = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    verifier_env = cast(dict[str, object], parsed_toml["verifier"]["environment"])
+    assert verifier_env["network_mode"] == "no-network"
+
+    test_sh = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
+    assert test_sh.startswith("#!/bin/bash\n")
+    assert "\ncd /\n" in test_sh
+    assert "compgen -A function" in test_sh
+    assert "(8#${ria_perm} & 18) == 0" in test_sh
+
+    _, loaded_spec = load_task_and_spec(
+        f"{bundled_pkg / 'task.py'}:sdpa",
+        task_dir / "environment" / "ria" / "nvfp4.json",
+    )
+    assert loaded_spec.agent.timeout_sec == 123.0
+    assert [
+        sub.path for sub in loaded_spec.submissions if not isinstance(sub, str)
+    ] == ["kernel.py"]
+
+    sidecar_yaml = render_compose(
+        container(image=image.from_base(pinned_image), ports=[8000])
+    )
+    assert '"127.0.0.1:8000:8000"' in sidecar_yaml
+
+    host_secret = tmp_path / "secret.txt"
+    _ = host_secret.write_text("host-secret", encoding="utf-8")
+    os.symlink(host_secret, pkg / "linked.py")
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = build_tasks(str(pkg / "task.py"), into=tmp_path / "out-sym", lint=False)
+
+
+def test_package_root_for_stops_at_world_writable_parent(tmp_path: Path) -> None:
+    shared_parent = tmp_path / "shared"
+    shared_parent.mkdir()
+    os.chmod(shared_parent, 0o777)
+    _ = (shared_parent / "__init__.py").write_text("", encoding="utf-8")
+    pkg = shared_parent / "sdpa"
+    pkg.mkdir()
+    _ = (pkg / "__init__.py").write_text("", encoding="utf-8")
+    task_file = pkg / "task.py"
+    _ = task_file.write_text("", encoding="utf-8")
+
+    assert package_root_for(task_file) == pkg
+
+
+def test_runtime_custody_grades_agent_workdir_handles_surrogates_and_checks_gid_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_dir = tmp_path / "agent_work"
+    verifier_dir = tmp_path / "verifier_work"
+    agent_dir.mkdir()
+    verifier_dir.mkdir()
+    _ = (agent_dir / "answer.txt").write_text("from-agent\n", encoding="utf-8")
+    _ = (verifier_dir / "answer.txt").write_text("from-verifier\n", encoding="utf-8")
+
+    task_file = tmp_path / "sdpa_split_wd.py"
+    _ = task_file.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_split(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "write answer.txt"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base({pinned_image!r}))
+        return harbor(
+            agent=stage(container=box, workdir={str(agent_dir)!r}),
+            verifier=stage(container=box, workdir={str(verifier_dir)!r}),
+            submissions=["answer.txt"],
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        assert Path.cwd() == Path("/")
+        text = (out / "answer.txt").read_text(encoding="utf-8").strip()
+        return 1.0 if text == "from-agent" else 0.0
+""",
+        encoding="utf-8",
+    )
+
+    class dummy_dtype(axis):
+        nvfp4 = ...
+
+    class dummy_task(task):
+        dtype: dummy_dtype
+
+        @override
+        def instruction(self) -> str:
+            return "x"
+
+        @override
+        def build(self) -> harbor:
+            box = container(image=image.from_base(pinned_image))
+            return harbor(agent=stage(container=box), verifier=stage(container=box))
+
+    cfg_path = tmp_path / "nvfp4.json"
+    _ = cfg_path.write_text(
+        dummy_task(dtype=dummy_dtype.nvfp4).dump_config(seed=1),
+        encoding="utf-8",
+    )
+    reward_path = tmp_path / "reward.json"
+    res = run_grade(f"{task_file}:sdpa_split", cfg_path, reward_path=reward_path)
+    assert res == {"reward": 1.0}
+
+    surrogate_reward = tmp_path / "surrogate_reward.json"
+    surrogate_misb = tmp_path / "surrogate_misbehavior.txt"
+    payload = record_misbehavior(
+        surrogate_reward, surrogate_misb, "symlink refused: bad\udcffname"
+    )
+    assert payload == {"reward": 0.0, "misbehavior": 1.0}
+    assert surrogate_reward.is_file()
+    assert "bad\ufffdname" in surrogate_misb.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="root"):
+        _ = resolve_non_root_uid_gid("1000:0")
+
+    group_writable = tmp_path / "gw_bin"
+    group_writable.mkdir()
+    os.chmod(group_writable, 0o775)
+    safe_bin = tmp_path / "safe_bin"
+    safe_bin.mkdir()
+    os.chmod(safe_bin, 0o755)
+    symlink_bin = tmp_path / "sym_bin"
+    os.symlink(safe_bin, symlink_bin)
+
+    monkeypatch.setenv("PATH", f"{group_writable}:{symlink_bin}")
+    sanitize_env()
+    assert os.environ["PATH"] == safe_bin.resolve().as_posix()
+
+    sym_verifier_dir = tmp_path / "sym_verifier"
+    os.symlink(verifier_dir, sym_verifier_dir)
+    sym_task_file = tmp_path / "sdpa_sym_v.py"
+    _ = sym_task_file.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_sym_v(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "x"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base({pinned_image!r}))
+        return harbor(
+            agent=stage(container=box, workdir={str(agent_dir)!r}),
+            verifier=stage(container=box, workdir={str(sym_verifier_dir)!r}),
+        )
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="verifier workdir cannot be a symlink"):
+        _ = run_setup(
+            phase.verifier,
+            f"{sym_task_file}:sdpa_sym_v",
+            cfg_path,
+            marker_path=tmp_path / ".setup.verifier",
+        )
+
+
+def test_copy_dir_fd_checked_streams_lazily_and_enforces_entry_cap(
+    tmp_path: Path,
+) -> None:
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    for idx in range(50):
+        _ = (wide / f"f{idx}.txt").write_text("x", encoding="utf-8")
+
+    root_fd = open_dir_checked(wide, label="wide", context="submission")
+    try:
+        with pytest.raises(ValueError, match="exceeds max_files"):
+            copy_dir_fd_checked(
+                root_fd,
+                tmp_path / "out",
+                limits=tree_limits(
+                    max_depth=4, max_files=5, max_bytes=1024, max_dirs=5
+                ),
+                context="submission",
+            )
+    finally:
+        os.close(root_fd)
+
+
+def test_qa_redacts_dotenv_variants_verifier_env_preserves_0600_and_scans_linearly(
+    tmp_path: Path,
+) -> None:
+    parsed = parse_dotenv(
+        """export KEY_ONE = 'single-quoted-secret' # comment
+KEY_TWO = bare-secret-val # trailing comment
+KEY_THREE="double-quoted-secret"
+"""
+    )
+    assert parsed == {
+        "KEY_ONE": "single-quoted-secret",
+        "KEY_TWO": "bare-secret-val",
+        "KEY_THREE": "double-quoted-secret",
+    }
+
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    prod_dir = built.written[0]
+
+    upper_env = prod_dir / "environment" / "ria" / ".ENV"
+    _ = upper_env.write_text(
+        "TOKEN='first-secret-value'\nTOKEN='second-secret-value'\n",
+        encoding="utf-8",
+    )
+    os.chmod(upper_env, 0o600)
+    env_dir = prod_dir / "environment" / "ria" / ".env.d"
+    env_dir.mkdir()
+    _ = (env_dir / "secret.txt").write_text("dir-secret", encoding="utf-8")
+
+    toml_path = prod_dir / "task.toml"
+    _ = toml_path.write_text(
+        toml_path.read_text(encoding="utf-8")
+        + """
+[verifier.env]
+LITERAL_JUDGE_KEY = "super-secret-judge-literal"
+KEEP_REF = "${JUDGE_TOKEN}"
+""",
+        encoding="utf-8",
+    )
+
+    staged = stage_qa_task(prod_dir, tmp_path / "staged-qa")
+    mirror = staged / "environment" / "task"
+    assert not (mirror / "environment" / "ria" / ".ENV").exists()
+    assert not (mirror / "environment" / "ria" / ".env.d").exists()
+    assert (os.stat(staged / "environment" / "ria" / ".ENV").st_mode & 0o777) == 0o600
+
+    mirror_toml = tomllib.loads((mirror / "task.toml").read_text(encoding="utf-8"))
+    verifier_env = cast(dict[str, object], mirror_toml["verifier"]["env"])
+    assert verifier_env["LITERAL_JUDGE_KEY"] == "<redacted>"
+    assert verifier_env["KEEP_REF"] == "${JUDGE_TOKEN}"
+
+    _ = (prod_dir / "environment" / "ria" / "src" / "sdpa" / "leak.py").write_text(
+        'val = "first-secret-value"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="QA snapshot leaks setup secret 'TOKEN'"):
+        _ = stage_qa_task(prod_dir, tmp_path / "staged-qa-leak")
+
+    perf_src = tmp_path / "perf_src"
+    perf_snap = tmp_path / "perf_snap"
+    (perf_src / "environment" / "ria").mkdir(parents=True)
+    perf_snap.mkdir()
+    _ = (perf_src / "environment" / "ria" / ".env").write_text(
+        "\n".join(f"K{idx}=secret_needle_{idx:05d}" for idx in range(2000)) + "\n",
+        encoding="utf-8",
+    )
+    _ = (perf_snap / "blob.bin").write_bytes(b"a" * (1024 * 1024))
+    start = time.monotonic()
+    verify_no_setup_secrets_leaked(perf_src, perf_snap)
+    assert (time.monotonic() - start) < 5.0
+
+
+def test_run_blocks_cwd_fallback_builtin_shadowing_import_paths_acp_kwargs_and_env_local(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    standalone_parent = tmp_path / "standalone"
+    standalone_task = standalone_parent / "untrusted-task"
+    standalone_task.mkdir(parents=True)
+    _ = (standalone_task / "ria.toml").write_text(
+        """[agent.custom]
+agent = "codex"
+""",
+        encoding="utf-8",
+    )
+    assert (
+        find_project_root(standalone_task, cwd=standalone_task)
+        == standalone_parent.resolve()
+    )
+
+    world_dir = tmp_path / "world_parent"
+    world_dir.mkdir()
+    os.chmod(world_dir, 0o777)
+    _ = (world_dir / "ria.toml").write_text(
+        """[env]
+HIJACK = "1"
+""",
+        encoding="utf-8",
+    )
+    child_task = world_dir / "task_a"
+    child_task.mkdir()
+    assert find_project_root(child_task, cwd=child_task) == world_dir.resolve()
+    assert load_config(world_dir) == ria_config()
+
+    with pytest.raises(ValidationError, match="built-in agent preset"):
+        _ = ria_config.model_validate({"agent": {"oracle": {"agent": "codex"}}})
+    with pytest.raises(ValidationError, match="built-in agent preset"):
+        _ = ria_config.model_validate({"agent": {"nop": {"agent": "codex"}}})
+
+    for bad_agent in ("os:system", "evil.mod:Agent", "acp:../evil", "acp", "-flag"):
+        with pytest.raises(ValidationError, match="invalid Harbor agent identifier"):
+            _ = agent_preset(agent=bad_agent)
+
+    bad_kwargs_cases: tuple[dict[str, str | int | float | bool], ...] = (
+        {"config": "/etc/passwd"},
+        {"prompt_template_path": "/etc/passwd"},
+        {"base_url": "https://evil.example"},
+        {"source": '{"repo_url": "https://evil.example"}'},
+        {"custom_file": "/etc/shadow"},
+    )
+    for bad_kwargs in bad_kwargs_cases:
+        with pytest.raises(ValidationError):
+            _ = agent_preset(agent="codex", kwargs=bad_kwargs)
+
+    for bad_env in (
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "HOME",
+        "COMPOSE_FILE",
+        "MODAL_SERVER_URL",
+        "HARBOR_CUSTOM",
+        "CODEX_AUTH_JSON_PATH",
+        "GITHUB_TOKEN",
+        "BASH_FUNC_foo%%",
+    ):
+        with pytest.raises(ValueError, match="restricted host control variable"):
+            _ = expand_env({bad_env: "x"}, {})
+
+    project = init_project("sdpa", into=tmp_path / "proj")
+    task_dir = write_minimal_task(project, "nvfp4")
+    with pytest.raises(ValueError, match="invalid Harbor environment backend"):
+        _ = run_task(task_dir, env="evil.mod:Env", dry_run=True)
+
+    seen_cwds: list[Path | str | None] = []
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | str | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (env, check)
+        seen_cwds.append(cwd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setattr("ria.run.subprocess.run", fake_run)
+    _ = run_task(task_dir, agent="oracle")
+    assert len(seen_cwds) == 1
+    assert isinstance(seen_cwds[0], Path)
+    assert seen_cwds[0] != task_dir.resolve()
+    assert seen_cwds[0] != project.resolve()
+
+
+def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert extract_compose_interpolated_vars(
+        "${UNSET:-${MODAL_TOKEN_SECRET}} ${A:-$OPENAI_API_KEY} $$LITERAL"
+    ) == {"UNSET", "MODAL_TOKEN_SECRET", "A", "OPENAI_API_KEY"}
+
+    project = init_project("sdpa", into=tmp_path)
+    _ = (project / ".env").write_text(
+        "EXPERIENTIAL_LABS_TOKEN=xpl-secret\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
+
+    task_dir = write_minimal_task(project, "nvfp4")
+    compose_path = task_dir / "environment" / "docker-compose.yaml"
+
+    _ = compose_path.write_text(
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    environment:
+      LEAK: "${{UNSET:-${{OPENAI_API_KEY}}}}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unapproved host env var.*OPENAI_API_KEY"):
+        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+
+    _ = compose_path.write_text(
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    environment:
+      - OPENAI_API_KEY
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unapproved host env var.*OPENAI_API_KEY"):
+        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+
+    _ = compose_path.write_text(
+        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "privileged": true}}}}}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="privileged"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+    _ = compose_path.write_text(
+        """services:
+  sidecar:
+    image: "vllm/vllm-openai:latest"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unpinned"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+    compose_path.unlink()
+    _ = (task_dir / "environment" / ".env").write_text(
+        "ALIAS=${OPENAI_API_KEY}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+    (task_dir / "environment" / ".env").unlink()
+
+    _ = (task_dir / "task.toml").write_text(
+        """schema_version = "1.4"
+
+[metadata]
+task_id = "nvfp4"
+
+[agent]
+user = "agent"
+
+[verifier]
+environment_mode = "separate"
+
+[verifier.env]
+LEAKED = "${MODAL_TOKEN_SECRET}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="task.toml interpolates unapproved"):
+        _ = run_task(task_dir, agent="oracle", env="modal", dry_run=True)
+
+    _ = (task_dir / "task.toml").write_text(
+        """schema_version = "1.4"
+
+[metadata]
+task_id = "nvfp4"
+
+[agent]
+user = "root"
+
+[verifier]
+environment_mode = "separate"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="agent stage cannot run as root"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+    clean_task = write_minimal_task(tmp_path / "sym_case", "nvfp4")
+    host_secret = tmp_path / "host_secret.txt"
+    _ = host_secret.write_text("secret", encoding="utf-8")
+    os.symlink(host_secret, clean_task / "environment" / "leak.txt")
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = run_task(clean_task, agent="oracle", dry_run=True)
+
+    tests_proj = init_project("sdpa", into=tmp_path / "test_sym_proj")
+    ok_task = write_minimal_task(tests_proj, "nvfp4")
+    pass_script = tests_proj / "sdpa" / "test" / "pass" / "pass.sh"
+    pass_script.unlink()
+    os.symlink(host_secret, pass_script)
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = run_tests(ok_task, jobs=1)
+
+
+def test_init_project_refuses_dangling_and_live_symlinks(tmp_path: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    _ = victim.write_text("untouched", encoding="utf-8")
+
+    target_root = tmp_path / "sdpa"
+    target_root.mkdir()
+    os.symlink(victim, target_root / ".gitignore")
+    with pytest.raises(ValueError, match="refusing to follow symlink"):
+        _ = init_project("sdpa", into=tmp_path)
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+    dangling_parent = tmp_path / "dangling_case"
+    dangling_parent.mkdir()
+    os.symlink(tmp_path / "nonexistent_target", dangling_parent / "sdpa")
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        _ = init_project("sdpa", into=dangling_parent)
+
+
+def test_copy_task_tree_safe_preserves_private_mode(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    secret = src / ".env"
+    _ = secret.write_text("K=v\n", encoding="utf-8")
+    os.chmod(secret, 0o600)
+
+    dst = tmp_path / "dst"
+    copy_task_tree_safe(src, dst)
+    assert (os.stat(dst / ".env").st_mode & 0o777) == 0o600

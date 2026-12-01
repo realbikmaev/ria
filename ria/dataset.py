@@ -4,10 +4,21 @@ from typing import ClassVar, Self
 from pydantic import BaseModel, ConfigDict, model_validator
 
 commit_sha_re = re.compile(r"[0-9a-f]{40}")
+repo_segment_re = re.compile(r"[A-Za-z0-9._-]+")
+ascii_space = 32
+ascii_del = 127
 
 
 def is_trimmed_non_empty(value: str) -> bool:
     return bool(value) and value == value.strip()
+
+
+def has_control_chars(value: str) -> bool:
+    return any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in value)
+
+
+def is_valid_repo_segment(value: str) -> bool:
+    return value not in {".", ".."} and bool(repo_segment_re.fullmatch(value))
 
 
 class dataset(BaseModel):
@@ -22,9 +33,9 @@ class dataset(BaseModel):
     @model_validator(mode="after")
     def check_fields(self) -> Self:
         match self.repo.split("/"):
-            case [owner, name] if is_trimmed_non_empty(owner) and is_trimmed_non_empty(
-                name
-            ):
+            case [owner, name] if is_valid_repo_segment(
+                owner
+            ) and is_valid_repo_segment(name):
                 pass
             case _:
                 raise ValueError(
@@ -34,6 +45,8 @@ class dataset(BaseModel):
             raise ValueError(
                 f"dataset revision must be a 40-character lowercase hex commit SHA, got {self.revision!r}"
             )
-        if self.split is not None and not is_trimmed_non_empty(self.split):
+        if self.split is not None and (
+            not is_trimmed_non_empty(self.split) or has_control_chars(self.split)
+        ):
             raise ValueError(f"dataset split must be non-empty, got {self.split!r}")
         return self

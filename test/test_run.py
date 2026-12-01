@@ -122,14 +122,17 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
             _ = expand_env({blocked: "pwn"}, {})
 
     seen_env: dict[str, str] = {}
+    seen_cwds: list[Path | str | None] = []
 
     def fake_run(
         cmd: list[str],
         *,
         env: Mapping[str, str] | None = None,
+        cwd: Path | str | None = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         _ = check
+        seen_cwds.append(cwd)
         if env is not None:
             seen_env.clear()
             seen_env.update(env)
@@ -160,6 +163,11 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     assert seen_env.get("OPENAI_API_KEY") == "xpl-secret"
     assert "EXPERIENTIAL_LABS_TOKEN" not in seen_env
     assert "AWS_SECRET_ACCESS_KEY" not in seen_env
+    assert len(seen_cwds) == 2
+    assert all(
+        isinstance(c, Path) and c not in {project.resolve(), task_dir.resolve()}
+        for c in seen_cwds
+    )
 
 
 def test_compose_env_interpolation_blocks_unapproved_host_vars(
@@ -321,11 +329,12 @@ def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
         cmd: list[str],
         *,
         env: Mapping[str, str] | None = None,
+        cwd: Path | str | None = None,
         stdout: object = None,
         stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (env, stdout, stderr, check)
+        _ = (env, cwd, stdout, stderr, check)
         staged = Path(cmd[cmd.index("-p") + 1])
         out_dir = Path(cmd[cmd.index("-o") + 1])
         script_body = (staged / "solution" / "solve.sh").read_text(encoding="utf-8")
@@ -373,12 +382,13 @@ def test_run_tests_runs_cases_concurrently_and_preserves_order(
         cmd: list[str],
         *,
         env: Mapping[str, str] | None = None,
+        cwd: Path | str | None = None,
         stdout: object = None,
         stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         nonlocal active, peak_active
-        _ = (env, stdout, stderr, check)
+        _ = (env, cwd, stdout, stderr, check)
         with lock:
             active += 1
             peak_active = max(peak_active, active)
@@ -418,11 +428,12 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
         cmd: list[str],
         *,
         env: Mapping[str, str] | None = None,
+        cwd: Path | str | None = None,
         stdout: object = None,
         stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (env, stdout, stderr, check)
+        _ = (env, cwd, stdout, stderr, check)
         out_dir = Path(cmd[cmd.index("-o") + 1])
         if out_dir.name.startswith("pass-"):
             write_trial_result(out_dir, reward=0.0)
