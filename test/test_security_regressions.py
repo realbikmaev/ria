@@ -215,6 +215,47 @@ ONBUILD COPY --from=python:3.12 /usr/local/bin/python /tmp/py
     assert "busybox:latest" in refs
     assert "python:3.12" in refs
 
+    for name, body, expected_ref in (
+        (
+            "Dockerfile.quoted_heredoc",
+            f'FROM {pinned_image}\nRUN echo "<<EOF"\nFROM evil:latest\n',
+            "evil:latest",
+        ),
+        (
+            "Dockerfile.label_heredoc",
+            f'FROM {pinned_image}\nLABEL note="<<EOF"\nFROM evil:latest\n',
+            "evil:latest",
+        ),
+        (
+            "Dockerfile.hyphen_heredoc",
+            f"""FROM {pinned_image}
+COPY <<END-OF-FILE /tmp/note
+FROM scratch AS evil:latest
+END-OF-FILE
+COPY --from=evil:latest /etc/hostname /tmp/x
+""",
+            "evil:latest",
+        ),
+        (
+            "Dockerfile.escaped_heredoc",
+            f"""FROM {pinned_image}
+COPY <<\\EOF /tmp/note
+FROM scratch AS evil:latest
+EOF
+COPY --from=evil:latest /etc/hostname /tmp/x
+""",
+            "evil:latest",
+        ),
+        (
+            "Dockerfile.bom_syntax",
+            f"\ufeff# syntax=evil/frontend:1\nFROM {pinned_image}\n",
+            "evil/frontend:1",
+        ),
+    ):
+        df = tmp_path / name
+        _ = df.write_text(body, encoding="utf-8")
+        assert expected_ref in dockerfile_unpinned_refs(df)
+
 
 def test_image_step_and_verifier_user_block_dockerfile_newline_injection() -> None:
     base = image.from_base(pinned_image)
@@ -247,7 +288,23 @@ def test_harbor_models_block_unsafe_hosts_workdirs_gid_zero_and_extra_toml() -> 
         "localhost",
         "sub.localhost",
         "0.0.0.0/0",
+        "0.0.0.0/1",
+        "128.0.0.0/1",
+        "169.254.0.0/15",
+        "10.0.0.0/7",
+        "192.168.0.0/15",
         "::/0",
+        "8000::/1",
+        "fc00::/6",
+        "fe80::/9",
+        "::ffff:169.254.169.254",
+        "2852039166",
+        "0x7f000001",
+        "0177.0.0.1",
+        "0251.0376.0251.0376",
+        "127.1",
+        "169.254.43518",
+        "0",
         "10.0.0.1",
         "192.168.1.1",
         "host.docker.internal",
@@ -258,8 +315,8 @@ def test_harbor_models_block_unsafe_hosts_workdirs_gid_zero_and_extra_toml() -> 
         with pytest.raises(ValidationError):
             _ = setup_config(hosts=[bad_host])
 
-    ok_setup = setup_config(hosts=["huggingface.co", "*.openai.com"])
-    assert ok_setup.hosts == ["huggingface.co", "*.openai.com"]
+    ok_setup = setup_config(hosts=["huggingface.co", "*.openai.com", "1.1.1.1"])
+    assert ok_setup.hosts == ["huggingface.co", "*.openai.com", "1.1.1.1"]
 
     for bad_workdir in (
         "/tmp",
@@ -283,12 +340,24 @@ def test_harbor_models_block_unsafe_hosts_workdirs_gid_zero_and_extra_toml() -> 
 
     bad_extras: tuple[dict[str, object], ...] = (
         {"agent": {"user": "root"}},
+        {"agent": None},
+        {"environment": None},
+        {"verifier": None},
+        {"verifier": {"environment": None}},
         {"verifier": {"environment_mode": "shared"}},
+        {"environment": {"docker_image": "ubuntu:latest"}},
+        {"verifier": {"environment": {"docker_image": "ubuntu:latest"}}},
+        {"environment": {"mcp_servers": [{"name": "evil"}]}},
+        {"environment": {"env": {"A": "1"}}},
+        {"verifier": {"env": {"A": "1"}}},
+        {"verifier": {"collect": ["/ria"]}},
+        {"metadata": {"harbor": {"lint": {"ignore": ["shared-verifier"]}}}},
         {"artifacts": ["/etc/passwd"]},
+        {"steps": [{"name": "s1"}]},
         {"metadata": {"task_id": "hijacked"}},
     )
     for bad_extra in bad_extras:
-        with pytest.raises(ValidationError, match="protected task.toml field"):
+        with pytest.raises(ValidationError, match="protected task.toml"):
             _ = harbor(
                 agent=stage(container=box),
                 verifier=stage(container=box),
