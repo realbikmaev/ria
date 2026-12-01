@@ -243,22 +243,24 @@ entry.chmod(0o755)
 
 
 def copy_ria_runtime(dst: Path) -> None:
-    """Bundle a self-contained, hash-locked copy of `ria` for container installation."""
+    """Bundle a self-contained, lockfile-pinned copy of `ria` for container installation."""
     pkg_src = Path(__file__).resolve().parent
-    req_src = pkg_src / "runtime_requirements.txt"
-    if not req_src.is_file():
-        raise FileNotFoundError(f"runtime requirements lock not found: {req_src}")
+    repo_root = pkg_src.parent
+    pyproject_src = repo_root / "pyproject.toml"
+    lock_src = repo_root / "uv.lock"
+    if not pyproject_src.is_file() or not lock_src.is_file():
+        raise FileNotFoundError(
+            f"ria pyproject.toml and uv.lock not found under {repo_root}"
+        )
 
     pkg_dst = dst / "ria"
     pkg_dst.mkdir(parents=True, exist_ok=True)
     for item in pkg_src.iterdir():
-        if item.is_file() and (
-            item.suffix == ".py"
-            or item.name in ("py.typed", "runtime_requirements.txt")
-        ):
+        if item.is_file() and (item.suffix == ".py" or item.name == "py.typed"):
             _ = shutil.copy2(item, pkg_dst / item.name)
 
-    _ = shutil.copy2(req_src, dst / "requirements.txt")
+    _ = shutil.copy2(pyproject_src, dst / "pyproject.toml")
+    _ = shutil.copy2(lock_src, dst / "uv.lock")
     ria_ver = importlib.metadata.version("ria")
     _ = (dst / "install.py").write_text(
         render_runtime_installer(ria_ver), encoding="utf-8"
@@ -383,12 +385,12 @@ def prepare_context_and_dockerfile(
         copy_venv_files(box.venv, context_dir / "venv")
         lines.append("COPY venv/pyproject.toml venv/uv.lock /opt/venv-src/")
         lines.append(
-            "RUN UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project /opt/venv-src --frozen --no-install-project --no-dev && uv pip install --python /opt/venv/bin/python --no-deps --require-hashes -r /ria/runtime/requirements.txt && /opt/venv/bin/python /ria/runtime/install.py"
+            "RUN UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project /opt/venv-src --frozen --no-install-project --no-dev && UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --project /ria/runtime --inexact --frozen --no-install-project --no-dev && /opt/venv/bin/python /ria/runtime/install.py"
         )
         lines.append('ENV PATH="/opt/venv/bin:${PATH}"')
     else:
         lines.append(
-            "RUN uv venv /opt/ria && uv pip install --python /opt/ria/bin/python --no-deps --require-hashes -r /ria/runtime/requirements.txt && /opt/ria/bin/python /ria/runtime/install.py"
+            "RUN uv venv /opt/ria && UV_PROJECT_ENVIRONMENT=/opt/ria uv sync --project /ria/runtime --inexact --frozen --no-install-project --no-dev && /opt/ria/bin/python /ria/runtime/install.py"
         )
         lines.append('ENV PATH="/opt/ria/bin:${PATH}"')
 
