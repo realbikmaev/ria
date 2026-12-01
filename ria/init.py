@@ -2,7 +2,9 @@ import keyword
 import re
 from pathlib import Path
 
-name_re = re.compile(r"^[a-z][a-z0-9_-]*$")
+from ria.fs import write_executable
+
+name_re = re.compile(r"[a-z][a-z0-9_-]*")
 
 ria_gitignore_entries = (
     "job/",
@@ -39,11 +41,21 @@ env = { OPENAI_BASE_URL = "https://api.experientiallabs.ai/v1", OPENAI_API_KEY =
 kwargs = { record_terminal_session = false }
 """
 
+default_pass_script = """#!/usr/bin/env bash
+set -euo pipefail
+cp /home/agent/target.txt /home/agent/answer.txt
+"""
+
+default_fail_script = """#!/usr/bin/env bash
+set -euo pipefail
+rm -f /home/agent/answer.txt
+"""
+
 
 def normalize_project_name(name: str) -> tuple[str, str]:
     """Return `(project_slug, package_name)` for a new ria project."""
     cleaned = name.strip()
-    if not name_re.match(cleaned):
+    if not name_re.fullmatch(cleaned):
         raise ValueError(f"invalid project name {name!r}: must match {name_re.pattern}")
     pkg = cleaned.replace("-", "_")
     if not pkg.isidentifier() or keyword.iskeyword(pkg):
@@ -66,43 +78,17 @@ def merge_gitignore(path: Path) -> None:
     )
 
 
-def init_project(name: str, *, into: Path | None = None) -> Path:
-    """Scaffold a minimal flat ria task project."""
-    slug, pkg = normalize_project_name(name)
-    root = (into if into is not None else Path.cwd()) / slug
-    pkg_dir = root / pkg
-
-    collisions = [
-        path
-        for path in (root / "pyproject.toml", root / "ria.toml", pkg_dir)
-        if path.exists()
-    ]
-    if collisions:
-        joined = ", ".join(str(path) for path in collisions)
-        raise FileExistsError(f"target project already initialized: {joined}")
-
-    pass_dir = pkg_dir / "test" / "pass"
-    fail_dir = pkg_dir / "test" / "fail"
-    pass_dir.mkdir(parents=True, exist_ok=True)
-    fail_dir.mkdir(parents=True, exist_ok=True)
-
-    merge_gitignore(root / ".gitignore")
-    _ = (root / "ria.toml").write_text(default_ria_toml, encoding="utf-8")
-
-    _ = (root / "pyproject.toml").write_text(
-        f"""[project]
+def render_pyproject(slug: str) -> str:
+    return f"""[project]
 name = "{slug}"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = ["ria"]
-""",
-        encoding="utf-8",
-    )
+"""
 
-    _ = (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
 
-    _ = (pkg_dir / "task.py").write_text(
-        f"""from pathlib import Path
+def render_starter_task(pkg: str) -> str:
+    return f"""from pathlib import Path
 from typing import override
 
 from ria import axis, container, harbor, image, phase, stage, task
@@ -141,38 +127,42 @@ class {pkg}(task):
         if not answer.is_file():
             return 0.0
         return 1.0 if answer.read_text(encoding="utf-8").strip() == str(self.dtype) else 0.0
-""",
-        encoding="utf-8",
-    )
+"""
 
-    solve_sh = pkg_dir / "solve.sh"
-    _ = solve_sh.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-cp /home/agent/target.txt /home/agent/answer.txt
-""",
-        encoding="utf-8",
-    )
-    solve_sh.chmod(0o755)
 
-    pass_sh = pass_dir / "pass.sh"
-    _ = pass_sh.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-cp /home/agent/target.txt /home/agent/answer.txt
-""",
-        encoding="utf-8",
-    )
-    pass_sh.chmod(0o755)
+def reject_existing_project(root: Path, pkg_dir: Path) -> None:
+    collisions = [
+        path
+        for path in (root / "pyproject.toml", root / "ria.toml", pkg_dir)
+        if path.exists()
+    ]
+    if collisions:
+        joined = ", ".join(str(path) for path in collisions)
+        raise FileExistsError(f"target project already initialized: {joined}")
 
-    fail_sh = fail_dir / "fail.sh"
-    _ = fail_sh.write_text(
-        """#!/usr/bin/env bash
-set -euo pipefail
-rm -f /home/agent/answer.txt
-""",
-        encoding="utf-8",
-    )
-    fail_sh.chmod(0o755)
 
+def write_project_root_files(root: Path, slug: str) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    merge_gitignore(root / ".gitignore")
+    _ = (root / "ria.toml").write_text(default_ria_toml, encoding="utf-8")
+    _ = (root / "pyproject.toml").write_text(render_pyproject(slug), encoding="utf-8")
+
+
+def write_starter_package(pkg_dir: Path, pkg: str) -> None:
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    _ = (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    _ = (pkg_dir / "task.py").write_text(render_starter_task(pkg), encoding="utf-8")
+    write_executable(pkg_dir / "solve.sh", default_pass_script)
+    write_executable(pkg_dir / "test" / "pass" / "pass.sh", default_pass_script)
+    write_executable(pkg_dir / "test" / "fail" / "fail.sh", default_fail_script)
+
+
+def init_project(name: str, *, into: Path | None = None) -> Path:
+    """Scaffold a minimal flat ria task project."""
+    slug, pkg = normalize_project_name(name)
+    root = (into if into is not None else Path.cwd()) / slug
+    pkg_dir = root / pkg
+    reject_existing_project(root, pkg_dir)
+    write_project_root_files(root, slug)
+    write_starter_package(pkg_dir, pkg)
     return root

@@ -1,12 +1,11 @@
-import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,11 +13,21 @@ from typing import ClassVar, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ria.qa import copy_task_tree_safe, stage_qa_task, validate_task_id
+from ria.fs import (
+    load_json_object,
+    load_task_toml,
+    load_toml_file,
+    parse_dotenv,
+    task_id_from_toml,
+    write_executable,
+)
+from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 builtin_agents = frozenset({"oracle", "nop"})
 default_test_jobs = 4
+job_timestamp_format = "%Y%m%d-%H%M%S"
+ignored_project_dirs = frozenset({"job", "tasks", "dist", "build"})
 
 blocked_host_env_prefixes = (
     "LD_",
@@ -66,7 +75,7 @@ class ria_config(BaseModel):
     agent: dict[str, agent_preset] = Field(default_factory=dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class run_result:
     command: tuple[str, ...]
     job_dir: Path
@@ -76,7 +85,7 @@ class run_result:
     exception: object
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class test_case_result:
     kind: Literal["pass", "fail"]
     script: Path
@@ -85,8 +94,14 @@ class test_case_result:
     exception: str | None
     job_dir: Path
 
+    def format_line(self) -> str:
+        status = "PASS" if self.passed else "FAIL"
+        reward_text = "none" if self.reward is None else f"{self.reward:.1f}"
+        suffix = f" ({self.exception})" if self.exception else ""
+        return f"{status}  {self.kind}/{self.script.name}  reward={reward_text}{suffix}"
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class test_suite_result:
     task_id: str
     job_dir: Path
@@ -101,8 +116,7 @@ def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path:
     """Locate repo root containing `ria.toml` from `cwd` or strictly above `task_dir`."""
     resolved_task = task_dir.resolve()
     resolved_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
-    start_points = [resolved_cwd, resolved_task.parent]
-    for start in start_points:
+    for start in (resolved_cwd, resolved_task.parent):
         base = start if start.is_dir() else start.parent
         for candidate in (base, *base.parents):
             if candidate == resolved_task or candidate.is_relative_to(resolved_task):
@@ -118,30 +132,14 @@ def load_config(root: Path) -> ria_config:
     cfg_path = root / "ria.toml"
     if cfg_path.is_symlink() or not cfg_path.is_file():
         return ria_config()
-    raw = cast(dict[str, object], tomllib.loads(cfg_path.read_text(encoding="utf-8")))
-    return ria_config.model_validate(raw)
+    return ria_config.model_validate(load_toml_file(cfg_path))
 
 
 def load_dotenv_map(path: Path) -> dict[str, str]:
     """Read key=value pairs from `.env` without mutating `os.environ`."""
     if path.is_symlink() or not path.is_file():
         return {}
-    out: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, raw_value = line.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
-        try:
-            parsed = cast(object, json.loads(raw_value))
-            value = parsed if isinstance(parsed, str) else raw_value
-        except json.JSONDecodeError:
-            value = raw_value
-        out[key] = value
-    return out
+    return parse_dotenv(path.read_text(encoding="utf-8"))
 
 
 def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:
@@ -150,35 +148,38 @@ def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:
     }
 
 
+def expand_env_value(key: str, template: str, base_env: Mapping[str, str]) -> str:
+    if is_blocked_host_env_key(key):
+        raise ValueError(
+            f"ria.toml env cannot set restricted host control variable: {key!r}"
+        )
+    missing: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        val = base_env.get(var_name, "")
+        if not val:
+            missing.append(var_name)
+            return ""
+        return val
+
+    result = env_var_re.sub(replace, template)
+    if missing:
+        joined = ", ".join(missing)
+        raise ValueError(
+            f"unset environment variable(s) referenced in ria.toml env[{key!r}]: {joined}"
+        )
+    return result
+
+
 def expand_env(
     raw: Mapping[str, str],
     base_env: Mapping[str, str],
 ) -> dict[str, str]:
     """Expand `${VAR}` references against `base_env`, failing loudly when unset."""
-    expanded: dict[str, str] = {}
-    for key, template in raw.items():
-        if is_blocked_host_env_key(key):
-            raise ValueError(
-                f"ria.toml env cannot set restricted host control variable: {key!r}"
-            )
-        missing: list[str] = []
-
-        def replace(match: re.Match[str], missing_ref: list[str] = missing) -> str:
-            var_name = match.group(1)
-            val = base_env.get(var_name, "")
-            if not val:
-                missing_ref.append(var_name)
-                return ""
-            return val
-
-        result = env_var_re.sub(replace, template)
-        if missing:
-            joined = ", ".join(missing)
-            raise ValueError(
-                f"unset environment variable(s) referenced in ria.toml env[{key!r}]: {joined}"
-            )
-        expanded[key] = result
-    return expanded
+    return {
+        key: expand_env_value(key, template, base_env) for key, template in raw.items()
+    }
 
 
 def resolve_preset(name: str, cfg: ria_config) -> agent_preset:
@@ -193,22 +194,36 @@ def resolve_preset(name: str, cfg: ria_config) -> agent_preset:
 
 
 def read_task_id(task_dir: Path) -> str:
-    task_toml = task_dir / "task.toml"
-    if not task_toml.is_file():
-        raise FileNotFoundError(f"not a Harbor task directory (missing {task_toml})")
-    data = cast(dict[str, object], tomllib.loads(task_toml.read_text(encoding="utf-8")))
-    metadata = data.get("metadata")
-    if isinstance(metadata, dict):
-        task_id = cast(dict[str, object], metadata).get("task_id")
-        if isinstance(task_id, str) and task_id.strip():
-            return validate_task_id(task_id)
-    return validate_task_id(task_dir.resolve().name)
+    return task_id_from_toml(load_task_toml(task_dir), fallback=task_dir.resolve().name)
 
 
 def format_kwarg(value: str | float | bool) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
+    match value:
+        case bool():
+            return "true" if value else "false"
+        case _:
+            return str(value)
+
+
+def base_harbor_command(
+    task_dir: Path,
+    job_dir: Path,
+    *,
+    agent: str,
+    env_backend: str,
+) -> list[str]:
+    return [
+        "harbor",
+        "run",
+        "-p",
+        str(task_dir),
+        "-o",
+        str(job_dir),
+        "-a",
+        agent,
+        "-e",
+        env_backend,
+    ]
 
 
 def build_harbor_command(
@@ -221,18 +236,9 @@ def build_harbor_command(
     effort: str | None,
     base_env: Mapping[str, str],
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
-    cmd = [
-        "harbor",
-        "run",
-        "-p",
-        str(task_dir),
-        "-o",
-        str(job_dir),
-        "-a",
-        preset.agent,
-        "-e",
-        env_backend,
-    ]
+    cmd = base_harbor_command(
+        task_dir, job_dir, agent=preset.agent, env_backend=env_backend
+    )
     resolved_model = model if model is not None else preset.model
     if resolved_model is not None:
         cmd.extend(["-m", resolved_model])
@@ -245,8 +251,7 @@ def build_harbor_command(
         cmd.extend(["--ak", f"{key}={format_kwarg(val)}"])
 
     expanded = expand_env(preset.env, base_env)
-    child_env = {**base_env, **expanded}
-    return cmd, child_env, tuple(sorted(expanded.keys()))
+    return cmd, {**base_env, **expanded}, tuple(sorted(expanded.keys()))
 
 
 def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]:
@@ -254,28 +259,60 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
     if not trial_results:
         return None, None
     trial_dir = trial_results[-1].parent
-    trial = cast(
-        dict[str, object],
-        json.loads(trial_results[-1].read_text(encoding="utf-8")),
-    )
+    trial = load_json_object(trial_results[-1])
     exc = trial.get("exception_info")
     reward_path = trial_dir / "verifier" / "reward.json"
     if not reward_path.is_file():
         return None, exc
-    reward = cast(
-        dict[str, object],
-        json.loads(reward_path.read_text(encoding="utf-8")),
+    return load_json_object(reward_path), exc
+
+
+def resolve_task_context(
+    task_dir: Path, *, root: Path | None
+) -> tuple[Path, str, Path]:
+    resolved_task = task_dir.resolve()
+    task_id = read_task_id(resolved_task)
+    project_root = (
+        root.resolve() if root is not None else find_project_root(resolved_task)
     )
-    return reward, exc
+    return resolved_task, task_id, project_root
 
 
-def safe_staged_qa_dst(tmp_root: str, task_id: str) -> Path:
-    root_path = Path(tmp_root).resolve()
-    safe_id = validate_task_id(task_id)
-    dst = (root_path / safe_id).resolve()
-    if dst.parent != root_path:
-        raise ValueError(f"QA staging path escaped temporary directory: {dst}")
-    return dst
+def load_host_env(project_root: Path) -> dict[str, str]:
+    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
+    return {**dotenv, **os.environ}
+
+
+def resolve_job_dir(
+    project_root: Path,
+    task_id: str,
+    *,
+    tag: str,
+    into: Path | None,
+) -> Path:
+    if into is not None:
+        return into.resolve()
+    stamp = datetime.now(UTC).strftime(job_timestamp_format)
+    name = f"{task_id}-{tag}-{stamp}" if tag else f"{task_id}-{stamp}"
+    return project_root / "job" / name
+
+
+def require_harbor_cli() -> None:
+    if shutil.which("harbor") is None:
+        raise FileNotFoundError("harbor CLI not found on PATH")
+
+
+def stage_qa_if_requested(
+    stack: ExitStack,
+    resolved_task: Path,
+    task_id: str,
+    *,
+    qa: bool,
+) -> Path:
+    if not qa:
+        return resolved_task
+    tmp_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ria-qa-"))
+    return stage_qa_task_in_tempdir(resolved_task, task_id, tmp_root)
 
 
 def run_task(
@@ -291,30 +328,17 @@ def run_task(
     root: Path | None = None,
 ) -> run_result:
     """Run a built Harbor task via `harbor run` using a `ria.toml` preset."""
-    resolved_task = task_dir.resolve()
-    task_id = read_task_id(resolved_task)
-    project_root = (
-        root.resolve() if root is not None else find_project_root(resolved_task)
-    )
-    cfg = load_config(project_root)
-    preset = resolve_preset(agent, cfg)
-
-    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
-    base_env = {**dotenv, **os.environ}
-
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    default_name = f"{task_id}-qa-{stamp}" if qa else f"{task_id}-{stamp}"
-    job_dir = (
-        into.resolve() if into is not None else project_root / "job" / default_name
-    )
+    resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
+    preset = resolve_preset(agent, load_config(project_root))
+    base_env = load_host_env(project_root)
+    job_dir = resolve_job_dir(project_root, task_id, tag="qa" if qa else "", into=into)
 
     if dry_run:
-        target = resolved_task
         if qa:
             with tempfile.TemporaryDirectory(prefix="ria-qa-check-") as tmp_root:
-                _ = stage_qa_task(resolved_task, safe_staged_qa_dst(tmp_root, task_id))
+                _ = stage_qa_task_in_tempdir(resolved_task, task_id, tmp_root)
         cmd, _, env_keys = build_harbor_command(
-            target,
+            resolved_task,
             job_dir,
             preset,
             env_backend=env,
@@ -322,36 +346,13 @@ def run_task(
             effort=effort,
             base_env=base_env,
         )
-        return run_result(
-            command=tuple(cmd),
-            job_dir=job_dir,
-            env_keys=env_keys,
-            returncode=0,
-            reward=None,
-            exception=None,
-        )
+        return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
 
-    if shutil.which("harbor") is None:
-        raise FileNotFoundError("harbor CLI not found on PATH")
-
-    if qa:
-        with tempfile.TemporaryDirectory(prefix="ria-qa-") as tmp_root:
-            staged_task = stage_qa_task(
-                resolved_task, safe_staged_qa_dst(tmp_root, task_id)
-            )
-            cmd, child_env, env_keys = build_harbor_command(
-                staged_task,
-                job_dir,
-                preset,
-                env_backend=env,
-                model=model,
-                effort=effort,
-                base_env=base_env,
-            )
-            proc = subprocess.run(cmd, env=child_env, check=False)
-    else:
+    require_harbor_cli()
+    with ExitStack() as stack:
+        target = stage_qa_if_requested(stack, resolved_task, task_id, qa=qa)
         cmd, child_env, env_keys = build_harbor_command(
-            resolved_task,
+            target,
             job_dir,
             preset,
             env_backend=env,
@@ -362,37 +363,36 @@ def run_task(
         proc = subprocess.run(cmd, env=child_env, check=False)
 
     reward, exc = read_trial_outcome(job_dir)
-    return run_result(
-        command=tuple(cmd),
-        job_dir=job_dir,
-        env_keys=env_keys,
-        returncode=proc.returncode,
-        reward=reward,
-        exception=exc,
-    )
+    return run_result(tuple(cmd), job_dir, env_keys, proc.returncode, reward, exc)
 
 
 def discover_tests_dir(root: Path) -> Path:
     """Find unique `<root>/<pkg>/test` directory containing `pass` or `fail`."""
     candidates: list[Path] = []
     for child in sorted(root.iterdir()):
-        if not child.is_dir() or child.name.startswith("."):
-            continue
-        if child.name in ("job", "tasks", "dist", "build"):
+        if (
+            not child.is_dir()
+            or child.name.startswith(".")
+            or child.name in ignored_project_dirs
+        ):
             continue
         test_dir = child / "test"
         if test_dir.is_dir() and (
             (test_dir / "pass").is_dir() or (test_dir / "fail").is_dir()
         ):
             candidates.append(test_dir)
-    if len(candidates) == 1:
-        return candidates[0]
-    if not candidates:
-        raise FileNotFoundError(
-            f"no `<pkg>/test/{{pass,fail}}` directory found under {root}; pass --tests"
-        )
-    joined = ", ".join(str(path) for path in candidates)
-    raise ValueError(f"multiple test directories found ({joined}); pass --tests")
+    match candidates:
+        case [only]:
+            return only
+        case []:
+            raise FileNotFoundError(
+                f"no `<pkg>/test/{{pass,fail}}` directory found under {root}; pass --tests"
+            )
+        case _:
+            joined = ", ".join(str(path) for path in candidates)
+            raise ValueError(
+                f"multiple test directories found ({joined}); pass --tests"
+            )
 
 
 def collect_test_scripts(
@@ -415,23 +415,76 @@ def collect_test_scripts(
 def extract_reward_float(reward: dict[str, object] | None) -> float | None:
     if reward is None:
         return None
-    raw = reward.get("reward")
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    return float(raw)
+    match reward.get("reward"):
+        case bool():
+            return None
+        case int() | float() as value:
+            return float(value)
+        case _:
+            return None
 
 
 def format_exception(exc: object) -> str | None:
-    if exc is None:
-        return None
-    if isinstance(exc, dict):
-        exc_dict = cast(dict[str, object], exc)
-        exc_type = exc_dict.get("exception_type")
-        exc_msg = exc_dict.get("exception_message")
-        if exc_type is not None:
-            return f"{exc_type}: {exc_msg}" if exc_msg else str(exc_type)
-        return str(exc_dict)
-    return str(exc)
+    match exc:
+        case None:
+            return None
+        case dict():
+            exc_dict = cast(dict[str, object], exc)
+            exc_type = exc_dict.get("exception_type")
+            exc_msg = exc_dict.get("exception_message")
+            if exc_type is not None:
+                return f"{exc_type}: {exc_msg}" if exc_msg else str(exc_type)
+            return str(exc_dict)
+        case _:
+            return str(exc)
+
+
+def stage_oracle_script_into_task(resolved_task: Path, dst: Path, script: Path) -> None:
+    copy_task_tree_safe(resolved_task, dst)
+    write_executable(dst / "solution" / "solve.sh", script.read_text(encoding="utf-8"))
+
+
+def run_harbor_with_optional_log(
+    cmd: Sequence[str],
+    child_env: Mapping[str, str],
+    *,
+    log_path: Path | None,
+) -> int:
+    if log_path is None:
+        return subprocess.run(cmd, env=child_env, check=False).returncode
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("w", encoding="utf-8") as log_file:
+        proc = subprocess.run(
+            cmd,
+            env=child_env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    return proc.returncode
+
+
+def score_test_case_outcome(
+    kind: Literal["pass", "fail"],
+    script: Path,
+    case_job_dir: Path,
+    returncode: int,
+) -> test_case_result:
+    reward_payload, exc = read_trial_outcome(case_job_dir)
+    score = extract_reward_float(reward_payload)
+    exc_text = format_exception(exc)
+    if returncode != 0 and exc_text is None:
+        exc_text = f"harbor exited with code {returncode}"
+    expected = 1.0 if kind == "pass" else 0.0
+    passed = returncode == 0 and exc is None and score == expected
+    return test_case_result(
+        kind=kind,
+        script=script,
+        passed=passed,
+        reward=score,
+        exception=exc_text,
+        job_dir=case_job_dir,
+    )
 
 
 def run_one_test_case(
@@ -447,57 +500,64 @@ def run_one_test_case(
     capture_log: bool,
 ) -> test_case_result:
     staged_task = tmp_base / f"{idx:02d}-{kind}-{script.stem}"
-    copy_task_tree_safe(resolved_task, staged_task)
-    solve_path = staged_task / "solution" / "solve.sh"
-    solve_path.parent.mkdir(parents=True, exist_ok=True)
-    _ = solve_path.write_text(
-        script.read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    solve_path.chmod(0o755)
-
+    stage_oracle_script_into_task(resolved_task, staged_task, script)
     case_job_dir = suite_job_dir / f"{kind}-{script.stem}"
-    cmd = [
-        "harbor",
-        "run",
-        "-p",
-        str(staged_task),
-        "-o",
-        str(case_job_dir),
-        "-a",
-        "oracle",
-        "-e",
-        env,
-    ]
-    if capture_log:
-        case_job_dir.mkdir(parents=True, exist_ok=True)
-        with (case_job_dir / "harbor.log").open("w", encoding="utf-8") as log_file:
-            proc = subprocess.run(
-                cmd,
-                env=child_env,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-    else:
-        proc = subprocess.run(cmd, env=child_env, check=False)
-
-    reward_payload, exc = read_trial_outcome(case_job_dir)
-    score = extract_reward_float(reward_payload)
-    exc_text = format_exception(exc)
-    if proc.returncode != 0 and exc_text is None:
-        exc_text = f"harbor exited with code {proc.returncode}"
-
-    expected = 1.0 if kind == "pass" else 0.0
-    passed = proc.returncode == 0 and exc is None and score == expected
-    return test_case_result(
-        kind=kind,
-        script=script,
-        passed=passed,
-        reward=score,
-        exception=exc_text,
-        job_dir=case_job_dir,
+    cmd = base_harbor_command(
+        staged_task, case_job_dir, agent="oracle", env_backend=env
     )
+    returncode = run_harbor_with_optional_log(
+        cmd,
+        child_env,
+        log_path=case_job_dir / "harbor.log" if capture_log else None,
+    )
+    return score_test_case_outcome(kind, script, case_job_dir, returncode)
+
+
+def execute_test_cases(
+    scripts: Sequence[tuple[Literal["pass", "fail"], Path]],
+    *,
+    resolved_task: Path,
+    suite_job_dir: Path,
+    env: str,
+    child_env: Mapping[str, str],
+    workers: int,
+) -> tuple[test_case_result, ...]:
+    capture_log = workers > 1
+    with tempfile.TemporaryDirectory(prefix="ria-test-") as tmp_root:
+        tmp_base = Path(tmp_root)
+        indexed = list(enumerate(scripts))
+        if workers == 1:
+            return tuple(
+                run_one_test_case(
+                    idx,
+                    kind,
+                    script,
+                    resolved_task=resolved_task,
+                    tmp_base=tmp_base,
+                    suite_job_dir=suite_job_dir,
+                    env=env,
+                    child_env=child_env,
+                    capture_log=capture_log,
+                )
+                for idx, (kind, script) in indexed
+            )
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    run_one_test_case,
+                    idx,
+                    kind,
+                    script,
+                    resolved_task=resolved_task,
+                    tmp_base=tmp_base,
+                    suite_job_dir=suite_job_dir,
+                    env=env,
+                    child_env=child_env,
+                    capture_log=capture_log,
+                )
+                for idx, (kind, script) in indexed
+            ]
+            return tuple(future.result() for future in futures)
 
 
 def run_tests(
@@ -513,59 +573,21 @@ def run_tests(
     if jobs <= 0:
         raise ValueError(f"jobs must be >= 1, got {jobs}")
 
-    resolved_task = task_dir.resolve()
-    task_id = read_task_id(resolved_task)
-    project_root = (
-        root.resolve() if root is not None else find_project_root(resolved_task)
-    )
+    resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
     tests_dir = (
         tests.resolve() if tests is not None else discover_tests_dir(project_root)
     )
     scripts = collect_test_scripts(tests_dir)
+    require_harbor_cli()
 
-    if shutil.which("harbor") is None:
-        raise FileNotFoundError("harbor CLI not found on PATH")
-
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    suite_job_dir = (
-        into.resolve()
-        if into is not None
-        else project_root / "job" / f"{task_id}-test-{stamp}"
+    suite_job_dir = resolve_job_dir(project_root, task_id, tag="test", into=into)
+    child_env = load_host_env(project_root)
+    cases = execute_test_cases(
+        scripts,
+        resolved_task=resolved_task,
+        suite_job_dir=suite_job_dir,
+        env=env,
+        child_env=child_env,
+        workers=min(jobs, len(scripts)),
     )
-
-    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
-    child_env = {**dotenv, **os.environ}
-    workers = min(jobs, len(scripts))
-    capture_log = workers > 1
-
-    with tempfile.TemporaryDirectory(prefix="ria-test-") as tmp_root:
-        tmp_base = Path(tmp_root)
-
-        def execute(
-            entry: tuple[int, tuple[Literal["pass", "fail"], Path]],
-        ) -> test_case_result:
-            idx, (kind, script) = entry
-            return run_one_test_case(
-                idx,
-                kind,
-                script,
-                resolved_task=resolved_task,
-                tmp_base=tmp_base,
-                suite_job_dir=suite_job_dir,
-                env=env,
-                child_env=child_env,
-                capture_log=capture_log,
-            )
-
-        indexed = list(enumerate(scripts))
-        if workers == 1:
-            cases = [execute(entry) for entry in indexed]
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                cases = list(pool.map(execute, indexed))
-
-    return test_suite_result(
-        task_id=task_id,
-        job_dir=suite_job_dir,
-        cases=tuple(cases),
-    )
+    return test_suite_result(task_id=task_id, job_dir=suite_job_dir, cases=cases)
