@@ -8,7 +8,12 @@ from typing import cast
 import pytest
 
 from ria import phase, run_grade, run_setup
-from ria.runtime import chown_tree, resolve_non_root_uid_gid, sanitize_env
+from ria.runtime import (
+    chown_tree,
+    default_marker_for,
+    resolve_non_root_uid_gid,
+    sanitize_env,
+)
 
 
 def fake_agent_pw(_: str) -> SimpleNamespace:
@@ -137,6 +142,8 @@ def test_setup_is_idempotent_with_sentinel_and_loads_dotenv(
     lines = setup_log.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     assert lines[0].startswith("agent:blackwell-v1:")
+    assert default_marker_for(phase.agent) == Path("/ria/.setup.agent")
+    assert default_marker_for(phase.verifier) == Path("/ria/.setup.verifier")
 
 
 def test_resolve_non_root_uid_gid_rejects_uid_zero_alias(
@@ -414,6 +421,11 @@ def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
     monkeypatch.setenv("PYTHONPATH", "/home/agent")
     monkeypatch.setenv("PYTHONINSPECT", "1")
     monkeypatch.setenv("PYTHONBREAKPOINT", "os.system")
+    monkeypatch.setenv("BASH_ENV", "/home/agent/hook.sh")
+    monkeypatch.setenv("ENV", "/home/agent/hook.sh")
+    monkeypatch.setenv("CDPATH", "/home/agent")
+    monkeypatch.setenv("IFS", ":")
+    monkeypatch.setenv("TMPDIR", str(agent_dir))
     monkeypatch.setenv(
         "PATH",
         f".:{agent_dir}:{agent_dir / 'bin'}:{world_writable}:/tmp:/usr/bin",
@@ -421,11 +433,19 @@ def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
 
     sanitize_env(blocked_roots=(agent_dir,))
 
-    assert "LD_PRELOAD" not in os.environ
-    assert "LD_PROFILE" not in os.environ
-    assert "PYTHONPATH" not in os.environ
-    assert "PYTHONINSPECT" not in os.environ
-    assert "PYTHONBREAKPOINT" not in os.environ
+    for blocked in (
+        "LD_PRELOAD",
+        "LD_PROFILE",
+        "PYTHONPATH",
+        "PYTHONINSPECT",
+        "PYTHONBREAKPOINT",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "TMPDIR",
+    ):
+        assert blocked not in os.environ
     assert os.environ["PYTHONSAFEPATH"] == "1"
     assert os.environ["PYTHONNOUSERSITE"] == "1"
     assert os.environ["PATH"] == "/usr/bin"

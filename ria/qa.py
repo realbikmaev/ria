@@ -28,6 +28,11 @@ setup_env_rel_paths = (
     Path("environment") / "ria" / ".env",
     Path("tests") / "ria" / ".env",
 )
+mirror_dockerfile_rel_paths = (
+    Path("environment") / "Dockerfile",
+    Path("tests") / "Dockerfile",
+)
+dotenv_copy_directive = "COPY ria/.env /ria/.env"
 
 
 def is_env_secret_filename(name: str) -> bool:
@@ -118,6 +123,19 @@ def verify_no_setup_secrets_leaked(src: Path, snapshot_dir: Path) -> None:
                     )
 
 
+def strip_dotenv_copy_directives(snapshot_dir: Path) -> None:
+    for rel in mirror_dockerfile_rel_paths:
+        dockerfile_path = snapshot_dir / rel
+        if not dockerfile_path.is_file():
+            continue
+        kept = [
+            line
+            for line in dockerfile_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() != dotenv_copy_directive
+        ]
+        _ = dockerfile_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
 def render_qa_instruction(
     task_id: str,
     *,
@@ -188,6 +206,7 @@ def mirror_task_without_secrets(src: Path, resolved_dst: Path) -> Path:
     if snapshot_dir.exists():
         shutil.rmtree(snapshot_dir)
     copy_task_tree_safe(src, snapshot_dir, skip_env_files=True)
+    strip_dotenv_copy_directives(snapshot_dir)
     verify_no_setup_secrets_leaked(src, snapshot_dir)
     return snapshot_dir
 

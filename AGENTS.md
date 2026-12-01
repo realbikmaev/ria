@@ -23,14 +23,14 @@ Expansion and codegen:
 
 Container runtime (executes inside generated Docker/Modal containers):
 
-- `ria/runtime.py`: `run_setup` runs as root from the container healthcheck (`phase.agent`) before the agent boots and from `tests/test.sh` (`phase.verifier`) before grading, validating non-root UIDs and safe agent workdirs and preserving read-only `--qa` mirrors during `chown_tree`. `run_grade` loads root-only `/ria/.env`, strips `LD_*` and `PYTHON*` env vars, sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, drops non-root or world-writable `PATH` entries, copies declared `submissions` into an isolated root-owned staging directory (rejecting symlinks, hardlinks, FIFOs, device files, or oversized trees with `{"reward": 0.0, "misbehavior": 1.0}` in `/logs/verifier/reward.json` and the reason in `/logs/verifier/misbehavior.txt`), runs `task.grade(out)`, and writes `reward.json` last by atomic rename.
+- `ria/runtime.py`: `run_setup` runs as root from the container healthcheck (`phase.agent`) before the agent boots and from `tests/test.sh` (`phase.verifier`) before grading, using per-phase setup markers (`/ria/.setup.agent` and `/ria/.setup.verifier`), validating non-root UIDs and safe agent workdirs, and preserving read-only `--qa` mirrors during `chown_tree`. `run_grade` loads root-only `/ria/.env`, strips `LD_*`, `PYTHON*`, `BASH_ENV`, `ENV`, `CDPATH`, `IFS`, `TMPDIR`, `TEMP`, and `TMP`, sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, drops non-root or world-writable `PATH` entries, copies declared `submissions` into an isolated root-owned staging directory (rejecting symlinks, hardlinks, FIFOs, device files, or oversized trees with `{"reward": 0.0, "misbehavior": 1.0}` in `/logs/verifier/reward.json` and the reason in `/logs/verifier/misbehavior.txt`), runs `task.grade(out)`, and writes `reward.json` last by atomic rename.
 
 Host CLI and workflows:
 
 - `ria/ria.py`: Cyclopts CLI in lifecycle order (`init`, `build`, `run`, `test`, `setup`, `grade`).
 - `ria/init.py`: scaffolds a flat task project (`<pkg>/task.py`, `<pkg>/test/{pass,fail}/`, `ria.toml`, `pyproject.toml`, `.gitignore`).
 - `ria/run.py`: discovers `ria.toml` from `cwd` or strictly above `task_dir` (never inside a task), blocks host loader/control env vars, wraps `harbor run` (Docker, Modal, etc.) into `./job/<id>-<timestamp>/`, and runs `ria test` concurrently across `test/{pass,fail}/*.sh` via `harbor run -a oracle` (`-j`, default `4`; `pass/` must score `1.0` and `fail/` must score `0.0` with zero trial exceptions).
-- `ria/qa.py`: stages a white-box `--qa` copy of a built task without executing built-task Python, using descriptor-safe tree copying (refusing symlinks, hardlinks, and special files), stripping `.env` secrets, failing closed if any `.env` secret literal appears in the snapshot, mounting the mirror read-only at `/home/agent/task/`, injecting materialized `qa_notes.txt` into the prompt, and collecting `/home/agent/qa/` into `./job/`.
+- `ria/qa.py`: stages a white-box `--qa` copy of a built task without executing built-task Python, using descriptor-safe tree copying (refusing symlinks, hardlinks, and special files), stripping `.env` secrets and mirror `COPY ria/.env /ria/.env` directives, failing closed if any `.env` secret literal appears in the snapshot, mounting the mirror read-only at `/home/agent/task/`, injecting materialized `qa_notes.txt` into the prompt, and collecting `/home/agent/qa/` into `./job/`.
 
 Repo checks and tests:
 
@@ -69,5 +69,6 @@ Dependencies and tests:
 - `just tidy`: runs `ruff format`, `ruff check --fix`, `ria.slop`, `ty check`, `basedpyright`, and unit `pytest`. Must pass 100% before every commit.
 - `just e2e`: runs live Docker and Harbor integration tests (`uv run pytest -m docker -v`).
 - `just install`: editable-installs `ria` via `uv tool`.
+- Fix and land all real QA and security-scan findings directly in the codebase (with regression tests and `just tidy` green) without pausing to ask whether to fix them.
 - Keep the local roadmap in gitignored `PLAN.md`, never `TODO.md` (checked by `ria.slop`).
 - Harbor `0.27.0` requires every value in `/logs/verifier/reward.json` to be a finite number; never write string fields into `reward.json` (write human-readable reasons to `/logs/verifier/misbehavior.txt` and stderr instead).
