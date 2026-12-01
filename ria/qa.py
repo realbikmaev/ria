@@ -416,6 +416,7 @@ def append_qa_layers_to_dockerfile(
     dockerfile_path = resolved_dst / "environment" / "Dockerfile"
     prod_dockerfile = dockerfile_path.read_text(encoding="utf-8").rstrip()
     qa_lines = [
+        "USER root",
         f"COPY task/ {container_task_path}/",
         f"RUN chmod -R a+rX,a-w {shlex.quote(container_task_path)}",
         'RUN for d in /opt/venv /opt/ria; do if [ -d "$d" ]; then chmod -R a+rX,a-w "$d"; fi; done',

@@ -26,6 +26,7 @@ from ria.fs import (
     copy_regular_file,
     copy_tree_checked,
     is_env_secret_filename,
+    private_exec_mode,
     read_regular_text,
     tree_limits,
     validate_task_id,
@@ -637,13 +638,50 @@ def prepare_context_and_dockerfile(
     include_tests: bool,
     label: str = "base image",
     allow_unpinned: bool = False,
+    allow_raw_dockerfile: bool = False,
 ) -> None:
     context_dir.mkdir(parents=True, exist_ok=True)
-    ensure_image_pinned(box.image, label=label, allow_unpinned=allow_unpinned)
     if box.image.dockerfile is not None:
-        _ = shutil.copy2(box.image.dockerfile, context_dir / "Dockerfile")
+        if not allow_raw_dockerfile:
+            raise ValueError(
+                f"{label} uses raw Dockerfile {box.image.dockerfile}; use image.from_base(...) or pass --allow-raw-dockerfile"
+            )
+        ensure_image_pinned(box.image, label=label, allow_unpinned=allow_unpinned)
+        raw_text = read_regular_text(
+            box.image.dockerfile,
+            max_bytes=source_copy_limits.max_bytes,
+            context="Dockerfile",
+        ).rstrip()
+        stage_ria_bundle(
+            context_dir,
+            task_id=task_id,
+            config_json=config_json,
+            source=source,
+        )
+        tail = [
+            "USER root",
+            *render_non_root_user_layer(user),
+            f"RUN mkdir -p {shlex.quote(workdir)}",
+            f"WORKDIR {workdir}",
+        ]
+        if include_tests:
+            tail.extend(
+                ["COPY test.sh /tests/test.sh", "RUN chmod 0700 /tests/test.sh"]
+            )
+        tail.extend(
+            [
+                "COPY ria/src/ /ria/src/",
+                "RUN chmod -R 0700 /ria",
+                f"COPY ria/{task_id}.json /ria/{task_id}.json",
+                f"RUN chmod 0600 /ria/{task_id}.json",
+            ]
+        )
+        _ = (context_dir / "Dockerfile").write_text(
+            raw_text + "\n" + "\n".join(tail) + "\n", encoding="utf-8"
+        )
         return
 
+    ensure_image_pinned(box.image, label=label, allow_unpinned=allow_unpinned)
     assert box.image.base is not None
     stage_ria_bundle(
         context_dir,
@@ -906,6 +944,7 @@ def build_task(
     overrides: Mapping[str, object] | None = None,
     seed: int | None = None,
     allow_unpinned: bool = False,
+    allow_raw_dockerfile: bool = False,
 ) -> Path:
     """Emit a single vanilla Harbor `tasks/<id>/` directory."""
     safe_id = validate_task_id(item.id)
@@ -945,6 +984,7 @@ def build_task(
         include_tests=False,
         label="agent base image",
         allow_unpinned=allow_unpinned,
+        allow_raw_dockerfile=allow_raw_dockerfile,
     )
     write_optional_qa_notes(task_dir, item)
     if spec.sidecar is not None:
@@ -958,6 +998,7 @@ def build_task(
     write_executable(
         tests_dir / "test.sh",
         render_test_sh(item, spec, task_spec=source.container_spec),
+        mode=private_exec_mode,
     )
     if spec.verifier.container != spec.agent.container:
         prepare_context_and_dockerfile(
@@ -971,6 +1012,7 @@ def build_task(
             include_tests=True,
             label="verifier base image",
             allow_unpinned=allow_unpinned,
+            allow_raw_dockerfile=allow_raw_dockerfile,
         )
     return task_dir
 
@@ -999,6 +1041,7 @@ def build_tasks(
     prune: bool = True,
     lint: bool = True,
     allow_unpinned: bool = False,
+    allow_raw_dockerfile: bool = False,
     overrides: Sequence[str] = (),
 ) -> build_result:
     """Resolve a task template, enumerate tasks, emit Harbor dirs, and lint."""
@@ -1016,6 +1059,7 @@ def build_tasks(
             with_hints=with_hints,
             overrides=harbor_overrides,
             allow_unpinned=allow_unpinned,
+            allow_raw_dockerfile=allow_raw_dockerfile,
         )
         for item in gen.tasks
     ]

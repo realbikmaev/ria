@@ -409,10 +409,10 @@ def parse_dotenv(text: str) -> dict[str, str]:
     return dict(parse_dotenv_entries(text))
 
 
-def write_executable(path: Path, text: str) -> None:
+def write_executable(path: Path, text: str, *, mode: int = exec_mode) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     _ = path.write_text(text, encoding="utf-8")
-    path.chmod(exec_mode)
+    path.chmod(mode)
 
 
 def load_toml_file(

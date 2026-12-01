@@ -438,6 +438,68 @@ def test_build_persists_overrides_isolates_verifier_network_and_excludes_secrets
             tmp_path / "staged_ctx_single",
         )
 
+    assert (os.lstat(task_dir / "tests" / "test.sh").st_mode & 0o777) == 0o700
+
+    raw_df = tmp_path / "Dockerfile.raw_hardened"
+    _ = raw_df.write_text(
+        f"FROM {pinned_image}\nUSER nobody\n",
+        encoding="utf-8",
+    )
+    raw_task_file = tmp_path / "raw_hardened_task.py"
+    _ = raw_task_file.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class mode(axis):
+    a = ...
+
+
+class raw_demo(task):
+    mode: mode
+
+    @override
+    def instruction(self) -> str:
+        return "x"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_dockerfile(Path({str(raw_df)!r})))
+        v_box = container(image=image.from_dockerfile(Path({str(raw_df)!r})), cpus=2)
+        return harbor(agent=stage(container=box), verifier=stage(container=v_box))
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="allow-raw-dockerfile"):
+        _ = build_tasks(str(raw_task_file), into=tmp_path / "raw_denied", lint=False)
+    raw_built = build_tasks(
+        str(raw_task_file),
+        into=tmp_path / "raw_allowed",
+        lint=False,
+        allow_raw_dockerfile=True,
+    )
+    raw_task_dir = raw_built.written[0]
+    raw_agent_df = (raw_task_dir / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "\nUSER root\n" in raw_agent_df
+    assert "RUN chmod -R 0700 /ria\n" in raw_agent_df
+    assert "RUN chmod 0600 /ria/a.json\n" in raw_agent_df
+    assert (raw_task_dir / "environment" / "ria" / "a.json").is_file()
+    raw_verifier_df = (raw_task_dir / "tests" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "COPY test.sh /tests/test.sh\nRUN chmod 0700 /tests/test.sh\n"
+        in raw_verifier_df
+    )
+
+    qa_raw = stage_qa_task(raw_task_dir, tmp_path / "raw_qa_staged")
+    qa_raw_df = (qa_raw / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert "\nUSER root\nCOPY task/ /home/agent/task/\n" in qa_raw_df
+
     _, loaded_spec = load_task_and_spec(
         f"{bundled_pkg / 'task.py'}:sdpa",
         task_dir / "environment" / "ria" / "nvfp4.json",
@@ -790,6 +852,48 @@ class sdpa_cwd_v(task):
     finally:
         os.chdir(prev_cwd)
     assert cwd_check_log.read_text(encoding="utf-8") == "/"
+
+    def fake_gid0_pw(_: str) -> types.SimpleNamespace:
+        return types.SimpleNamespace(pw_uid=2001, pw_gid=0)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("ria.runtime.pwd.getpwnam", fake_gid0_pw)
+        with pytest.raises(RuntimeError, match="non-positive gid"):
+            _ = run_setup(
+                phase.agent,
+                f"{cwd_task}:sdpa_cwd_v",
+                cfg_path,
+                marker_path=tmp_path / ".setup.agent.gid0",
+            )
+
+    loose_ria_dir = tmp_path / "ria"
+    loose_ria_dir.mkdir(exist_ok=True)
+    os.chmod(loose_ria_dir, 0o755)
+    loose_cfg = loose_ria_dir / "nvfp4.json"
+    _ = loose_cfg.write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    os.chmod(loose_cfg, 0o644)
+    real_lstat = os.lstat
+
+    def fake_root_lstat(path: str | os.PathLike[str]) -> object:
+        st = real_lstat(path)
+        return types.SimpleNamespace(st_mode=st.st_mode, st_uid=0)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: 0)
+        mp.setattr(os, "lstat", fake_root_lstat)
+        with pytest.raises(RuntimeError, match="group/world accessible"):
+            _ = run_setup(
+                phase.verifier,
+                f"{cwd_task}:sdpa_cwd_v",
+                loose_cfg,
+                marker_path=tmp_path / ".setup.verifier.loose",
+            )
+        with pytest.raises(RuntimeError, match="group/world accessible"):
+            _ = run_grade(
+                f"{cwd_task}:sdpa_cwd_v",
+                loose_cfg,
+                reward_path=tmp_path / "loose_reward.json",
+            )
 
 
 def test_copy_dir_fd_checked_streams_lazily_and_enforces_entry_cap(

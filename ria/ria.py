@@ -33,6 +33,7 @@ def cmd_build(
     dry_run: bool = False,
     with_hints: bool = False,
     allow_unpinned: bool = False,
+    allow_raw_dockerfile: bool = False,
     into: Path | None = None,
     overrides: Annotated[
         tuple[str, ...],
@@ -48,6 +49,7 @@ def cmd_build(
         dry_run=dry_run,
         with_hints=with_hints,
         allow_unpinned=allow_unpinned,
+        allow_raw_dockerfile=allow_raw_dockerfile,
         overrides=overrides,
     )
     print(result.gen.stats())

@@ -250,14 +250,16 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
 
     try:
         task_py_qa, cfg_path_qa = write_runtime_sdpa(tmp_path, workdir)
+        os.chmod(cfg_path_qa, 0o600)
         chowned: list[Path] = []
         real_lstat = os.lstat
 
         mirror_str = str(mirror)
+        cfg_str = str(cfg_path_qa)
 
         def fake_lstat(path: str | os.PathLike[str]) -> object:
             st = real_lstat(path)
-            if os.fspath(path) == mirror_str:
+            if os.fspath(path) in {mirror_str, cfg_str}:
                 return SimpleNamespace(st_mode=st.st_mode, st_uid=0)
             return st
 
