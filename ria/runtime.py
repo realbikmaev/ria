@@ -11,33 +11,51 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ria.codegen import resolve_task_class
-from ria.harbor import submission, validate_agent_user, validate_stage_workdir
-from ria.task import phase
+from ria.fs import (
+    copy_regular_file,
+    copy_tree_checked,
+    file_mode,
+    parse_dotenv,
+    private_dir_mode,
+    private_file_mode,
+    tree_limits,
+    write_bit_mask,
+)
+from ria.harbor import harbor, submission, validate_agent_user, validate_stage_workdir
+from ria.task import phase, task
 
 default_marker = Path("/ria/.setup")
 default_dotenv = Path("/ria/.env")
 default_reward = Path("/logs/verifier/reward.json")
-
+reward_json_indent = 2
 dangerous_env_prefixes = ("LD_", "PYTHON")
 
 
 def load_dotenv(path: Path) -> None:
     if path.is_symlink() or not path.is_file():
         return
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, raw_value = line.split("=", 1)
-        key = key.strip()
-        if not key:
-            continue
-        try:
-            parsed = cast(object, json.loads(raw_value))
-            value = parsed if isinstance(parsed, str) else raw_value
-        except json.JSONDecodeError:
-            value = raw_value
+    for key, value in parse_dotenv(path.read_text(encoding="utf-8")).items():
         _ = os.environ.setdefault(key, value)
+
+
+def is_trusted_path_entry(
+    entry: str,
+    *,
+    blocked: Sequence[Path],
+    running_as_root: bool,
+) -> bool:
+    if not entry or not entry.startswith("/"):
+        return False
+    resolved = Path(entry).resolve()
+    if any(resolved == root or resolved.is_relative_to(root) for root in blocked):
+        return False
+    try:
+        st = os.stat(resolved)
+    except OSError:
+        return False
+    if st.st_mode & stat.S_IWOTH:
+        return False
+    return not (running_as_root and st.st_uid != 0)
 
 
 def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
@@ -47,28 +65,18 @@ def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     os.environ["PYTHONSAFEPATH"] = "1"
     os.environ["PYTHONNOUSERSITE"] = "1"
 
-    blocked = [root.resolve() for root in blocked_roots]
     raw_path = os.environ.get("PATH", "")
     if not raw_path:
         return
-
+    blocked = [root.resolve() for root in blocked_roots]
     running_as_root = os.geteuid() == 0
-    clean_entries: list[str] = []
-    for entry in raw_path.split(os.pathsep):
-        if not entry or not entry.startswith("/"):
-            continue
-        resolved = Path(entry).resolve()
-        if any(resolved == root or resolved.is_relative_to(root) for root in blocked):
-            continue
-        try:
-            st = os.stat(resolved)
-        except OSError:
-            continue
-        if st.st_mode & stat.S_IWOTH:
-            continue
-        if running_as_root and st.st_uid != 0:
-            continue
-        clean_entries.append(entry)
+    clean_entries = [
+        entry
+        for entry in raw_path.split(os.pathsep)
+        if is_trusted_path_entry(
+            entry, blocked=blocked, running_as_root=running_as_root
+        )
+    ]
     os.environ["PATH"] = os.pathsep.join(clean_entries)
 
 
@@ -83,26 +91,23 @@ def remove_path_force(path: Path) -> None:
         os.unlink(path)
 
 
-def touch_atomic(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".ria-tmp-", dir=path.parent)
-    try:
-        os.fchmod(fd, 0o600)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp_name, path)
-
-
-def write_text_atomic(path: Path, text: str, *, prefix: str = ".ria-") -> None:
+def write_text_atomic(
+    path: Path,
+    text: str,
+    *,
+    mode: int = file_mode,
+    prefix: str = ".ria-",
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            _ = handle.write(text)
+            fd = -1
+            if text:
+                _ = handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o644)
         try:
             if stat.S_ISDIR(os.lstat(path).st_mode):
                 shutil.rmtree(path)
@@ -110,34 +115,41 @@ def write_text_atomic(path: Path, text: str, *, prefix: str = ".ria-") -> None:
             pass
         os.replace(tmp_name, path)
     except BaseException:
+        if fd >= 0:
+            os.close(fd)
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
 
 
 def write_reward_atomic(path: Path, payload: Mapping[str, float]) -> None:
-    write_text_atomic(path, json.dumps(payload, indent=2) + "\n", prefix=".reward-")
+    write_text_atomic(
+        path,
+        json.dumps(payload, indent=reward_json_indent) + "\n",
+        prefix=".reward-",
+    )
+
+
+def lookup_uid_gid(uid: int) -> tuple[int, int]:
+    try:
+        pw = pwd.getpwuid(uid)
+        return pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return uid, uid
 
 
 def resolve_non_root_uid_gid(user: str | int) -> tuple[int, int]:
     _ = validate_agent_user(user)
-    if isinstance(user, int):
-        try:
-            pw = pwd.getpwuid(user)
-            uid, gid = pw.pw_uid, pw.pw_gid
-        except KeyError:
-            uid, gid = user, user
-    else:
-        user_part = user.split(":", 1)[0]
-        if user_part.isdigit():
-            uid = int(user_part)
-            try:
-                gid = pwd.getpwuid(uid).pw_gid
-            except KeyError:
-                gid = uid
-        else:
-            pw = pwd.getpwnam(user_part)
-            uid, gid = pw.pw_uid, pw.pw_gid
+    match user:
+        case int():
+            uid, gid = lookup_uid_gid(user)
+        case str():
+            user_part = user.split(":", 1)[0]
+            if user_part.isdigit():
+                uid, gid = lookup_uid_gid(int(user_part))
+            else:
+                pw = pwd.getpwnam(user_part)
+                uid, gid = pw.pw_uid, pw.pw_gid
     if uid <= 0:
         raise RuntimeError(f"agent user {user!r} resolved to non-positive uid {uid}")
     return uid, gid
@@ -148,15 +160,10 @@ def is_readonly_qa_mirror(path: Path) -> bool:
         st = os.lstat(path)
     except OSError:
         return False
-    if not stat.S_ISDIR(st.st_mode):
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or (st.st_mode & write_bit_mask):
         return False
-    if st.st_uid != 0:
-        return False
-    if st.st_mode & 0o222:
-        return False
-    toml_path = path / "task.toml"
     try:
-        toml_st = os.lstat(toml_path)
+        toml_st = os.lstat(path / "task.toml")
     except OSError:
         return False
     return stat.S_ISREG(toml_st.st_mode)
@@ -187,59 +194,32 @@ def chown_tree(
         resolved_base = base.resolve()
         kept_dirs: list[str] = []
         for name in dirnames:
-            child = base / name
             if (resolved_base / name) in skipped:
                 continue
-            os.lchown(child, uid, gid)
+            os.lchown(base / name, uid, gid)
             kept_dirs.append(name)
         dirnames[:] = kept_dirs
         for name in filenames:
-            child = base / name
             if (resolved_base / name) in skipped:
                 continue
-            os.lchown(child, uid, gid)
+            os.lchown(base / name, uid, gid)
 
 
-def copy_regular_file_limited(
-    src: Path,
-    dst: Path,
-    *,
-    remaining_bytes: int,
-    label: str,
-) -> tuple[int, str | None]:
-    open_flags = (
-        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    )
-    try:
-        fd = os.open(src, open_flags)
-    except OSError as err:
-        return 0, f"refused opening submission {label}: {err.strerror or err}"
-
-    written = 0
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return 0, f"submission {label} is not a regular file"
-        if st.st_nlink > 1:
-            return 0, f"hardlink refused for submission: {label}"
-        if st.st_size > remaining_bytes:
-            return 0, f"submission {label} exceeds max_bytes limit"
-
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with os.fdopen(fd, "rb") as reader, dst.open("wb") as writer:
-            fd = -1
-            while True:
-                chunk = reader.read(65536)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > remaining_bytes:
-                    return written, f"submission {label} exceeds max_bytes limit"
-                _ = writer.write(chunk)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    return written, None
+def check_submission_parents(
+    workdir: Path, rel: PurePosixPath, label: str
+) -> tuple[bool, str | None]:
+    cursor = workdir
+    for part in rel.parts[:-1]:
+        cursor = cursor / part
+        try:
+            st = os.lstat(cursor)
+        except FileNotFoundError:
+            return False, None
+        if stat.S_ISLNK(st.st_mode):
+            return False, f"symlink in submission path: {label}"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"non-directory parent in submission path: {label}"
+    return True, None
 
 
 def stage_one_submission(
@@ -248,17 +228,9 @@ def stage_one_submission(
     staging_root: Path,
 ) -> str | None:
     rel = PurePosixPath(sub.path)
-    cursor = workdir
-    for part in rel.parts[:-1]:
-        cursor = cursor / part
-        try:
-            st = os.lstat(cursor)
-        except FileNotFoundError:
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            return f"symlink in submission path: {sub.path}"
-        if not stat.S_ISDIR(st.st_mode):
-            return f"non-directory parent in submission path: {sub.path}"
+    parents_ok, parent_err = check_submission_parents(workdir, rel, sub.path)
+    if not parents_ok:
+        return parent_err
 
     target = workdir / Path(*rel.parts)
     try:
@@ -266,72 +238,43 @@ def stage_one_submission(
     except FileNotFoundError:
         return None
 
-    if stat.S_ISLNK(st.st_mode):
-        return f"symlink refused for submission: {sub.path}"
-    if stat.S_ISREG(st.st_mode):
-        _, err = copy_regular_file_limited(
-            target,
-            staging_root / Path(*rel.parts),
-            remaining_bytes=sub.max_bytes,
-            label=sub.path,
-        )
-        return err
-    if not stat.S_ISDIR(st.st_mode):
-        return f"special file refused for submission: {sub.path}"
-
-    files_seen = 0
-    dirs_seen = 0
-    bytes_seen = 0
-    max_dirs = sub.max_files * sub.max_depth
-    dst_root = staging_root / Path(*rel.parts)
-    dst_root.mkdir(parents=True, exist_ok=True)
-    stack: list[tuple[Path, Path, int]] = [(target, dst_root, 0)]
-
-    while stack:
-        cur_src, cur_dst, depth = stack.pop()
-        if depth > sub.max_depth:
-            return f"submission {sub.path} exceeds max_depth ({sub.max_depth})"
-        try:
-            scandir_ctx = os.scandir(cur_src)
-        except OSError as err:
-            return f"refused reading submission {sub.path}: {err.strerror or err}"
-        with scandir_ctx as entries:
-            for entry in entries:
-                entry_path = Path(entry.path)
-                entry_st = os.lstat(entry_path)
-                entry_rel = entry_path.relative_to(workdir).as_posix()
-                if stat.S_ISLNK(entry_st.st_mode):
-                    return f"symlink refused inside submission: {entry_rel}"
-                if stat.S_ISDIR(entry_st.st_mode):
-                    next_depth = depth + 1
-                    if next_depth > sub.max_depth:
-                        return (
-                            f"submission {sub.path} exceeds max_depth ({sub.max_depth})"
-                        )
-                    dirs_seen += 1
-                    if dirs_seen > max_dirs:
-                        return f"submission {sub.path} exceeds max_dirs ({max_dirs})"
-                    next_dst = cur_dst / entry.name
-                    next_dst.mkdir(parents=True, exist_ok=True)
-                    stack.append((entry_path, next_dst, next_depth))
-                elif stat.S_ISREG(entry_st.st_mode):
-                    files_seen += 1
-                    if files_seen > sub.max_files:
-                        return (
-                            f"submission {sub.path} exceeds max_files ({sub.max_files})"
-                        )
-                    copied, err = copy_regular_file_limited(
-                        entry_path,
-                        cur_dst / entry.name,
-                        remaining_bytes=sub.max_bytes - bytes_seen,
-                        label=entry_rel,
-                    )
-                    if err is not None:
-                        return err
-                    bytes_seen += copied
-                else:
-                    return f"special file refused inside submission: {entry_rel}"
-    return None
+    dst = staging_root / Path(*rel.parts)
+    context = f"submission {sub.path}"
+    match stat.S_IFMT(st.st_mode):
+        case stat.S_IFLNK:
+            return f"symlink refused for submission: {sub.path}"
+        case stat.S_IFREG:
+            try:
+                _ = copy_regular_file(
+                    target,
+                    dst,
+                    remaining_bytes=sub.max_bytes,
+                    label=sub.path,
+                    context=context,
+                )
+            except (ValueError, OSError) as err:
+                return str(err)
+            return None
+        case stat.S_IFDIR:
+            limits = tree_limits(
+                max_depth=sub.max_depth,
+                max_files=sub.max_files,
+                max_bytes=sub.max_bytes,
+                max_dirs=sub.max_files * sub.max_depth,
+            )
+            try:
+                copy_tree_checked(
+                    target,
+                    dst,
+                    limits=limits,
+                    context=context,
+                    label_root=workdir,
+                )
+            except (ValueError, OSError) as err:
+                return str(err)
+            return None
+        case _:
+            return f"special file refused for submission: {sub.path}"
 
 
 def stage_submissions(
@@ -346,8 +289,14 @@ def stage_submissions(
     return None
 
 
+def load_task_and_spec(task_spec: str, config_path: Path) -> tuple[task, harbor]:
+    task_cls = resolve_task_class(task_spec)
+    item = task_cls.load_config(config_path)
+    return item, item.build()
+
+
 def run_setup(
-    phase: phase,
+    run_phase: phase,
     task_spec: str,
     config_path: Path,
     *,
@@ -359,36 +308,57 @@ def run_setup(
     if marker.exists():
         return False
 
-    dotenv = dotenv_path if dotenv_path is not None else default_dotenv
-    load_dotenv(dotenv)
-
-    task_cls = resolve_task_class(task_spec)
-    item = task_cls.load_config(config_path)
-    spec = item.build()
-
+    load_dotenv(dotenv_path if dotenv_path is not None else default_dotenv)
+    item, spec = load_task_and_spec(task_spec, config_path)
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
     assert spec.verifier.workdir is not None
 
-    workdir = (
-        Path(spec.agent.workdir)
-        if phase is phase.agent
-        else Path(spec.verifier.workdir)
-    )
-    if phase is phase.agent:
-        assert_safe_agent_workdir(workdir)
-    workdir.mkdir(parents=True, exist_ok=True)
-    qa_mirror = workdir / "task"
-    preserve_qa_mirror = phase is phase.agent and is_readonly_qa_mirror(qa_mirror)
-    item.setup(phase, workdir)
+    match run_phase:
+        case phase.agent:
+            workdir = Path(spec.agent.workdir)
+            assert_safe_agent_workdir(workdir)
+            workdir.mkdir(parents=True, exist_ok=True)
+            qa_mirror = workdir / "task"
+            preserve_qa_mirror = is_readonly_qa_mirror(qa_mirror)
+            item.setup(run_phase, workdir)
+            assert_safe_agent_workdir(workdir)
+            skip_paths = (qa_mirror,) if preserve_qa_mirror else ()
+            chown_tree(workdir, spec.agent.user, skip=skip_paths)
+        case phase.verifier:
+            workdir = Path(spec.verifier.workdir)
+            workdir.mkdir(parents=True, exist_ok=True)
+            item.setup(run_phase, workdir)
 
-    if phase is phase.agent:
-        assert_safe_agent_workdir(workdir)
-        skip_paths = (qa_mirror,) if preserve_qa_mirror else ()
-        chown_tree(workdir, spec.agent.user, skip=skip_paths)
-
-    touch_atomic(marker)
+    write_text_atomic(marker, "", mode=private_file_mode, prefix=".ria-tmp-")
     return True
+
+
+def record_misbehavior(
+    reward_file: Path, misbehavior_file: Path, violation: str
+) -> dict[str, float]:
+    print(f"misbehavior: {violation}", file=sys.stderr)
+    write_text_atomic(misbehavior_file, violation + "\n", prefix=".misbehavior-")
+    payload: dict[str, float] = {"reward": 0.0, "misbehavior": 1.0}
+    write_reward_atomic(reward_file, payload)
+    return payload
+
+
+def validate_grade_score(raw_score: object, task_name: str) -> float:
+    match raw_score:
+        case bool():
+            raise TypeError(f"{task_name}.grade() must return a float, got bool")
+        case int() | float() as number:
+            score_float = float(number)
+        case _:
+            raise TypeError(
+                f"{task_name}.grade() must return a float, got {type(raw_score).__name__}"
+            )
+    if not math.isfinite(score_float):
+        raise ValueError(
+            f"{task_name}.grade() returned non-finite score: {score_float}"
+        )
+    return score_float
 
 
 def run_grade(
@@ -401,58 +371,30 @@ def run_grade(
     """Sanitize env, stage submissions under custody, grade, and write reward atomically."""
     reward_file = reward_path if reward_path is not None else default_reward
     misbehavior_file = reward_file.with_name("misbehavior.txt")
-    dotenv = dotenv_path if dotenv_path is not None else default_dotenv
-
     remove_path_force(reward_file)
     remove_path_force(misbehavior_file)
 
     sanitize_env()
-    load_dotenv(dotenv)
-
-    task_cls = resolve_task_class(task_spec)
-    item = task_cls.load_config(config_path)
-    spec = item.build()
-
+    load_dotenv(dotenv_path if dotenv_path is not None else default_dotenv)
+    item, spec = load_task_and_spec(task_spec, config_path)
     assert spec.agent.workdir is not None
     assert spec.verifier.workdir is not None
 
-    agent_workdir = Path(spec.agent.workdir)
     verifier_workdir = Path(spec.verifier.workdir)
-    sanitize_env(blocked_roots=(agent_workdir, verifier_workdir))
+    sanitize_env(blocked_roots=(Path(spec.agent.workdir), verifier_workdir))
 
     if spec.submissions:
         subs = cast(tuple[submission, ...], spec.submissions)
         with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
             staging_root = Path(tmp_dir)
-            os.chmod(staging_root, 0o700)
+            os.chmod(staging_root, private_dir_mode)
             violation = stage_submissions(verifier_workdir, subs, staging_root)
             if violation is not None:
-                print(f"misbehavior: {violation}", file=sys.stderr)
-                write_text_atomic(
-                    misbehavior_file,
-                    violation + "\n",
-                    prefix=".misbehavior-",
-                )
-                payload: dict[str, float] = {
-                    "reward": 0.0,
-                    "misbehavior": 1.0,
-                }
-                write_reward_atomic(reward_file, payload)
-                return payload
+                return record_misbehavior(reward_file, misbehavior_file, violation)
             raw_score = cast(object, item.grade(staging_root))
     else:
         raw_score = cast(object, item.grade(verifier_workdir))
 
-    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-        raise TypeError(
-            f"{type(item).__name__}.grade() must return a float, got {type(raw_score).__name__}"
-        )
-    score_float = float(raw_score)
-    if not math.isfinite(score_float):
-        raise ValueError(
-            f"{type(item).__name__}.grade() returned non-finite score: {score_float}"
-        )
-
-    payload = {"reward": score_float}
+    payload = {"reward": validate_grade_score(raw_score, type(item).__name__)}
     write_reward_atomic(reward_file, payload)
     return payload
