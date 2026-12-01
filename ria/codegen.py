@@ -149,7 +149,7 @@ def deep_merge(
     return merged
 
 
-def is_safe_package_dir(directory: Path) -> bool:
+def is_safe_package_dir(directory: Path, *, expected_uid: int | None = None) -> bool:
     if directory == directory.parent or directory.is_symlink():
         return False
     init_file = directory / "__init__.py"
@@ -160,17 +160,29 @@ def is_safe_package_dir(directory: Path) -> bool:
         return False
     if not stat.S_ISDIR(dir_st.st_mode) or not stat.S_ISREG(init_st.st_mode):
         return False
-    if dir_st.st_mode & stat.S_IWOTH:
+    unsafe_mode = stat.S_IWOTH | stat.S_IWGRP
+    if (dir_st.st_mode & unsafe_mode) or (init_st.st_mode & unsafe_mode):
+        return False
+    if dir_st.st_uid != init_st.st_uid:
         return False
     euid = os.geteuid()
-    return euid == 0 or (dir_st.st_uid == euid and init_st.st_uid == euid)
+    if euid != 0:
+        return dir_st.st_uid == euid
+    if expected_uid is not None:
+        return dir_st.st_uid == expected_uid
+    return dir_st.st_uid == 0
 
 
 def package_root_for(file_path: Path) -> Path | None:
-    if not is_safe_package_dir(file_path.parent):
+    try:
+        file_st = os.lstat(file_path)
+    except OSError:
+        return None
+    expected_uid = file_st.st_uid if os.geteuid() == 0 else os.geteuid()
+    if not is_safe_package_dir(file_path.parent, expected_uid=expected_uid):
         return None
     pkg = file_path.parent
-    while is_safe_package_dir(pkg.parent):
+    while is_safe_package_dir(pkg.parent, expected_uid=expected_uid):
         pkg = pkg.parent
     return pkg
 
@@ -191,17 +203,37 @@ def evict_conflicting_package_modules(pkg_name: str, pkg_root: Path) -> None:
         del sys.modules[name]
 
 
+def load_package_root_module(pkg_name: str, pkg_root: Path) -> ModuleType:
+    existing = sys.modules.get(pkg_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        pkg_root / "__init__.py",
+        submodule_search_locations=[str(pkg_root)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"could not load package from {pkg_root}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[pkg_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        _ = sys.modules.pop(pkg_name, None)
+        raise
+    return module
+
+
 def import_task_module(file_path: Path) -> ModuleType:
     pkg_root = package_root_for(file_path)
     if pkg_root is not None:
         evict_conflicting_package_modules(pkg_root.name, pkg_root)
-        import_root = str(pkg_root.parent)
-        if import_root in sys.path:
-            sys.path.remove(import_root)
-        sys.path.insert(0, import_root)
         importlib.invalidate_caches()
-        rel = file_path.relative_to(pkg_root.parent).with_suffix("")
-        return importlib.import_module(".".join(rel.parts))
+        pkg_module = load_package_root_module(pkg_root.name, pkg_root)
+        rel_parts = file_path.relative_to(pkg_root).with_suffix("").parts
+        if rel_parts == ("__init__",):
+            return pkg_module
+        return importlib.import_module(".".join((pkg_root.name, *rel_parts)))
 
     module_name = f"ria_target_{file_path.stem}"
     spec = importlib.util.spec_from_file_location(module_name, file_path)
