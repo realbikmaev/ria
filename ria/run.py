@@ -10,12 +10,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import ClassVar, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ria.container import dockerfile_unpinned_refs, is_digest_pinned_ref
+from ria.container import (
+    dockerfile_unpinned_refs,
+    dockerfile_unpinned_refs_text,
+    is_digest_pinned_ref,
+)
 from ria.fs import (
     is_env_secret_filename,
     load_json_object,
@@ -29,9 +33,11 @@ from ria.fs import (
     write_executable,
 )
 from ria.harbor import (
+    default_agent_workdir,
     has_control_chars,
     validate_agent_user,
     validate_allowed_hosts,
+    validate_stage_user,
     validate_stage_workdir,
 )
 from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
@@ -74,35 +80,45 @@ blocked_agent_kwarg_names = frozenset(
         "factory_path",
         "project_path",
         "path",
+        "dangerously_bypass_hook_trust",
+        "fabric_python",
+        "fabric_model_api_key_env",
     }
 )
 blocked_agent_kwarg_suffixes = (
     "_path",
+    "_paths",
     "_file",
     "_dir",
     "_bundle",
     "_package",
     "_url",
+    "_source",
+    "_repo",
+    "_command",
+    "_descriptor",
+    "_api_key_env",
 )
 blocked_compose_keys = frozenset(
     {
         "cap_add",
-        "devices",
+        "configs",
         "env_file",
         "extends",
         "include",
+        "network_mode",
+        "networks",
+        "post_start",
+        "pre_stop",
+        "secrets",
+        "security_opt",
         "volumes",
     }
 )
-blocked_compose_host_modes = frozenset({"network_mode", "pid", "ipc", "userns_mode"})
-blocked_security_opt_tokens = (
-    "seccomp:unconfined",
-    "seccomp=unconfined",
-    "apparmor:unconfined",
-    "apparmor=unconfined",
-    "label:disable",
-    "label=disable",
+blocked_compose_namespace_keys = frozenset(
+    {"pid", "ipc", "uts", "cgroup", "userns_mode"}
 )
+yaml_forbidden_leading_chars = frozenset("&*!%@`|>")
 default_test_jobs = 4
 job_timestamp_format = "%Y%m%d-%H%M%S"
 ignored_project_dirs = frozenset({"job", "tasks", "dist", "build"})
@@ -175,6 +191,8 @@ blocked_host_env_prefixes = (
     "BASH_FUNC_",
     "NVIDIA_NAT_",
     "LC_",
+    "AWS_",
+    "SSH_",
 )
 blocked_host_env_names = frozenset(
     {
@@ -197,10 +215,14 @@ blocked_host_env_names = frozenset(
         "ZDOTDIR",
         "NODE_OPTIONS",
         "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
         "PERL5OPT",
         "PERL5LIB",
         "RUBYOPT",
         "RUBYLIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
         "VIRTUAL_ENV",
         "GCONV_PATH",
         "GLIBC_TUNABLES",
@@ -208,28 +230,42 @@ blocked_host_env_names = frozenset(
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "SSLKEYLOGFILE",
         "REQUESTS_CA_BUNDLE",
         "CURL_CA_BUNDLE",
+        "CURL_HOME",
+        "NETRC",
+        "HOSTALIASES",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        "KUBECONFIG",
+        "SBX_TOKEN_FILE",
+        "RUNTA_CONFIG",
+        "SWEAGENT_CONFIG",
+        "VIBE_API_KEY_ENV",
+        "ANTIGRAVITY_SDK_WHEEL_PATH",
         "CODEX_AUTH_JSON_PATH",
         "CODEX_FORCE_AUTH_JSON",
         "GEMINI_OAUTH_CREDS_PATH",
+        "GEMINI_FORCE_OAUTH",
+        "CLAUDE_FORCE_OAUTH",
+        "CLAUDE_CONFIG_DIR",
         "GITHUB_TOKEN",
         "GH_TOKEN",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "AWS_CONFIG_FILE",
         "GOOGLE_APPLICATION_CREDENTIALS",
     }
 )
 
 
 def is_blocked_host_env_key(key: str) -> bool:
-    return key in blocked_host_env_names or key.startswith(blocked_host_env_prefixes)
+    upper = key.upper()
+    return (
+        key in blocked_host_env_names
+        or upper in blocked_host_env_names
+        or key.startswith(blocked_host_env_prefixes)
+        or upper.startswith(blocked_host_env_prefixes)
+    )
 
 
 def validate_agent_identifier(agent: str) -> str:
@@ -268,8 +304,8 @@ def validate_cli_scalar(value: str, *, label: str) -> str:
 def validate_agent_kwarg(key: str, value: str | float | bool) -> None:
     if not kwarg_key_re.fullmatch(key) or key.startswith("-"):
         raise ValueError(f"invalid agent kwarg name: {key!r}")
-    lowered = key.lower()
-    if lowered in blocked_agent_kwarg_names or lowered.endswith(
+    normalized = key.lower().replace("-", "_")
+    if normalized in blocked_agent_kwarg_names or normalized.endswith(
         blocked_agent_kwarg_suffixes
     ):
         raise ValueError(
@@ -467,7 +503,7 @@ def extract_compose_interpolated_vars(text: str) -> set[str]:
     return found
 
 
-def strip_yaml_inline_comment(line: str) -> str:
+def strip_yaml_inline_comment(line: str, *, filename: str) -> str:
     in_single = False
     in_double = False
     escaped = False
@@ -491,107 +527,540 @@ def strip_yaml_inline_comment(line: str) -> str:
             and (idx == 0 or line[idx - 1].isspace())
         ):
             return line[:idx]
+    if in_single or in_double or escaped:
+        raise ValueError(f"{filename} contains unterminated quoted string")
     return line
 
 
-def unquote_yaml_scalar(raw: str) -> str:
+def split_yaml_flow_items(inner: str, *, filename: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch in {"[", "]", "{", "}"}:
+            raise ValueError(f"{filename} uses unsupported nested YAML flow syntax")
+        elif ch == ",":
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if in_single or in_double or escaped:
+        raise ValueError(f"{filename} contains unterminated quoted string in flow list")
+    if buf:
+        items.append("".join(buf))
+    return items
+
+
+def find_yaml_mapping_colon(text: str) -> int | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == ":" and (idx + 1 == n or text[idx + 1].isspace()):
+            return idx
+    return None
+
+
+def parse_yaml_single_quoted(raw: str, *, filename: str) -> str:
+    if len(raw) < 2 or not raw.endswith("'"):
+        raise ValueError(f"{filename} has invalid single-quoted YAML string: {raw!r}")
+    inner = raw[1:-1]
+    out: list[str] = []
+    idx = 0
+    while idx < len(inner):
+        if inner[idx] == "'":
+            if idx + 1 < len(inner) and inner[idx + 1] == "'":
+                out.append("'")
+                idx += 2
+                continue
+            raise ValueError(
+                f"{filename} has unescaped quote in single-quoted YAML string: {raw!r}"
+            )
+        out.append(inner[idx])
+        idx += 1
+    return "".join(out)
+
+
+def parse_yaml_scalar(
+    raw: str, *, filename: str, allow_flow_list: bool = True
+) -> object:
     cleaned = raw.strip()
-    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
-        return cleaned[1:-1]
+    if not cleaned:
+        return None
+    if cleaned == "{}":
+        return {}
+    if cleaned.startswith('"'):
+        try:
+            decoded = cast(object, json.loads(cleaned))
+        except json.JSONDecodeError as err:
+            raise ValueError(
+                f"{filename} uses unsupported YAML double-quoted string syntax: {cleaned!r}"
+            ) from err
+        if not isinstance(decoded, str):
+            raise ValueError(f"{filename} invalid quoted YAML scalar: {cleaned!r}")
+        return decoded
+    if cleaned.startswith("'"):
+        return parse_yaml_single_quoted(cleaned, filename=filename)
+    if cleaned.startswith("["):
+        if not allow_flow_list or not cleaned.endswith("]"):
+            raise ValueError(
+                f"{filename} uses unsupported multiline or nested YAML flow list"
+            )
+        inner = cleaned[1:-1].strip()
+        if not inner:
+            return []
+        return [
+            parse_yaml_scalar(part, filename=filename, allow_flow_list=False)
+            for part in split_yaml_flow_items(inner, filename=filename)
+        ]
+    if any(ch in cleaned for ch in ("{", "}", "[", "]")):
+        raise ValueError(f"{filename} uses unsupported YAML flow syntax: {cleaned!r}")
+    if cleaned[0] in yaml_forbidden_leading_chars:
+        raise ValueError(
+            f"{filename} uses unsupported YAML anchor/alias/tag/block syntax: {cleaned!r}"
+        )
+    if cleaned in {"---", "..."}:
+        raise ValueError(f"{filename} uses unsupported multi-document YAML marker")
+    lowered = cleaned.lower()
+    if lowered in {"null", "~"}:
+        return None
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    if cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()):
+        return int(cleaned)
     return cleaned
 
 
-def extract_flow_passthrough_vars(raw: str) -> set[str]:
-    found: set[str] = set()
-    stripped = raw.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
-        for part in stripped[1:-1].split(","):
-            token = unquote_yaml_scalar(part)
-            if "=" not in token and env_ident_re.fullmatch(token):
-                found.add(token)
-    elif stripped.startswith("{") and stripped.endswith("}"):
-        for part in stripped[1:-1].split(","):
-            key_raw, sep, val_raw = part.partition(":")
-            if not sep:
-                continue
-            key = unquote_yaml_scalar(key_raw)
-            val = unquote_yaml_scalar(val_raw).lower()
-            if env_ident_re.fullmatch(key) and val in {"", "null", "~"}:
-                found.add(key)
-    return found
+def preprocess_yaml_lines(text: str, *, filename: str) -> list[tuple[int, str]]:
+    clean_text = text.removeprefix("\ufeff")
+    raw_lines = clean_text.splitlines()
+    lines: list[tuple[int, str]] = []
+    seen_content = False
+    for raw_line in raw_lines:
+        stripped_no_comment = strip_yaml_inline_comment(
+            raw_line, filename=filename
+        ).rstrip()
+        if not stripped_no_comment.strip():
+            continue
+        lead_len = len(stripped_no_comment) - len(stripped_no_comment.lstrip(" "))
+        if "\t" in stripped_no_comment[:lead_len] or stripped_no_comment[
+            lead_len:
+        ].startswith("\t"):
+            raise ValueError(f"{filename} uses tabs in YAML indentation")
+        content = stripped_no_comment[lead_len:]
+        if not seen_content and lead_len == 0 and content == "---":
+            seen_content = True
+            continue
+        seen_content = True
+        if content in {"---", "..."}:
+            raise ValueError(f"{filename} uses unsupported multi-document YAML marker")
+        if content == "?" or content.startswith("? "):
+            raise ValueError(f"{filename} uses unsupported explicit YAML mapping key")
+        lines.append((lead_len, content))
+    return lines
 
 
-def check_compose_directive_safety(
-    filename: str,
-    key: str,
-    val_unquoted: str,
+def parse_yaml_key(raw_key: str, *, filename: str) -> str:
+    parsed = parse_yaml_scalar(raw_key, filename=filename, allow_flow_list=False)
+    if not isinstance(parsed, str) or not parsed:
+        raise ValueError(f"{filename} has invalid YAML mapping key: {raw_key!r}")
+    if parsed == "<<":
+        raise ValueError(f"{filename} uses unsupported YAML merge key '<<'")
+    return parsed
+
+
+def parse_yaml_sequence(
+    lines: list[tuple[int, str]],
+    idx: int,
+    seq_indent: int,
     *,
-    allow_unpinned: bool,
-) -> None:
-    lower_key = key.lower()
-    lower_val = val_unquoted.lower()
-    if lower_key in blocked_compose_keys:
-        raise ValueError(f"{filename} uses disallowed Compose directive: {key!r}")
-    if lower_key == "privileged" and lower_val in {"true", "yes", "1"}:
-        raise ValueError(f"{filename} cannot request privileged containers")
-    if lower_key in blocked_compose_host_modes and lower_val == "host":
-        raise ValueError(f"{filename} cannot use host namespace for {key!r}")
-    if lower_key == "context" and (
-        val_unquoted.startswith("/")
-        or ".." in val_unquoted.replace("\\", "/").split("/")
-    ):
-        raise ValueError(
-            f"{filename} build context cannot escape task directory: {val_unquoted!r}"
-        )
+    filename: str,
+) -> tuple[list[object], int]:
+    items: list[object] = []
+    n = len(lines)
+    while idx < n:
+        indent, content = lines[idx]
+        if indent < seq_indent:
+            break
+        if indent > seq_indent:
+            raise ValueError(f"{filename} has unexpected YAML sequence indentation")
+        if content != "-" and not content.startswith("- "):
+            break
+        rest = content[1:]
+        if not rest.strip():
+            idx += 1
+            if idx < n and lines[idx][0] > seq_indent:
+                child, idx = parse_yaml_block(
+                    lines, idx, lines[idx][0], filename=filename
+                )
+                items.append(child)
+            else:
+                items.append(None)
+            continue
+        pad_after_dash = len(rest) - len(rest.lstrip(" "))
+        item_text = rest[pad_after_dash:]
+        item_indent = seq_indent + 1 + pad_after_dash
+        colon = find_yaml_mapping_colon(item_text)
+        if colon is not None:
+            key = parse_yaml_key(item_text[:colon], filename=filename)
+            val_raw = item_text[colon + 1 :].strip()
+            idx += 1
+            entry_map: dict[str, object] = {}
+            if val_raw:
+                entry_map[key] = parse_yaml_scalar(val_raw, filename=filename)
+            elif idx < n and lines[idx][0] > item_indent:
+                entry_map[key], idx = parse_yaml_block(
+                    lines, idx, lines[idx][0], filename=filename
+                )
+            elif (
+                idx < n
+                and lines[idx][0] == item_indent
+                and (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
+            ):
+                entry_map[key], idx = parse_yaml_sequence(
+                    lines, idx, item_indent, filename=filename
+                )
+            else:
+                entry_map[key] = None
+            if (
+                idx < n
+                and lines[idx][0] == item_indent
+                and not (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
+            ):
+                more, idx = parse_yaml_mapping(
+                    lines, idx, item_indent, filename=filename
+                )
+                for mk, mv in more.items():
+                    if mk in entry_map:
+                        raise ValueError(f"{filename} has duplicate YAML key: {mk!r}")
+                    entry_map[mk] = mv
+            items.append(entry_map)
+            continue
+        items.append(parse_yaml_scalar(item_text, filename=filename))
+        idx += 1
+    return items, idx
+
+
+def parse_yaml_mapping(
+    lines: list[tuple[int, str]],
+    idx: int,
+    map_indent: int,
+    *,
+    filename: str,
+) -> tuple[dict[str, object], int]:
+    mapping: dict[str, object] = {}
+    n = len(lines)
+    while idx < n:
+        indent, content = lines[idx]
+        if indent < map_indent:
+            break
+        if indent > map_indent:
+            raise ValueError(f"{filename} has unexpected YAML mapping indentation")
+        if content == "-" or content.startswith("- "):
+            break
+        colon = find_yaml_mapping_colon(content)
+        if colon is None:
+            raise ValueError(
+                f"{filename} uses unsupported YAML syntax (expected key: value): {content!r}"
+            )
+        key = parse_yaml_key(content[:colon], filename=filename)
+        if key in mapping:
+            raise ValueError(f"{filename} has duplicate YAML key: {key!r}")
+        val_raw = content[colon + 1 :].strip()
+        idx += 1
+        if val_raw:
+            mapping[key] = parse_yaml_scalar(val_raw, filename=filename)
+        elif idx < n and lines[idx][0] > map_indent:
+            mapping[key], idx = parse_yaml_block(
+                lines, idx, lines[idx][0], filename=filename
+            )
+        elif (
+            idx < n
+            and lines[idx][0] == map_indent
+            and (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
+        ):
+            mapping[key], idx = parse_yaml_sequence(
+                lines, idx, map_indent, filename=filename
+            )
+        else:
+            mapping[key] = None
+    return mapping, idx
+
+
+def parse_yaml_block(
+    lines: list[tuple[int, str]],
+    idx: int,
+    block_indent: int,
+    *,
+    filename: str,
+) -> tuple[object, int]:
+    _, content = lines[idx]
+    if content == "-" or content.startswith("- "):
+        return parse_yaml_sequence(lines, idx, block_indent, filename=filename)
+    return parse_yaml_mapping(lines, idx, block_indent, filename=filename)
+
+
+def try_extract_json_compose_body(text: str) -> str | None:
+    clean_text = text.removeprefix("\ufeff")
+    raw_lines = clean_text.splitlines()
+    idx = 0
+    seen_doc_marker = False
+    while idx < len(raw_lines):
+        stripped = raw_lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if not seen_doc_marker and stripped == "---":
+            seen_doc_marker = True
+            idx += 1
+            continue
+        break
+    rest = "\n".join(raw_lines[idx:]).strip()
+    if rest.startswith("{"):
+        return rest
+    return None
+
+
+def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, object]:
+    json_body = try_extract_json_compose_body(compose_text)
+    if json_body is not None:
+        try:
+            parsed = cast(object, json.loads(json_body))
+        except json.JSONDecodeError as err:
+            raise ValueError(f"{filename} is not valid JSON Compose manifest") from err
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{filename} root must be a mapping")
+        return cast(dict[str, object], parsed)
+
+    lines = preprocess_yaml_lines(compose_text, filename=filename)
+    if not lines:
+        return {}
+    root_indent = lines[0][0]
+    root, next_idx = parse_yaml_block(lines, 0, root_indent, filename=filename)
+    if next_idx != len(lines):
+        raise ValueError(f"{filename} contains unexpected trailing YAML content")
+    if not isinstance(root, dict):
+        raise TypeError(f"{filename} root must be a mapping")
+    return cast(dict[str, object], root)
+
+
+def validate_compose_local_path(raw: str, *, filename: str, label: str) -> str:
+    cleaned = raw.strip()
     if (
-        lower_key == "image"
-        and not allow_unpinned
-        and val_unquoted
-        and not val_unquoted.startswith("$")
-        and not is_digest_pinned_ref(val_unquoted)
+        not cleaned
+        or cleaned != raw
+        or has_control_chars(cleaned)
+        or cleaned.startswith(("/", "git@"))
+        or "\\" in cleaned
+        or "://" in cleaned
+        or "$" in cleaned
     ):
-        raise ValueError(
-            f"{filename} image {val_unquoted!r} is unpinned; pin an @sha256:<digest>"
+        raise ValueError(f"{filename} {label} must stay inside task directory: {raw!r}")
+    parts = cleaned.split("/")
+    if ".." in parts:
+        raise ValueError(f"{filename} {label} cannot escape task directory: {raw!r}")
+    return cleaned
+
+
+gpu_devices_path_depth = 6
+
+
+def is_gpu_reservation_devices_path(path: tuple[str, ...]) -> bool:
+    return (
+        len(path) == gpu_devices_path_depth
+        and path[0] == "services"
+        and path[2:] == ("deploy", "resources", "reservations", "devices")
+    )
+
+
+def inspect_compose_build_value(
+    val: object,
+    *,
+    filename: str,
+    allow_unpinned: bool,
+    custom_dockerfiles: list[tuple[str, str]],
+) -> None:
+    if isinstance(val, str):
+        ctx = validate_compose_local_path(val, filename=filename, label="build context")
+        if ctx != ".":
+            custom_dockerfiles.append((ctx, "Dockerfile"))
+        return
+    if not isinstance(val, Mapping):
+        raise TypeError(f"{filename} build directive must be a path or mapping")
+    build_map = cast(Mapping[object, object], val)
+    raw_ctx = build_map.get("context", ".")
+    if not isinstance(raw_ctx, str):
+        raise TypeError(f"{filename} build.context must be a string path")
+    ctx = validate_compose_local_path(raw_ctx, filename=filename, label="build.context")
+    raw_df = build_map.get("dockerfile")
+    if raw_df is not None:
+        if not isinstance(raw_df, str):
+            raise TypeError(f"{filename} build.dockerfile must be a string path")
+        df_rel = validate_compose_local_path(
+            raw_df, filename=filename, label="build.dockerfile"
         )
+        custom_dockerfiles.append((ctx, df_rel))
+    elif ctx != ".":
+        custom_dockerfiles.append((ctx, "Dockerfile"))
+    raw_inline = build_map.get("dockerfile_inline")
+    if raw_inline is not None:
+        if not isinstance(raw_inline, str):
+            raise TypeError(f"{filename} build.dockerfile_inline must be a string")
+        if not allow_unpinned:
+            unpinned = dockerfile_unpinned_refs_text(raw_inline)
+            if unpinned:
+                refs = ", ".join(repr(ref) for ref in unpinned)
+                raise ValueError(
+                    f"{filename} build.dockerfile_inline has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+                )
+    raw_extra_ctx = build_map.get("additional_contexts")
+    if raw_extra_ctx is not None:
+        if isinstance(raw_extra_ctx, Mapping):
+            for target in cast(Mapping[object, object], raw_extra_ctx).values():
+                if not isinstance(target, str):
+                    raise TypeError(
+                        f"{filename} build.additional_contexts entries must be local paths"
+                    )
+                _ = validate_compose_local_path(
+                    target, filename=filename, label="build.additional_contexts"
+                )
+        elif isinstance(raw_extra_ctx, list):
+            for entry in cast(list[object], raw_extra_ctx):
+                if not isinstance(entry, str) or "=" not in entry:
+                    raise ValueError(
+                        f"{filename} build.additional_contexts entries must be name=path"
+                    )
+                _, target = entry.split("=", 1)
+                _ = validate_compose_local_path(
+                    target, filename=filename, label="build.additional_contexts"
+                )
+        else:
+            raise TypeError(
+                f"{filename} build.additional_contexts must be a mapping or list"
+            )
 
 
-def walk_json_compose_node(
+def walk_compose_ast(
     node: object,
     *,
     filename: str,
     referenced: set[str],
+    custom_dockerfiles: list[tuple[str, str]],
     allow_unpinned: bool,
+    path: tuple[str, ...] = (),
     in_passthrough: bool = False,
-    in_secrets: bool = False,
 ) -> None:
     match node:
         case Mapping():
             mapping = cast(Mapping[object, object], node)
+            if path == ("services",) and any(str(k).lower() == "main" for k in mapping):
+                raise ValueError(
+                    f"{filename} cannot override reserved Harbor service 'main'"
+                )
             for raw_k, val in mapping.items():
                 key = str(raw_k)
                 lower_key = key.lower()
-                scalar_val = (
-                    str(val) if isinstance(val, (str, int, float, bool)) else ""
-                )
-                check_compose_directive_safety(
-                    filename, key, scalar_val, allow_unpinned=allow_unpinned
-                )
-                if (
-                    in_secrets
-                    and lower_key == "environment"
-                    and isinstance(val, str)
-                    and env_ident_re.fullmatch(val)
+                child_path = (*path, lower_key)
+                referenced.update(extract_compose_interpolated_vars(key))
+
+                if lower_key in blocked_compose_keys:
+                    raise ValueError(
+                        f"{filename} uses disallowed Compose directive: {key!r}"
+                    )
+                if lower_key == "devices" and not is_gpu_reservation_devices_path(
+                    child_path
                 ):
-                    referenced.add(val)
+                    raise ValueError(
+                        f"{filename} uses disallowed Compose directive: {key!r}"
+                    )
+                if lower_key == "privileged" and (
+                    val is True
+                    or (
+                        isinstance(val, (str, int))
+                        and str(val).strip().lower() in {"true", "yes", "1"}
+                    )
+                ):
+                    raise ValueError(f"{filename} cannot request privileged containers")
+                if lower_key in blocked_compose_namespace_keys and val is not None:
+                    val_str = str(val).strip().lower()
+                    if val_str == "host" or val_str.startswith(
+                        ("service:", "container:")
+                    ):
+                        raise ValueError(
+                            f"{filename} cannot share host or container namespace for {key!r}: {val!r}"
+                        )
+                if lower_key == "build":
+                    inspect_compose_build_value(
+                        val,
+                        filename=filename,
+                        allow_unpinned=allow_unpinned,
+                        custom_dockerfiles=custom_dockerfiles,
+                    )
+                if lower_key == "image" and not allow_unpinned:
+                    if not isinstance(val, str) or not val.strip():
+                        raise ValueError(
+                            f"{filename} image must be a pinned string ref"
+                        )
+                    img_ref = val.strip()
+                    if "$" in img_ref or not is_digest_pinned_ref(img_ref):
+                        raise ValueError(
+                            f"{filename} image {img_ref!r} is unpinned; pin an @sha256:<digest>"
+                        )
                 if in_passthrough and val is None and env_ident_re.fullmatch(key):
                     referenced.add(key)
-                walk_json_compose_node(
+
+                walk_compose_ast(
                     val,
                     filename=filename,
                     referenced=referenced,
+                    custom_dockerfiles=custom_dockerfiles,
                     allow_unpinned=allow_unpinned,
+                    path=child_path,
                     in_passthrough=lower_key in {"environment", "args"},
-                    in_secrets=in_secrets or lower_key == "secrets",
                 )
         case list():
             for item in cast(list[object], node):
@@ -599,24 +1068,20 @@ def walk_json_compose_node(
                     in_passthrough
                     and isinstance(item, str)
                     and "=" not in item
-                    and env_ident_re.fullmatch(item)
+                    and env_ident_re.fullmatch(item.strip())
                 ):
-                    referenced.add(item)
-                walk_json_compose_node(
+                    referenced.add(item.strip())
+                walk_compose_ast(
                     item,
                     filename=filename,
                     referenced=referenced,
+                    custom_dockerfiles=custom_dockerfiles,
                     allow_unpinned=allow_unpinned,
+                    path=path,
                     in_passthrough=in_passthrough,
-                    in_secrets=in_secrets,
                 )
         case str():
-            lowered = node.lower()
-            for bad_opt in blocked_security_opt_tokens:
-                if bad_opt in lowered:
-                    raise ValueError(
-                        f"{filename} uses disallowed security_opt directive: {bad_opt!r}"
-                    )
+            referenced.update(extract_compose_interpolated_vars(node))
         case _:
             pass
 
@@ -628,106 +1093,17 @@ def inspect_compose_manifest(
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
     allow_unpinned: bool = False,
-) -> None:
+) -> list[tuple[str, str]]:
     referenced = extract_compose_interpolated_vars(compose_text)
-    if compose_text.lstrip().startswith("{"):
-        try:
-            parsed = cast(object, json.loads(compose_text))
-        except json.JSONDecodeError:
-            parsed = None
-        if parsed is not None:
-            walk_json_compose_node(
-                parsed,
-                filename=filename,
-                referenced=referenced,
-                allow_unpinned=allow_unpinned,
-            )
-            exposed = sorted(
-                name
-                for name in referenced
-                if name in child_env and name not in allowed_vars
-            )
-            if exposed:
-                joined = ", ".join(exposed)
-                raise ValueError(
-                    f"{filename} interpolates unapproved host env var(s): {joined}; declare shared sidecar vars under [env] in ria.toml"
-                )
-            return
-    passthrough_block_indent: int | None = None
-    in_secrets_block = False
-    secrets_indent = 0
-
-    for raw_line in compose_text.splitlines():
-        line = strip_yaml_inline_comment(raw_line).rstrip()
-        stripped = line.lstrip()
-        if not stripped:
-            continue
-        indent = len(line) - len(stripped)
-        lowered_line = stripped.lower()
-        for bad_opt in blocked_security_opt_tokens:
-            if bad_opt in lowered_line:
-                raise ValueError(
-                    f"{filename} uses disallowed security_opt directive: {bad_opt!r}"
-                )
-
-        if passthrough_block_indent is not None and indent <= passthrough_block_indent:
-            passthrough_block_indent = None
-        if in_secrets_block and indent <= secrets_indent:
-            in_secrets_block = False
-
-        if stripped.startswith("- "):
-            item_raw = stripped[2:].strip()
-            if passthrough_block_indent is not None:
-                token = unquote_yaml_scalar(item_raw)
-                if "=" not in token and env_ident_re.fullmatch(token):
-                    referenced.add(token)
-            if ":" in item_raw:
-                key_raw, _, val_raw = item_raw.partition(":")
-                key = unquote_yaml_scalar(key_raw)
-                val_unquoted = unquote_yaml_scalar(val_raw)
-                check_compose_directive_safety(
-                    filename, key, val_unquoted, allow_unpinned=allow_unpinned
-                )
-            continue
-
-        if ":" not in stripped:
-            continue
-        key_raw, _, val_raw = stripped.partition(":")
-        key = unquote_yaml_scalar(key_raw)
-        val_stripped = val_raw.strip()
-        val_unquoted = unquote_yaml_scalar(val_stripped)
-        lower_key = key.lower()
-
-        check_compose_directive_safety(
-            filename, key, val_unquoted, allow_unpinned=allow_unpinned
-        )
-
-        if lower_key == "secrets" and not val_stripped:
-            in_secrets_block = True
-            secrets_indent = indent
-            continue
-        if (
-            in_secrets_block
-            and lower_key == "environment"
-            and env_ident_re.fullmatch(val_unquoted)
-        ):
-            referenced.add(val_unquoted)
-            continue
-
-        if lower_key in {"environment", "args"}:
-            if not val_stripped:
-                passthrough_block_indent = indent
-            else:
-                referenced.update(extract_flow_passthrough_vars(val_stripped))
-            continue
-
-        if (
-            passthrough_block_indent is not None
-            and env_ident_re.fullmatch(key)
-            and val_unquoted.lower() in {"", "null", "~"}
-        ):
-            referenced.add(key)
-
+    parsed = parse_compose_manifest(compose_text, filename=filename)
+    custom_dockerfiles: list[tuple[str, str]] = []
+    walk_compose_ast(
+        parsed,
+        filename=filename,
+        referenced=referenced,
+        custom_dockerfiles=custom_dockerfiles,
+        allow_unpinned=allow_unpinned,
+    )
     exposed = sorted(
         name for name in referenced if name in child_env and name not in allowed_vars
     )
@@ -736,15 +1112,11 @@ def inspect_compose_manifest(
         raise ValueError(
             f"{filename} interpolates unapproved host env var(s): {joined}; declare shared sidecar vars under [env] in ria.toml"
         )
+    return custom_dockerfiles
 
 
-def reject_compose_env_exposure(
-    task_dir: Path,
-    *,
-    child_env: Mapping[str, str],
-    allowed_vars: frozenset[str],
-    allow_unpinned: bool = False,
-) -> None:
+def discover_compose_dirs(task_dir: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
     for subdir_name in compose_dirs:
         sub_dir = task_dir / subdir_name
         try:
@@ -755,34 +1127,139 @@ def reject_compose_env_exposure(
             raise ValueError(
                 f"task {subdir_name}/ must be a regular directory: {sub_dir}"
             )
+        found.append((subdir_name, sub_dir))
+
+    steps_dir = task_dir / "steps"
+    try:
+        steps_st = os.lstat(steps_dir)
+    except FileNotFoundError:
+        return found
+    if stat.S_ISLNK(steps_st.st_mode) or not stat.S_ISDIR(steps_st.st_mode):
+        raise ValueError(f"task steps/ must be a regular directory: {steps_dir}")
+    steps_fd = open_dir_checked(steps_dir, label="steps", context="task steps")
+    try:
+        with os.scandir(steps_fd) as scanner:
+            step_names = sorted(entry.name for entry in scanner)
+        for step_name in step_names:
+            step_path = steps_dir / step_name
+            step_st = os.stat(step_name, dir_fd=steps_fd, follow_symlinks=False)
+            if stat.S_ISLNK(step_st.st_mode):
+                raise ValueError(f"symlink refused in task steps/: {step_path}")
+            if not stat.S_ISDIR(step_st.st_mode):
+                continue
+            step_fd = open_dir_checked(
+                step_name,
+                label=f"steps/{step_name}",
+                context="task steps",
+                dir_fd=steps_fd,
+            )
+            try:
+                for sub_name in ("tests", "environment"):
+                    try:
+                        sub_st = os.stat(
+                            sub_name, dir_fd=step_fd, follow_symlinks=False
+                        )
+                    except FileNotFoundError:
+                        continue
+                    rel_label = f"steps/{step_name}/{sub_name}"
+                    if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(sub_st.st_mode):
+                        raise ValueError(
+                            f"task {rel_label}/ must be a regular directory: {step_path / sub_name}"
+                        )
+                    found.append((rel_label, step_path / sub_name))
+            finally:
+                os.close(step_fd)
+    finally:
+        os.close(steps_fd)
+    return found
+
+
+def check_custom_compose_dockerfile_pinned(
+    base_dir_fd: int,
+    *,
+    subdir_label: str,
+    context_rel: str,
+    dockerfile_rel: str,
+) -> None:
+    rel_path = PurePosixPath(context_rel) / PurePosixPath(dockerfile_rel)
+    parts = [part for part in rel_path.parts if part not in {"", "."}]
+    if not parts or ".." in parts:
+        raise ValueError(
+            f"{subdir_label} custom Dockerfile path cannot escape directory: {rel_path.as_posix()!r}"
+        )
+    opened_fds: list[int] = []
+    cur_fd = base_dir_fd
+    try:
+        for segment in parts[:-1]:
+            cur_fd = open_dir_checked(
+                segment,
+                label=f"{subdir_label}/{rel_path.as_posix()}",
+                context="compose build context",
+                dir_fd=cur_fd,
+            )
+            opened_fds.append(cur_fd)
+        df_text = read_regular_text(
+            parts[-1],
+            label=f"{subdir_label}/{rel_path.as_posix()}",
+            context="Dockerfile",
+            dir_fd=cur_fd,
+        )
+    finally:
+        for fd in reversed(opened_fds):
+            os.close(fd)
+    unpinned = dockerfile_unpinned_refs_text(df_text)
+    if unpinned:
+        refs = ", ".join(repr(ref) for ref in unpinned)
+        raise ValueError(
+            f"{subdir_label}/{rel_path.as_posix()} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+        )
+
+
+def reject_compose_env_exposure(
+    task_dir: Path,
+    *,
+    child_env: Mapping[str, str],
+    allowed_vars: frozenset[str],
+    allow_unpinned: bool = False,
+) -> None:
+    for subdir_label, sub_dir in discover_compose_dirs(task_dir):
         dir_fd = open_dir_checked(
-            sub_dir, label=subdir_name, context=f"task {subdir_name}"
+            sub_dir, label=subdir_label, context=f"task {subdir_label}"
         )
         try:
             for name in os.listdir(dir_fd):
                 if is_env_secret_filename(name):
                     raise ValueError(
-                        f"unexpected dotenv file in {subdir_name}/{name}; remove task-level Compose .env files"
+                        f"unexpected dotenv file in {subdir_label}/{name}; remove task-level Compose .env files"
                     )
+            for filename in compose_filenames:
+                try:
+                    _ = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                compose_text = read_regular_text(
+                    filename,
+                    label=f"{subdir_label}/{filename}",
+                    context=f"{subdir_label}/{filename}",
+                    dir_fd=dir_fd,
+                )
+                custom_dfs = inspect_compose_manifest(
+                    compose_text,
+                    filename=f"{subdir_label}/{filename}",
+                    child_env=child_env,
+                    allowed_vars=allowed_vars,
+                    allow_unpinned=allow_unpinned,
+                )
+                if not allow_unpinned:
+                    for ctx_rel, df_rel in custom_dfs:
+                        check_custom_compose_dockerfile_pinned(
+                            dir_fd,
+                            subdir_label=subdir_label,
+                            context_rel=ctx_rel,
+                            dockerfile_rel=df_rel,
+                        )
         finally:
             os.close(dir_fd)
-
-        for filename in compose_filenames:
-            compose_path = sub_dir / filename
-            try:
-                _ = os.lstat(compose_path)
-            except FileNotFoundError:
-                continue
-            compose_text = read_regular_text(
-                compose_path, context=f"{subdir_name}/{filename}"
-            )
-            inspect_compose_manifest(
-                compose_text,
-                filename=f"{subdir_name}/{filename}",
-                child_env=child_env,
-                allowed_vars=allowed_vars,
-                allow_unpinned=allow_unpinned,
-            )
 
 
 def collect_task_toml_env_vars(node: object, *, in_env_map: bool = False) -> set[str]:
@@ -804,6 +1281,114 @@ def collect_task_toml_env_vars(node: object, *, in_env_map: bool = False) -> set
     return found
 
 
+def validate_stage_network_policy(
+    table: Mapping[str, object],
+    *,
+    label: str,
+    forbid_public: bool,
+) -> None:
+    network_mode = table.get("network_mode")
+    if network_mode is not None:
+        if not isinstance(network_mode, str):
+            raise ValueError(f"task.toml {label}.network_mode must be a string")
+        if forbid_public and network_mode.strip().lower() == "public":
+            raise ValueError(f"task.toml {label}.network_mode cannot be 'public'")
+    allowed_hosts = table.get("allowed_hosts")
+    if allowed_hosts is not None:
+        if not isinstance(allowed_hosts, list) or not all(
+            isinstance(item, str) for item in cast(list[object], allowed_hosts)
+        ):
+            raise ValueError(
+                f"task.toml {label}.allowed_hosts must be a list of host strings"
+            )
+        _ = validate_allowed_hosts(cast(list[str], allowed_hosts))
+
+
+def validate_docker_image_field(
+    table: Mapping[str, object],
+    *,
+    label: str,
+    allow_unpinned: bool,
+) -> None:
+    docker_img = table.get("docker_image")
+    if (
+        isinstance(docker_img, str)
+        and docker_img.strip()
+        and not allow_unpinned
+        and not is_digest_pinned_ref(docker_img.strip())
+    ):
+        raise ValueError(
+            f"task.toml {label}.docker_image {docker_img!r} is unpinned; pin an @sha256:<digest>"
+        )
+
+
+def validate_task_artifacts(
+    task_toml: Mapping[str, object],
+    *,
+    agent_workdir: PurePosixPath,
+) -> None:
+    raw_artifacts = task_toml.get("artifacts")
+    if raw_artifacts is None:
+        return
+    if not isinstance(raw_artifacts, list):
+        raise TypeError("task.toml artifacts must be a list")
+    for entry in cast(list[object], raw_artifacts):
+        if isinstance(entry, str):
+            raw_source = entry
+        elif isinstance(entry, Mapping):
+            source_obj = cast(Mapping[str, object], entry).get("source")
+            if not isinstance(source_obj, str):
+                raise TypeError(
+                    "task.toml artifact mapping entry must specify string 'source'"
+                )
+            raw_source = source_obj
+        else:
+            raise TypeError(
+                f"task.toml artifact entry must be string or mapping, got {type(entry).__name__}"
+            )
+        clean_source = validate_stage_workdir(raw_source, allow_system=True)
+        parsed = PurePosixPath(clean_source)
+        if parsed != agent_workdir and not parsed.is_relative_to(agent_workdir):
+            raise ValueError(
+                f"task.toml artifact {raw_source!r} must stay under agent workdir {agent_workdir.as_posix()!r}"
+            )
+
+
+def validate_verifier_table(
+    verifier_map: Mapping[str, object],
+    *,
+    label: str,
+    allow_unpinned: bool,
+) -> None:
+    env_mode = verifier_map.get("environment_mode")
+    if env_mode is not None and env_mode != "separate":
+        raise ValueError(
+            f"task.toml {label}.environment_mode must be 'separate', got {env_mode!r}"
+        )
+    verifier_user = verifier_map.get("user")
+    if verifier_user is not None:
+        if not isinstance(verifier_user, (str, int)):
+            raise ValueError(f"task.toml {label}.user must be a string or int")
+        _ = validate_stage_user(verifier_user, allow_root=True)
+    validate_stage_network_policy(verifier_map, label=label, forbid_public=True)
+    verifier_env_table = verifier_map.get("environment")
+    if isinstance(verifier_env_table, Mapping):
+        v_env_map = cast(Mapping[str, object], verifier_env_table)
+        v_workdir = v_env_map.get("workdir")
+        if v_workdir is not None:
+            if not isinstance(v_workdir, str):
+                raise ValueError(
+                    f"task.toml {label}.environment.workdir must be a string"
+                )
+            _ = validate_stage_workdir(v_workdir.strip(), allow_system=True)
+        validate_stage_network_policy(
+            v_env_map, label=f"{label}.environment", forbid_public=True
+        )
+        validate_docker_image_field(
+            v_env_map, label=f"{label}.environment", allow_unpinned=allow_unpinned
+        )
+
+
 def validate_task_toml_and_dockerfiles(
     task_dir: Path,
     *,
@@ -822,53 +1407,72 @@ def validate_task_toml_and_dockerfiles(
             f"task.toml interpolates unapproved host env var(s): {joined}; declare shared vars under [env] in ria.toml"
         )
 
+    agent_workdir = PurePosixPath(default_agent_workdir)
+
     agent_table = task_toml.get("agent")
     if isinstance(agent_table, Mapping):
-        agent_user = cast(Mapping[str, object], agent_table).get("user")
+        agent_map = cast(Mapping[str, object], agent_table)
+        agent_user = agent_map.get("user")
         if isinstance(agent_user, (str, int)):
             _ = validate_agent_user(agent_user)
+        validate_stage_network_policy(agent_map, label="agent", forbid_public=True)
 
     env_table = task_toml.get("environment")
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
         workdir = env_map.get("workdir")
         if isinstance(workdir, str) and workdir.strip():
-            _ = validate_stage_workdir(workdir.strip(), allow_system=False)
-        docker_img = env_map.get("docker_image")
-        if (
-            isinstance(docker_img, str)
-            and docker_img.strip()
-            and not allow_unpinned
-            and not is_digest_pinned_ref(docker_img.strip())
-        ):
-            raise ValueError(
-                f"task.toml environment.docker_image {docker_img!r} is unpinned; pin an @sha256:<digest>"
+            agent_workdir = PurePosixPath(
+                validate_stage_workdir(workdir.strip(), allow_system=False)
             )
+        validate_stage_network_policy(env_map, label="environment", forbid_public=False)
+        validate_docker_image_field(
+            env_map, label="environment", allow_unpinned=allow_unpinned
+        )
+
+    validate_task_artifacts(task_toml, agent_workdir=agent_workdir)
 
     verifier_table = task_toml.get("verifier")
     if isinstance(verifier_table, Mapping):
-        verifier_map = cast(Mapping[str, object], verifier_table)
-        env_mode = verifier_map.get("environment_mode")
-        if env_mode is not None and env_mode != "separate":
-            raise ValueError(
-                f"task.toml verifier.environment_mode must be 'separate', got {env_mode!r}"
-            )
-        verifier_env_table = verifier_map.get("environment")
-        if isinstance(verifier_env_table, Mapping):
-            v_img = cast(Mapping[str, object], verifier_env_table).get("docker_image")
-            if (
-                isinstance(v_img, str)
-                and v_img.strip()
-                and not allow_unpinned
-                and not is_digest_pinned_ref(v_img.strip())
-            ):
-                raise ValueError(
-                    f"task.toml verifier.environment.docker_image {v_img!r} is unpinned; pin an @sha256:<digest>"
+        validate_verifier_table(
+            cast(Mapping[str, object], verifier_table),
+            label="verifier",
+            allow_unpinned=allow_unpinned,
+        )
+
+    raw_steps = task_toml.get("steps")
+    if isinstance(raw_steps, list):
+        for idx, step_obj in enumerate(cast(list[object], raw_steps)):
+            if not isinstance(step_obj, Mapping):
+                continue
+            step_map = cast(Mapping[str, object], step_obj)
+            step_env = step_map.get("environment")
+            if isinstance(step_env, Mapping):
+                step_env_map = cast(Mapping[str, object], step_env)
+                step_wd = step_env_map.get("workdir")
+                if isinstance(step_wd, str) and step_wd.strip():
+                    _ = validate_stage_workdir(step_wd.strip(), allow_system=False)
+                validate_stage_network_policy(
+                    step_env_map,
+                    label=f"steps[{idx}].environment",
+                    forbid_public=False,
+                )
+                validate_docker_image_field(
+                    step_env_map,
+                    label=f"steps[{idx}].environment",
+                    allow_unpinned=allow_unpinned,
+                )
+            step_verifier = step_map.get("verifier")
+            if isinstance(step_verifier, Mapping):
+                validate_verifier_table(
+                    cast(Mapping[str, object], step_verifier),
+                    label=f"steps[{idx}].verifier",
+                    allow_unpinned=allow_unpinned,
                 )
 
     if not allow_unpinned:
-        for subdir_name in compose_dirs:
-            df_path = task_dir / subdir_name / "Dockerfile"
+        for subdir_label, sub_dir in discover_compose_dirs(task_dir):
+            df_path = sub_dir / "Dockerfile"
             try:
                 _ = os.lstat(df_path)
             except FileNotFoundError:
@@ -877,7 +1481,7 @@ def validate_task_toml_and_dockerfiles(
             if unpinned:
                 refs = ", ".join(repr(ref) for ref in unpinned)
                 raise ValueError(
-                    f"{subdir_name}/Dockerfile has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+                    f"{subdir_label}/Dockerfile has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
                 )
 
 

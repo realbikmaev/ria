@@ -50,9 +50,11 @@ mirror_compose_filenames = (
 )
 darwin_system_symlinks = frozenset({Path("/var"), Path("/tmp")})
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
-compose_env_header_re = re.compile(r"^(\s*)environment\s*:\s*(.*)$")
-compose_inline_env_map_re = re.compile(r"(environment\s*:\s*)\{([^{}]*)\}")
-compose_inline_env_list_re = re.compile(r"(environment\s*:\s*)\[([^\[\]]*)\]")
+compose_env_header_re = re.compile(r"^(\s*)['\"]?environment['\"]?\s*:\s*(.*)$")
+compose_inline_env_map_re = re.compile(r"(['\"]?environment['\"]?\s*:\s*)\{([^{}]*)\}")
+compose_inline_env_list_re = re.compile(
+    r"(['\"]?environment['\"]?\s*:\s*)\[([^\[\]]*)\]"
+)
 compose_env_kv_re = re.compile(r"^(\s+)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$")
 compose_env_list_re = re.compile(r"^(\s*-\s+)(.+?)\s*$")
 compose_anchor_re = re.compile(r"^&[A-Za-z0-9_.-]+\s*")
@@ -863,7 +865,10 @@ def redact_mirror_dockerfile_env_secrets(snapshot_dir: Path) -> list[tuple[str, 
                 idx += 1
                 nxt = raw_lines[idx]
                 group.append(nxt)
-                combined = combined.rstrip()[:-1] + " " + nxt.lstrip()
+                before_escape = combined.rstrip()[:-1]
+                after_escape = nxt.lstrip()
+                sep = "" if before_escape.endswith("=") else " "
+                combined = f"{before_escape}{sep}{after_escape}"
             rewritten, line_changed = redact_dockerfile_env_line(
                 combined, rel_label, redacted
             )
