@@ -18,10 +18,48 @@ default_submission_max_files = 1000
 default_submission_max_bytes = 10 * 1024 * 1024
 ascii_space = 32
 ascii_del = 127
-min_wildcard_labels = 2
+min_hostname_labels = 2
 ascii_digits_re = re.compile(r"[0-9]+")
 posix_account_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 hostname_label_re = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+tld_label_re = re.compile(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")
+
+restricted_ipv4_networks: tuple[ipaddress.IPv4Network, ...] = tuple(
+    ipaddress.IPv4Network(cidr)
+    for cidr in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.88.99.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    )
+)
+restricted_ipv6_networks: tuple[ipaddress.IPv6Network, ...] = tuple(
+    ipaddress.IPv6Network(cidr)
+    for cidr in (
+        "::/128",
+        "::1/128",
+        "::ffff:0:0/96",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "100::/64",
+        "2001::/23",
+        "2001:db8::/32",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+)
 
 blocked_allowlist_hosts = frozenset(
     {
@@ -40,7 +78,9 @@ blocked_allowlist_suffixes = (".localhost", ".local", ".internal")
 protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
     {
         ("artifacts",),
+        ("steps",),
         ("metadata", "task_id"),
+        ("metadata", "harbor"),
         ("agent", "user"),
         ("agent", "network_mode"),
         ("agent", "allowed_hosts"),
@@ -48,14 +88,23 @@ protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
         ("environment", "healthcheck"),
         ("environment", "network_mode"),
         ("environment", "allowed_hosts"),
+        ("environment", "docker_image"),
+        ("environment", "mcp_servers"),
+        ("environment", "env"),
         ("verifier", "environment_mode"),
         ("verifier", "user"),
         ("verifier", "network_mode"),
         ("verifier", "allowed_hosts"),
+        ("verifier", "collect"),
+        ("verifier", "env"),
         ("verifier", "environment", "workdir"),
         ("verifier", "environment", "network_mode"),
         ("verifier", "environment", "allowed_hosts"),
+        ("verifier", "environment", "docker_image"),
     }
+)
+protected_extra_toml_ancestors: frozenset[tuple[str, ...]] = frozenset(
+    path[:depth] for path in protected_extra_toml_paths for depth in range(1, len(path))
 )
 
 reserved_agent_workdir_exact = frozenset(
@@ -98,24 +147,16 @@ def has_control_chars(value: str) -> bool:
     return any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in value)
 
 
-def is_restricted_ip_or_network(raw: str) -> bool | None:
-    try:
-        addr = ipaddress.ip_address(raw)
-    except ValueError:
-        try:
-            net = ipaddress.ip_network(raw, strict=False)
-        except ValueError:
-            return None
-        return (
-            net.prefixlen == 0
-            or net.is_unspecified
-            or net.is_loopback
-            or net.is_link_local
-            or net.is_private
-            or net.is_multicast
-            or net.is_reserved
-            or not net.is_global
-        )
+def is_restricted_ip_address(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and is_restricted_ip_address(addr.ipv4_mapped):
+            return True
+        if any(addr in bad for bad in restricted_ipv6_networks):
+            return True
+    elif any(addr in bad for bad in restricted_ipv4_networks):
+        return True
     return (
         addr.is_unspecified
         or addr.is_loopback
@@ -125,6 +166,38 @@ def is_restricted_ip_or_network(raw: str) -> bool | None:
         or addr.is_reserved
         or not addr.is_global
     )
+
+
+def is_restricted_ip_network(
+    net: ipaddress.IPv4Network | ipaddress.IPv6Network,
+) -> bool:
+    if isinstance(net, ipaddress.IPv6Network):
+        if any(net.overlaps(bad) for bad in restricted_ipv6_networks):
+            return True
+    elif any(net.overlaps(bad) for bad in restricted_ipv4_networks):
+        return True
+    return (
+        net.prefixlen == 0
+        or net.is_unspecified
+        or net.is_loopback
+        or net.is_link_local
+        or net.is_private
+        or net.is_multicast
+        or net.is_reserved
+        or not net.is_global
+    )
+
+
+def is_restricted_ip_or_network(raw: str) -> bool | None:
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+        except ValueError:
+            return None
+        return is_restricted_ip_network(net)
+    return is_restricted_ip_address(addr)
 
 
 def validate_allowed_host(host: str) -> str:
@@ -159,12 +232,14 @@ def validate_allowed_host(host: str) -> str:
     if "*" in check_domain:
         raise ValueError(f"invalid wildcard host pattern: {host!r}")
     labels = check_domain.split(".")
-    if is_wildcard and len(labels) < min_wildcard_labels:
+    if len(labels) < min_hostname_labels:
         raise ValueError(
-            f"wildcard allowed host must specify at least a domain and TLD: {host!r}"
+            f"allowed host must specify at least a domain and TLD: {host!r}"
         )
     if not all(hostname_label_re.fullmatch(label) for label in labels):
         raise ValueError(f"invalid allowed hostname: {host!r}")
+    if not tld_label_re.fullmatch(labels[-1]):
+        raise ValueError(f"invalid allowed hostname TLD: {host!r}")
     return host
 
 
@@ -270,6 +345,11 @@ def validate_extra_toml(
             dotted = ".".join(path)
             raise ValueError(
                 f"extra_toml cannot override protected task.toml field: {dotted!r}"
+            )
+        if path in protected_extra_toml_ancestors and not isinstance(value, Mapping):
+            dotted = ".".join(path)
+            raise ValueError(
+                f"extra_toml cannot replace protected task.toml table: {dotted!r}"
             )
         if isinstance(value, Mapping):
             validate_extra_toml(cast(Mapping[str, object], value), path)

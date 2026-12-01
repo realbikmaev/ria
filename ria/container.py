@@ -12,7 +12,8 @@ sha256_prefix = "@sha256:"
 sha256_digest_re = re.compile(r"[0-9a-f]{64}")
 env_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 parser_directive_re = re.compile(r"^#\s*([A-Za-z]+)\s*=\s*(.+?)\s*$")
-heredoc_re = re.compile(r"<<(-)?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+heredoc_instructions = frozenset({"RUN", "COPY", "ADD"})
+heredoc_stop_chars = frozenset(" \t\r\n'\"&|;<>()")
 min_port = 1
 max_port = 65_535
 ascii_space = 32
@@ -73,39 +74,143 @@ def parse_dockerfile_directives(
     return escape_char, unpinned_directives, idx
 
 
+def heredoc_scan_start(line: str) -> int | None:
+    stripped = line.lstrip()
+    lead = len(line) - len(stripped)
+    first, sep, rest = stripped.partition(" ")
+    opcode = first.upper()
+    offset = lead + len(first) + (1 if sep else 0)
+    if opcode == "ONBUILD":
+        rest_stripped = rest.lstrip()
+        offset += len(rest) - len(rest_stripped)
+        second, sep2, _ = rest_stripped.partition(" ")
+        opcode = second.upper()
+        offset += len(second) + (1 if sep2 else 0)
+    if opcode not in heredoc_instructions:
+        return None
+    return offset
+
+
+def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
+    n = len(line)
+    if pos >= n:
+        return None
+    ch = line[pos]
+    if ch in {"'", '"'}:
+        end = line.find(ch, pos + 1)
+        if end == -1:
+            return None
+        delim = line[pos + 1 : end]
+        if not delim or any(c.isspace() for c in delim):
+            return None
+        return delim, end + 1
+    if ch == "\\":
+        pos += 1
+        if pos >= n:
+            return None
+    start = pos
+    while pos < n and line[pos] not in heredoc_stop_chars:
+        pos += 1
+    delim = line[start:pos]
+    if not delim:
+        return None
+    return delim, pos
+
+
 def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
+    start_offset = heredoc_scan_start(line)
+    if start_offset is None:
+        return []
     found: list[tuple[str, bool]] = []
-    for match in heredoc_re.finditer(line):
-        strip_tabs = match.group(1) == "-"
-        delimiter = match.group(3)
-        found.append((delimiter, strip_tabs))
+    idx = start_offset
+    n = len(line)
+    in_single = False
+    in_double = False
+    while idx < n:
+        ch = line[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if in_double:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            idx += 1
+            continue
+        if ch == "\\" and idx + 1 < n:
+            idx += 2
+            continue
+        if line[idx : idx + 2] == "<<" and line[idx : idx + 3] != "<<<":
+            pos = idx + 2
+            strip_tabs = False
+            if pos < n and line[pos] == "-":
+                strip_tabs = True
+                pos += 1
+            parsed = read_heredoc_delimiter(line, pos)
+            if parsed is not None:
+                delim, end_pos = parsed
+                found.append((delim, strip_tabs))
+                idx = end_pos
+                continue
+        idx += 1
     return found
+
+
+def find_heredoc_closing_line(
+    raw_lines: list[str],
+    start: int,
+    delim: str,
+    *,
+    strip_tabs: bool,
+) -> int | None:
+    for idx in range(start, len(raw_lines)):
+        candidate = raw_lines[idx].lstrip("\t") if strip_tabs else raw_lines[idx]
+        if candidate == delim:
+            return idx
+    return None
 
 
 def logical_dockerfile_lines(
     text: str, *, escape_char: str = "\\", start_idx: int = 0
 ) -> list[str]:
-    raw_lines = text.splitlines()
+    raw_lines = text.removeprefix("\ufeff").splitlines()
     logical: list[str] = []
     pending = ""
-    heredoc_queue: list[tuple[str, bool]] = []
-    for raw_line in raw_lines[start_idx:]:
-        if heredoc_queue:
-            delim, strip_tabs = heredoc_queue[0]
-            candidate = raw_line.lstrip("\t") if strip_tabs else raw_line
-            if candidate == delim:
-                _ = heredoc_queue.pop(0)
-            continue
+    idx = start_idx
+    while idx < len(raw_lines):
+        raw_line = raw_lines[idx]
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
+            idx += 1
             continue
         if stripped.endswith(escape_char):
             pending += stripped[:-1] + " "
+            idx += 1
             continue
         completed = (pending + stripped).strip()
         pending = ""
         logical.append(completed)
-        heredoc_queue.extend(extract_heredoc_delimiters(completed))
+        delims = extract_heredoc_delimiters(completed)
+        cursor = idx + 1
+        for delim, strip_tabs in delims:
+            close_idx = find_heredoc_closing_line(
+                raw_lines, cursor, delim, strip_tabs=strip_tabs
+            )
+            if close_idx is not None:
+                cursor = close_idx + 1
+        idx = cursor
     if pending.strip():
         logical.append(pending.strip())
     return logical
@@ -139,11 +244,12 @@ def check_external_source(source: str, stages: set[str], unpinned: list[str]) ->
 
 def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
     """Return unpinned external image refs from directives, `FROM`, `COPY/ADD --from=`, and `RUN --mount=from=`."""
-    raw_lines = text.splitlines()
+    clean_text = text.removeprefix("\ufeff")
+    raw_lines = clean_text.splitlines()
     escape_char, unpinned, start_idx = parse_dockerfile_directives(raw_lines)
     stages: set[str] = set()
     for line in logical_dockerfile_lines(
-        text, escape_char=escape_char, start_idx=start_idx
+        clean_text, escape_char=escape_char, start_idx=start_idx
     ):
         tokens = line.split()
         if not tokens:
