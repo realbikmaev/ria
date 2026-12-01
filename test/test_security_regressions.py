@@ -531,14 +531,20 @@ class raw_demo(task):
         _ = build_tasks(str(pkg / "task.py"), into=tmp_path / "out-sym", lint=False)
 
 
-def test_package_root_for_stops_at_world_writable_parent(tmp_path: Path) -> None:
+def test_package_root_for_stops_at_world_writable_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     shared_parent = tmp_path / "shared"
     shared_parent.mkdir()
     os.chmod(shared_parent, 0o777)
     _ = (shared_parent / "__init__.py").write_text("", encoding="utf-8")
     pkg = shared_parent / "sdpa"
     pkg.mkdir()
-    _ = (pkg / "__init__.py").write_text("", encoding="utf-8")
+    os.chmod(pkg, 0o755)
+    pkg_init = pkg / "__init__.py"
+    _ = pkg_init.write_text("", encoding="utf-8")
+    os.chmod(pkg_init, 0o644)
     task_file = pkg / "task.py"
     _ = task_file.write_text("", encoding="utf-8")
 
@@ -550,18 +556,25 @@ def test_package_root_for_stops_at_world_writable_parent(tmp_path: Path) -> None
     _ = (grp_parent / "__init__.py").write_text("", encoding="utf-8")
     grp_pkg = grp_parent / "sdpa_grp"
     grp_pkg.mkdir()
-    _ = (grp_pkg / "__init__.py").write_text("", encoding="utf-8")
+    os.chmod(grp_pkg, 0o755)
+    grp_init = grp_pkg / "__init__.py"
+    _ = grp_init.write_text("", encoding="utf-8")
+    os.chmod(grp_init, 0o644)
     grp_task = grp_pkg / "task.py"
     _ = grp_task.write_text("", encoding="utf-8")
 
-    def fake_shared_parent_grgid(gid: int) -> types.SimpleNamespace:
-        return types.SimpleNamespace(
-            gr_gid=gid, gr_name="sharedgrp", gr_mem=["agentuser", "peer"]
-        )
+    def fake_non_upg(_: os.stat_result) -> bool:
+        return False
 
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("ria.codegen.grp.getgrgid", fake_shared_parent_grgid)
+    def fake_upg(_: os.stat_result) -> bool:
+        return True
+
+    with monkeypatch.context() as mp:
+        mp.setattr("ria.codegen.is_user_private_group", fake_non_upg)
         assert package_root_for(grp_task) == grp_pkg
+
+        mp.setattr("ria.codegen.is_user_private_group", fake_upg)
+        assert package_root_for(grp_task) == grp_parent
 
     hijack_parent = tmp_path / "sticky_parent"
     hijack_parent.mkdir()
@@ -570,7 +583,10 @@ def test_package_root_for_stops_at_world_writable_parent(tmp_path: Path) -> None
     )
     safe_pkg = hijack_parent / "safe_sdpa"
     safe_pkg.mkdir()
-    _ = (safe_pkg / "__init__.py").write_text("", encoding="utf-8")
+    os.chmod(safe_pkg, 0o755)
+    safe_init = safe_pkg / "__init__.py"
+    _ = safe_init.write_text("", encoding="utf-8")
+    os.chmod(safe_init, 0o644)
     _ = (safe_pkg / "helper.py").write_text("tag = 'ok'\n", encoding="utf-8")
     safe_task = safe_pkg / "task.py"
     _ = safe_task.write_text(
