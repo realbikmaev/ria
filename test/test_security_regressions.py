@@ -815,6 +815,27 @@ environment_mode = "separate"
     with pytest.raises(ValueError, match="symlink refused"):
         _ = run_tests(ok_task, jobs=1)
 
+    ext_dir = tmp_path / "ext_tests"
+    (ext_dir / "pass").mkdir(parents=True)
+    _ = (ext_dir / "pass" / "steal.sh").write_text(
+        "#!/bin/sh\necho hi\n", encoding="utf-8"
+    )
+
+    dir_sym_proj = init_project("sdpa", into=tmp_path / "test_dir_sym_proj")
+    dir_sym_task = write_minimal_task(dir_sym_proj, "nvfp4")
+    pass_dir = dir_sym_proj / "sdpa" / "test" / "pass"
+    for item in pass_dir.iterdir():
+        item.unlink()
+    pass_dir.rmdir()
+    os.symlink(ext_dir / "pass", pass_dir)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = run_tests(dir_sym_task, jobs=1)
+
+    tests_root_link = tmp_path / "tests_root_link"
+    os.symlink(ext_dir, tests_root_link)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = run_tests(dir_sym_task, tests=tests_root_link, jobs=1)
+
 
 def test_init_project_refuses_dangling_and_live_symlinks(tmp_path: Path) -> None:
     victim = tmp_path / "victim.txt"

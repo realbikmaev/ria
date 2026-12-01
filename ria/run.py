@@ -1154,6 +1154,13 @@ def run_task(
     return run_result(tuple(cmd), job_dir, env_keys, proc.returncode, reward, exc)
 
 
+@dataclass(frozen=True, slots=True)
+class test_script:
+    kind: Literal["pass", "fail"]
+    path: Path
+    content: str
+
+
 def discover_tests_dir(root: Path) -> Path:
     """Find unique `<root>/<pkg>/test` directory containing `pass` or `fail`."""
     candidates: list[Path] = []
@@ -1166,11 +1173,15 @@ def discover_tests_dir(root: Path) -> Path:
         ):
             continue
         test_dir = child / "test"
-        if (
-            not test_dir.is_symlink()
-            and test_dir.is_dir()
-            and ((test_dir / "pass").is_dir() or (test_dir / "fail").is_dir())
-        ):
+        if test_dir.is_symlink() or not test_dir.is_dir():
+            continue
+        pass_dir = test_dir / "pass"
+        fail_dir = test_dir / "fail"
+        if pass_dir.is_symlink():
+            raise ValueError(f"symlink refused in test directory: {pass_dir}")
+        if fail_dir.is_symlink():
+            raise ValueError(f"symlink refused in test directory: {fail_dir}")
+        if pass_dir.is_dir() or fail_dir.is_dir():
             candidates.append(test_dir)
     match candidates:
         case [only]:
@@ -1188,17 +1199,52 @@ def discover_tests_dir(root: Path) -> Path:
 
 def collect_test_scripts(
     tests_dir: Path,
-) -> list[tuple[Literal["pass", "fail"], Path]]:
-    scripts: list[tuple[Literal["pass", "fail"], Path]] = []
-    pass_dir = tests_dir / "pass"
-    fail_dir = tests_dir / "fail"
-    if pass_dir.is_dir():
-        scripts.extend(("pass", path) for path in sorted(pass_dir.glob("*.sh")))
-    if fail_dir.is_dir():
-        scripts.extend(("fail", path) for path in sorted(fail_dir.glob("*.sh")))
+) -> list[test_script]:
+    if tests_dir.is_symlink():
+        raise ValueError(f"symlink refused in test directory: {tests_dir}")
+    tests_fd = open_dir_checked(
+        tests_dir, label=str(tests_dir), context="test directory"
+    )
+    scripts: list[test_script] = []
+    try:
+        resolved_root = tests_dir.resolve()
+        for kind in ("pass", "fail"):
+            kind_literal: Literal["pass", "fail"] = "pass" if kind == "pass" else "fail"
+            try:
+                sub_fd = open_dir_checked(
+                    kind,
+                    label=str(tests_dir / kind),
+                    context="test directory",
+                    dir_fd=tests_fd,
+                )
+            except FileNotFoundError:
+                continue
+            try:
+                with os.scandir(sub_fd) as scanner:
+                    names = sorted(
+                        entry.name for entry in scanner if entry.name.endswith(".sh")
+                    )
+                for name in names:
+                    content = read_regular_text(
+                        name,
+                        label=str(tests_dir / kind / name),
+                        context=f"test script {name}",
+                        dir_fd=sub_fd,
+                    )
+                    scripts.append(
+                        test_script(
+                            kind=kind_literal,
+                            path=resolved_root / kind / name,
+                            content=content,
+                        )
+                    )
+            finally:
+                os.close(sub_fd)
+    finally:
+        os.close(tests_fd)
     if not scripts:
         raise FileNotFoundError(
-            f"no `.sh` scripts found under {pass_dir} or {fail_dir}"
+            f"no `.sh` scripts found under {tests_dir / 'pass'} or {tests_dir / 'fail'}"
         )
     return scripts
 
@@ -1230,10 +1276,11 @@ def format_exception(exc: object) -> str | None:
             return str(exc)
 
 
-def stage_oracle_script_into_task(resolved_task: Path, dst: Path, script: Path) -> None:
+def stage_oracle_script_into_task(
+    resolved_task: Path, dst: Path, script: test_script
+) -> None:
     copy_task_tree_safe(resolved_task, dst)
-    script_text = read_regular_text(script, context=f"test script {script.name}")
-    write_executable(dst / "solution" / "solve.sh", script_text)
+    write_executable(dst / "solution" / "solve.sh", script.content)
 
 
 def run_harbor_with_optional_log(
@@ -1283,8 +1330,7 @@ def score_test_case_outcome(
 
 def run_one_test_case(
     idx: int,
-    kind: Literal["pass", "fail"],
-    script: Path,
+    script: test_script,
     *,
     resolved_task: Path,
     tmp_base: Path,
@@ -1295,7 +1341,7 @@ def run_one_test_case(
     allow_unpinned: bool,
     capture_log: bool,
 ) -> test_case_result:
-    staged_task = tmp_base / f"{idx:02d}-{kind}-{script.stem}"
+    staged_task = tmp_base / f"{idx:02d}-{script.kind}-{script.path.stem}"
     harbor_cwd = tmp_base / f"{idx:02d}-cwd"
     harbor_cwd.mkdir(mode=private_dir_mode)
     stage_oracle_script_into_task(resolved_task, staged_task, script)
@@ -1305,7 +1351,7 @@ def run_one_test_case(
         allowed_vars=allowed_compose_vars,
         allow_unpinned=allow_unpinned,
     )
-    case_job_dir = suite_job_dir / f"{kind}-{script.stem}"
+    case_job_dir = suite_job_dir / f"{script.kind}-{script.path.stem}"
     cmd = base_harbor_command(
         staged_task, case_job_dir, agent="oracle", env_backend=env
     )
@@ -1315,11 +1361,11 @@ def run_one_test_case(
         cwd=harbor_cwd,
         log_path=case_job_dir / "harbor.log" if capture_log else None,
     )
-    return score_test_case_outcome(kind, script, case_job_dir, returncode)
+    return score_test_case_outcome(script.kind, script.path, case_job_dir, returncode)
 
 
 def execute_test_cases(
-    scripts: Sequence[tuple[Literal["pass", "fail"], Path]],
+    scripts: Sequence[test_script],
     *,
     resolved_task: Path,
     suite_job_dir: Path,
@@ -1337,7 +1383,6 @@ def execute_test_cases(
             return tuple(
                 run_one_test_case(
                     idx,
-                    kind,
                     script,
                     resolved_task=resolved_task,
                     tmp_base=tmp_base,
@@ -1348,14 +1393,13 @@ def execute_test_cases(
                     allow_unpinned=allow_unpinned,
                     capture_log=capture_log,
                 )
-                for idx, (kind, script) in indexed
+                for idx, script in indexed
             )
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
                 pool.submit(
                     run_one_test_case,
                     idx,
-                    kind,
                     script,
                     resolved_task=resolved_task,
                     tmp_base=tmp_base,
@@ -1366,7 +1410,7 @@ def execute_test_cases(
                     allow_unpinned=allow_unpinned,
                     capture_log=capture_log,
                 )
-                for idx, (kind, script) in indexed
+                for idx, script in indexed
             ]
             return tuple(future.result() for future in futures)
 
@@ -1393,9 +1437,7 @@ def run_tests(
     expanded_shared = expand_env(cfg.env, lookup_env)
     child_env = {**expanded_shared, **select_harbor_host_env(env, os.environ)}
 
-    tests_dir = (
-        tests.resolve() if tests is not None else discover_tests_dir(project_root)
-    )
+    tests_dir = tests if tests is not None else discover_tests_dir(project_root)
     scripts = collect_test_scripts(tests_dir)
     require_harbor_cli()
 

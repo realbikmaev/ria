@@ -122,20 +122,23 @@ def open_regular_file_checked(
 
 
 def read_regular_text(
-    path: Path,
+    path: str | Path,
     *,
     max_bytes: int = max_metadata_file_bytes,
+    label: str | None = None,
     context: str = "file",
+    dir_fd: int | None = None,
 ) -> str:
+    display = label if label is not None else str(path)
     chunks: list[bytes] = []
     total = 0
     with open_regular_file_checked(
-        path, max_bytes=max_bytes, label=str(path), context=context
+        path, max_bytes=max_bytes, label=display, context=context, dir_fd=dir_fd
     ) as (reader, _):
         while chunk := reader.read(copy_chunk_bytes):
             total += len(chunk)
             if total > max_bytes:
-                raise ValueError(f"{context} exceeds max_bytes limit at: {path}")
+                raise ValueError(f"{context} exceeds max_bytes limit at: {display}")
             chunks.append(chunk)
     return b"".join(chunks).decode("utf-8")
 
