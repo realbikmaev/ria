@@ -9,10 +9,77 @@ sha256_prefix = "@sha256:"
 sha256_digest_re = re.compile(r"[0-9a-f]{64}")
 min_port = 1
 max_port = 65_535
+copy_from_flag_prefix = "--from="
+dockerfile_as_min_tokens = 3
 
 
 def is_clean_token(value: str) -> bool:
     return bool(value.strip()) and not any(ch.isspace() for ch in value)
+
+
+def is_digest_pinned_ref(ref: str) -> bool:
+    _, sep, digest = ref.partition(sha256_prefix)
+    return bool(sep and sha256_digest_re.fullmatch(digest))
+
+
+def logical_dockerfile_lines(text: str) -> list[str]:
+    logical: list[str] = []
+    pending = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not pending and (not stripped or stripped.startswith("#")):
+            continue
+        if pending and stripped.startswith("#"):
+            continue
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        logical.append((pending + stripped).strip())
+        pending = ""
+    if pending.strip():
+        logical.append(pending.strip())
+    return logical
+
+
+def dockerfile_unpinned_refs(path: Path) -> tuple[str, ...]:
+    """Return unpinned external image refs from `FROM` and `COPY --from=` lines."""
+    stages: set[str] = set()
+    unpinned: list[str] = []
+    for line in logical_dockerfile_lines(path.read_text(encoding="utf-8")):
+        tokens = line.split()
+        if not tokens:
+            continue
+        match tokens[0].upper():
+            case "FROM":
+                args = [tok for tok in tokens[1:] if not tok.startswith("--")]
+                if not args:
+                    continue
+                ref = args[0]
+                if (
+                    ref.lower() != "scratch"
+                    and ref.lower() not in stages
+                    and not is_digest_pinned_ref(ref)
+                ):
+                    unpinned.append(ref)
+                if len(args) >= dockerfile_as_min_tokens and args[1].upper() == "AS":
+                    stages.add(args[2].lower())
+            case "COPY":
+                for tok in tokens[1:]:
+                    if not tok.startswith("--"):
+                        break
+                    if not tok.lower().startswith(copy_from_flag_prefix):
+                        continue
+                    source = tok[len(copy_from_flag_prefix) :]
+                    if (
+                        source
+                        and not source.isdigit()
+                        and source.lower() not in stages
+                        and not is_digest_pinned_ref(source)
+                    ):
+                        unpinned.append(source)
+            case _:
+                pass
+    return tuple(unpinned)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,11 +150,13 @@ class image:
 
     @property
     def is_pinned(self) -> bool:
-        """True if image uses an immutable `@sha256:<64-hex>` digest or raw Dockerfile."""
-        if self.base is None:
-            return True
-        _, sep, digest = self.base.partition(sha256_prefix)
-        return bool(sep and sha256_digest_re.fullmatch(digest))
+        """True if every external image ref uses an immutable `@sha256:<64-hex>` digest."""
+        if self.base is not None:
+            return is_digest_pinned_ref(self.base)
+        assert self.dockerfile is not None
+        if not self.dockerfile.is_file():
+            return False
+        return not dockerfile_unpinned_refs(self.dockerfile)
 
 
 class container(BaseModel):

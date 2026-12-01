@@ -5,6 +5,7 @@ from pathlib import Path
 from ria.fs import write_executable
 
 name_re = re.compile(r"[a-z][a-z0-9_-]*")
+default_base_image = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 
 ria_gitignore_entries = (
     "job/",
@@ -108,7 +109,7 @@ class {pkg}(task):
 
     @override
     def build(self) -> harbor:
-        box = container(image=image.from_base("python:3.12-slim"))
+        box = container(image=image.from_base("{default_base_image}"))
         return harbor(
             agent=stage(container=box, timeout_sec=600),
             verifier=stage(container=box, timeout_sec=120),

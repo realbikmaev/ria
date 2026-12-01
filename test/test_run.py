@@ -131,15 +131,19 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     ) -> subprocess.CompletedProcess[str]:
         _ = check
         if env is not None:
+            seen_env.clear()
             seen_env.update(env)
         return subprocess.CompletedProcess(cmd, 0)
 
     _ = (project / ".env").write_text(
-        "LD_PRELOAD=/tmp/evil.so\nPYTHONPATH=/tmp/evil\nCUSTOM_TOKEN=abc\n",
+        "LD_PRELOAD=/tmp/evil.so\nPYTHONPATH=/tmp/evil\nCUSTOM_TOKEN=abc\nEXPERIENTIAL_LABS_TOKEN=xpl-secret\n",
         encoding="utf-8",
     )
     monkeypatch.delenv("LD_PRELOAD", raising=False)
     monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-super-secret")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-super-secret")
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
@@ -147,7 +151,90 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     assert res.returncode == 0
     assert "LD_PRELOAD" not in seen_env
     assert "PYTHONPATH" not in seen_env
-    assert seen_env.get("CUSTOM_TOKEN") == "abc"
+    assert "AWS_SECRET_ACCESS_KEY" not in seen_env
+    assert "MODAL_TOKEN_SECRET" not in seen_env
+    assert "CUSTOM_TOKEN" not in seen_env
+
+    ds_res = run_task(task_dir, agent="deepseek")
+    assert ds_res.returncode == 0
+    assert seen_env.get("OPENAI_API_KEY") == "xpl-secret"
+    assert "EXPERIENTIAL_LABS_TOKEN" not in seen_env
+    assert "AWS_SECRET_ACCESS_KEY" not in seen_env
+
+
+def test_compose_env_interpolation_blocks_unapproved_host_vars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    _ = (project / ".env").write_text(
+        "EXPERIENTIAL_LABS_TOKEN=xpl-secret\nHF_TOKEN=hf-secret\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
+    task_dir = write_fake_task(project, "nvfp4")
+    compose_path = task_dir / "environment" / "docker-compose.yaml"
+    compose_path.parent.mkdir(parents=True, exist_ok=True)
+
+    _ = compose_path.write_text(
+        """services:
+  sidecar:
+    image: "vllm/vllm-openai@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    environment:
+      LEAKED: "${OPENAI_API_KEY}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unapproved host env var.*OPENAI_API_KEY"):
+        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+
+    _ = compose_path.write_text(
+        """services:
+  sidecar:
+    image: "vllm/vllm-openai@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    environment:
+      LEAKED: "$HOME"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unapproved host env var.*HOME"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+    _ = compose_path.write_text(
+        """services:
+  sidecar:
+    image: "vllm/vllm-openai@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    environment:
+      LITERAL: "$$HOME"
+""",
+        encoding="utf-8",
+    )
+    ok_escaped = run_task(task_dir, agent="oracle", dry_run=True)
+    assert ok_escaped.returncode == 0
+
+    ria_toml = project / "ria.toml"
+    _ = ria_toml.write_text(
+        """[env]
+HF_TOKEN = "${HF_TOKEN}"
+
+"""
+        + ria_toml.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    _ = compose_path.write_text(
+        """services:
+  sidecar:
+    image: "vllm/vllm-openai@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    environment:
+      HF_TOKEN: "${HF_TOKEN}"
+""",
+        encoding="utf-8",
+    )
+    ok_declared = run_task(task_dir, agent="oracle", dry_run=True)
+    assert ok_declared.returncode == 0
+    assert ok_declared.env_keys == ("HF_TOKEN",)
 
 
 def test_read_task_id_rejects_traversal_and_unsafe_characters(tmp_path: Path) -> None:

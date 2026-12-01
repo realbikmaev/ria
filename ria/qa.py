@@ -2,7 +2,7 @@ import os
 import shlex
 import shutil
 import stat
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -22,8 +22,10 @@ from ria.toml import dump_toml
 
 max_task_tree_depth = 32
 max_task_tree_files = 10_000
+max_task_tree_dirs = 2_000
 max_task_tree_bytes = 256 * 1024 * 1024
 min_secret_scan_len = 4
+qa_mirror_rel_dir = PurePosixPath("environment") / "task"
 setup_env_rel_paths = (
     Path("environment") / "ria" / ".env",
     Path("tests") / "ria" / ".env",
@@ -44,8 +46,10 @@ def copy_task_tree_safe(
     dst: Path,
     *,
     skip_env_files: bool = False,
+    skip_dir: Callable[[PurePosixPath], bool] | None = None,
     max_depth: int = max_task_tree_depth,
     max_files: int = max_task_tree_files,
+    max_dirs: int = max_task_tree_dirs,
     max_bytes: int = max_task_tree_bytes,
 ) -> None:
     """Copy a task directory without following symlinks, hardlinks, or special files."""
@@ -58,10 +62,12 @@ def copy_task_tree_safe(
         limits=tree_limits(
             max_depth=max_depth,
             max_files=max_files,
+            max_dirs=max_dirs,
             max_bytes=max_bytes,
         ),
         context="task tree",
         skip_file=is_env_secret_filename if skip_env_files else None,
+        skip_dir=skip_dir,
         preserve_exec=True,
     )
 
@@ -201,13 +207,22 @@ def prepare_clean_qa_destination(src: Path, dst: Path) -> Path:
     return resolved_dst
 
 
-def mirror_task_without_secrets(src: Path, resolved_dst: Path) -> Path:
+def is_qa_mirror_dir(rel: PurePosixPath) -> bool:
+    return rel == qa_mirror_rel_dir
+
+
+def mirror_task_without_secrets(resolved_dst: Path) -> Path:
     snapshot_dir = resolved_dst / "environment" / "task"
     if snapshot_dir.exists():
         shutil.rmtree(snapshot_dir)
-    copy_task_tree_safe(src, snapshot_dir, skip_env_files=True)
+    copy_task_tree_safe(
+        resolved_dst,
+        snapshot_dir,
+        skip_env_files=True,
+        skip_dir=is_qa_mirror_dir,
+    )
     strip_dotenv_copy_directives(snapshot_dir)
-    verify_no_setup_secrets_leaked(src, snapshot_dir)
+    verify_no_setup_secrets_leaked(resolved_dst, snapshot_dir)
     return snapshot_dir
 
 
@@ -289,14 +304,15 @@ def write_qa_instruction(
 def stage_qa_task(task_dir: Path, dst: Path) -> Path:
     """Clone a built Harbor task into `dst` configured for white-box QA auditing."""
     src = task_dir.resolve()
-    prod_toml = load_task_toml(src)
-    task_id = task_id_from_toml(prod_toml, fallback=src.name)
-    workdir = read_workdir(prod_toml)
-    qa_notes = load_qa_notes(src)
-
     resolved_dst = prepare_clean_qa_destination(src, dst)
     copy_task_tree_safe(src, resolved_dst, skip_env_files=False)
-    snapshot_dir = mirror_task_without_secrets(src, resolved_dst)
+
+    prod_toml = load_task_toml(resolved_dst)
+    task_id = task_id_from_toml(prod_toml, fallback=src.name)
+    workdir = read_workdir(prod_toml)
+    qa_notes = load_qa_notes(resolved_dst)
+
+    snapshot_dir = mirror_task_without_secrets(resolved_dst)
     has_verifier_venv = has_verifier_venv_files(snapshot_dir)
 
     append_qa_layers_to_dockerfile(

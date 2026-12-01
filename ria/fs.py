@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import re
@@ -6,7 +7,7 @@ import tomllib
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO, cast
 
 copy_chunk_bytes = 65_536
@@ -20,6 +21,9 @@ max_metadata_file_bytes = 256 * 1024
 safe_open_flags = (
     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 )
+safe_dir_open_flags = (
+    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+)
 task_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -30,7 +34,17 @@ class tree_limits:
     max_depth: int
     max_files: int
     max_bytes: int
-    max_dirs: int | None = None
+    max_dirs: int
+
+
+@dataclass(slots=True)
+class dir_walk_frame:
+    fd: int
+    names: list[str]
+    index: int
+    dst: Path
+    rel_prefix: PurePosixPath
+    depth: int
 
 
 def validate_task_id(task_id: str) -> str:
@@ -42,15 +56,38 @@ def validate_task_id(task_id: str) -> str:
     return cleaned
 
 
+def open_dir_checked(
+    path: str | Path,
+    *,
+    label: str,
+    context: str,
+    dir_fd: int | None = None,
+) -> int:
+    try:
+        return os.open(path, safe_dir_open_flags, dir_fd=dir_fd)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise ValueError(f"symlink refused in {context}: {label}") from err
+        if err.errno == errno.ENOTDIR:
+            raise ValueError(f"not a directory in {context}: {label}") from err
+        raise
+
+
 @contextmanager
 def open_regular_file_checked(
-    path: Path,
+    path: str | Path,
     *,
     max_bytes: int,
     label: str,
     context: str,
+    dir_fd: int | None = None,
 ) -> Generator[tuple[BinaryIO, os.stat_result]]:
-    fd = os.open(path, safe_open_flags)
+    try:
+        fd = os.open(path, safe_open_flags, dir_fd=dir_fd)
+    except OSError as err:
+        if err.errno == errno.ELOOP:
+            raise ValueError(f"symlink refused in {context}: {label}") from err
+        raise
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -87,18 +124,23 @@ def read_regular_text(
 
 
 def copy_regular_file(
-    src: Path,
+    src: str | Path,
     dst: Path,
     *,
     remaining_bytes: int,
     label: str,
     context: str,
     preserve_exec: bool = False,
+    dir_fd: int | None = None,
 ) -> int:
     written = 0
     mode = file_mode
     with open_regular_file_checked(
-        src, max_bytes=remaining_bytes, label=label, context=context
+        src,
+        max_bytes=remaining_bytes,
+        label=label,
+        context=context,
+        dir_fd=dir_fd,
     ) as (reader, st):
         if preserve_exec and (st.st_mode & exec_bit_mask):
             mode = exec_mode
@@ -114,6 +156,109 @@ def copy_regular_file(
     return written
 
 
+def copy_dir_fd_checked(
+    root_fd: int,
+    dst: Path,
+    *,
+    limits: tree_limits,
+    context: str,
+    rel_root: PurePosixPath | None = None,
+    skip_file: Callable[[str], bool] | None = None,
+    skip_dir: Callable[[PurePosixPath], bool] | None = None,
+    preserve_exec: bool = False,
+) -> None:
+    if limits.max_depth < 0:
+        raise ValueError(f"{context} exceeds max_depth ({limits.max_depth})")
+    if limits.max_dirs < 0:
+        raise ValueError(f"{context} exceeds max_dirs ({limits.max_dirs})")
+
+    dst.mkdir(parents=True, exist_ok=True)
+    files_seen = 0
+    dirs_seen = 0
+    bytes_seen = 0
+    stack = [
+        dir_walk_frame(
+            fd=root_fd,
+            names=sorted(os.listdir(root_fd)),
+            index=0,
+            dst=dst,
+            rel_prefix=rel_root if rel_root is not None else PurePosixPath(),
+            depth=0,
+        )
+    ]
+
+    try:
+        while stack:
+            frame = stack[-1]
+            if frame.index >= len(frame.names):
+                finished = stack.pop()
+                if finished.fd != root_fd:
+                    os.close(finished.fd)
+                continue
+
+            name = frame.names[frame.index]
+            frame.index += 1
+            entry_rel = frame.rel_prefix / name
+            rel = entry_rel.as_posix()
+            entry_st = os.stat(name, dir_fd=frame.fd, follow_symlinks=False)
+
+            match stat.S_IFMT(entry_st.st_mode):
+                case stat.S_IFLNK:
+                    raise ValueError(f"symlink refused in {context}: {rel}")
+                case stat.S_IFDIR:
+                    if skip_dir is not None and skip_dir(entry_rel):
+                        continue
+                    next_depth = frame.depth + 1
+                    if next_depth > limits.max_depth:
+                        raise ValueError(
+                            f"{context} exceeds max_depth ({limits.max_depth})"
+                        )
+                    dirs_seen += 1
+                    if dirs_seen > limits.max_dirs:
+                        raise ValueError(
+                            f"{context} exceeds max_dirs ({limits.max_dirs})"
+                        )
+                    child_fd = open_dir_checked(
+                        name, label=rel, context=context, dir_fd=frame.fd
+                    )
+                    next_dst = frame.dst / name
+                    next_dst.mkdir(parents=True, exist_ok=True)
+                    stack.append(
+                        dir_walk_frame(
+                            fd=child_fd,
+                            names=sorted(os.listdir(child_fd)),
+                            index=0,
+                            dst=next_dst,
+                            rel_prefix=entry_rel,
+                            depth=next_depth,
+                        )
+                    )
+                case stat.S_IFREG:
+                    if skip_file is not None and skip_file(name):
+                        continue
+                    files_seen += 1
+                    if files_seen > limits.max_files:
+                        raise ValueError(
+                            f"{context} exceeds max_files ({limits.max_files})"
+                        )
+                    copied = copy_regular_file(
+                        name,
+                        frame.dst / name,
+                        remaining_bytes=limits.max_bytes - bytes_seen,
+                        label=rel,
+                        context=context,
+                        preserve_exec=preserve_exec,
+                        dir_fd=frame.fd,
+                    )
+                    bytes_seen += copied
+                case _:
+                    raise ValueError(f"special file refused in {context}: {rel}")
+    finally:
+        for leftover in stack:
+            if leftover.fd != root_fd:
+                os.close(leftover.fd)
+
+
 def copy_tree_checked(
     src: Path,
     dst: Path,
@@ -122,60 +267,28 @@ def copy_tree_checked(
     context: str,
     label_root: Path | None = None,
     skip_file: Callable[[str], bool] | None = None,
+    skip_dir: Callable[[PurePosixPath], bool] | None = None,
     preserve_exec: bool = False,
 ) -> None:
-    if limits.max_depth < 0:
-        raise ValueError(f"{context} exceeds max_depth ({limits.max_depth})")
-    rel_base = label_root if label_root is not None else src
-    dst.mkdir(parents=True, exist_ok=True)
-    files_seen = 0
-    dirs_seen = 0
-    bytes_seen = 0
-    stack: list[tuple[Path, Path, int]] = [(src, dst, 0)]
-
-    while stack:
-        cur_src, cur_dst, depth = stack.pop()
-        with os.scandir(cur_src) as entries:
-            for entry in entries:
-                entry_path = Path(entry.path)
-                entry_st = os.lstat(entry_path)
-                rel = entry_path.relative_to(rel_base).as_posix()
-                match stat.S_IFMT(entry_st.st_mode):
-                    case stat.S_IFLNK:
-                        raise ValueError(f"symlink refused in {context}: {rel}")
-                    case stat.S_IFDIR:
-                        next_depth = depth + 1
-                        if next_depth > limits.max_depth:
-                            raise ValueError(
-                                f"{context} exceeds max_depth ({limits.max_depth})"
-                            )
-                        dirs_seen += 1
-                        if limits.max_dirs is not None and dirs_seen > limits.max_dirs:
-                            raise ValueError(
-                                f"{context} exceeds max_dirs ({limits.max_dirs})"
-                            )
-                        next_dst = cur_dst / entry.name
-                        next_dst.mkdir(parents=True, exist_ok=True)
-                        stack.append((entry_path, next_dst, next_depth))
-                    case stat.S_IFREG:
-                        if skip_file is not None and skip_file(entry.name):
-                            continue
-                        files_seen += 1
-                        if files_seen > limits.max_files:
-                            raise ValueError(
-                                f"{context} exceeds max_files ({limits.max_files})"
-                            )
-                        copied = copy_regular_file(
-                            entry_path,
-                            cur_dst / entry.name,
-                            remaining_bytes=limits.max_bytes - bytes_seen,
-                            label=rel,
-                            context=context,
-                            preserve_exec=preserve_exec,
-                        )
-                        bytes_seen += copied
-                    case _:
-                        raise ValueError(f"special file refused in {context}: {rel}")
+    rel_root = (
+        PurePosixPath(src.relative_to(label_root).as_posix())
+        if label_root is not None
+        else PurePosixPath()
+    )
+    root_fd = open_dir_checked(src, label=str(src), context=context)
+    try:
+        copy_dir_fd_checked(
+            root_fd,
+            dst,
+            limits=limits,
+            context=context,
+            rel_root=rel_root,
+            skip_file=skip_file,
+            skip_dir=skip_dir,
+            preserve_exec=preserve_exec,
+        )
+    finally:
+        os.close(root_fd)
 
 
 def parse_dotenv(text: str) -> dict[str, str]:
@@ -195,10 +308,6 @@ def parse_dotenv(text: str) -> dict[str, str]:
             value = raw_value
         values[key] = value
     return values
-
-
-def format_dotenv(env: Mapping[str, str]) -> str:
-    return "\n".join(f"{key}={json.dumps(value)}" for key, value in env.items()) + "\n"
 
 
 def write_executable(path: Path, text: str) -> None:

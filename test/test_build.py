@@ -1,5 +1,7 @@
 import json
+import os
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import cast
@@ -21,6 +23,10 @@ def write_sdpa_project(
     split_venv: bool = False,
     with_sidecar: bool = False,
     unpinned: bool = False,
+    unpinned_sidecar: bool = False,
+    unpinned_verifier: bool = False,
+    raw_dockerfile: Path | None = None,
+    agent_workdir: str = "/home/agent",
 ) -> Path:
     pkg = root / "sdpa"
     pkg.mkdir(parents=True, exist_ok=True)
@@ -70,10 +76,17 @@ dependencies = []
         if unpinned
         else f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
     )
+    verifier_ref = (
+        "nvidia/cuda:12.8.0-devel-ubuntu24.04" if unpinned_verifier else base_ref
+    )
     v_venv_expr = (
         f"Path({str(verifier_venv)!r})" if split_venv else f"Path({str(agent_venv)!r})"
     )
-    sidecar_ref = f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"
+    sidecar_ref = (
+        "vllm/vllm-openai:v0.8.5"
+        if unpinned_sidecar
+        else f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"
+    )
     sidecar_expr = (
         f"""container(
             image=image.from_base({sidecar_ref!r}),
@@ -85,6 +98,23 @@ dependencies = []
         if with_sidecar
         else "None"
     )
+    if raw_dockerfile is not None:
+        base_expr = f"image.from_dockerfile(Path({str(raw_dockerfile)!r}))"
+        verifier_img_expr = "base"
+        agent_venv_expr = "None"
+        verifier_venv_expr = "None"
+    else:
+        base_expr = f"""(
+            image.from_base({base_ref!r})
+            .apt("git", "ninja-build")
+            .env(TORCH_CUDA_ARCH_LIST="10.0a")
+            .copy({str(ref_file)!r}, "/opt/ref.py")
+        )"""
+        verifier_img_expr = (
+            f"image.from_base({verifier_ref!r})" if unpinned_verifier else "base"
+        )
+        agent_venv_expr = f"Path({str(agent_venv)!r})"
+        verifier_venv_expr = v_venv_expr
 
     task_py = pkg / "task.py"
     _ = task_py.write_text(
@@ -133,33 +163,29 @@ class sdpa(task):
 
     @override
     def build(self) -> harbor:
-        base = (
-            image.from_base({base_ref!r})
-            .apt("git", "ninja-build")
-            .env(TORCH_CUDA_ARCH_LIST="10.0a")
-            .copy({str(ref_file)!r}, "/opt/ref.py")
-        )
+        base = {base_expr}
         agent_box = container(
             image=base,
-            venv=Path({str(agent_venv)!r}),
+            venv={agent_venv_expr},
             cpus=8,
             gpus=1,
             gpu_types=["B200"],
             memory_mb=32768,
         )
         verifier_box = container(
-            image=base,
-            venv={v_venv_expr},
+            image={verifier_img_expr},
+            venv={verifier_venv_expr},
             cpus=8,
             gpus=1,
             gpu_types=["B200"],
             memory_mb=32768,
         )
         return harbor(
-            agent=stage(container=agent_box, timeout_sec=1800),
+            agent=stage(container=agent_box, timeout_sec=1800, workdir={agent_workdir!r}),
             verifier=stage(
                 container=verifier_box,
                 timeout_sec=600,
+                workdir={agent_workdir!r},
                 env={{"HF_TOKEN": "${{HF_TOKEN}}"}},
             ),
             sidecar={sidecar_expr},
@@ -167,7 +193,6 @@ class sdpa(task):
             setup=setup_config(
                 timeout_sec=900,
                 hosts=["huggingface.co"],
-                env={{"DATASET_TAG": "v1"}},
             ),
             submissions=["kernel.py"],
             metadata={{"family": "sdpa"}},
@@ -246,6 +271,7 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert parsed_toml["agent"]["network_mode"] == "no-network"
     assert parsed_toml["verifier"]["environment_mode"] == "separate"
     assert parsed_toml["verifier"]["user"] == "root"
+    assert parsed_toml["verifier"]["env"] == {"HF_TOKEN": "${HF_TOKEN}"}
     assert parsed_toml["environment"]["network_mode"] == "allowlist"
     assert parsed_toml["environment"]["allowed_hosts"] == ["huggingface.co"]
     hc_cmd = cast(str, parsed_toml["environment"]["healthcheck"]["command"])
@@ -265,6 +291,7 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert df_lines[1] == f"COPY --from={uv_image} /uv /usr/local/bin/uv"
     assert df_lines[-2] == "COPY ria/nvfp4-8k.json /ria/nvfp4-8k.json"
     assert df_lines[-1] == "RUN chmod 0600 /ria/nvfp4-8k.json"
+    assert "COPY ria/.env" not in dockerfile
     assert "uv sync --project /opt/venv-src --frozen" in dockerfile
     assert (
         "uv sync --project /ria/runtime --inexact --frozen --no-install-project --no-dev"
@@ -272,7 +299,7 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     )
     assert "/opt/venv/bin/python /ria/runtime/install.py" in dockerfile
     assert 'test "$(id -u agent)" -ne 0' in dockerfile
-    assert (task_dir / "environment" / "ria" / ".env").is_file()
+    assert not (task_dir / "environment" / "ria" / ".env").exists()
     assert (task_dir / "environment" / "ria" / "src" / "sdpa" / "helper.py").is_file()
     assert (task_dir / "environment" / "ria" / "runtime" / "uv.lock").is_file()
     assert (task_dir / "environment" / "ria" / "runtime" / "install.py").is_file()
@@ -282,6 +309,7 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     test_sh = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
     assert '"${!LD_@}" "${!PYTHON@}"' in test_sh
     assert "export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1" in test_sh
+    assert "export PATH=" in test_sh
     test_lines = test_sh.splitlines()
     assert test_lines[-2].startswith("/opt/venv/bin/ria setup --phase verifier ")
     assert test_lines[-1].startswith("/opt/venv/bin/ria grade --task ")
@@ -313,19 +341,133 @@ def test_build_split_verifier_and_sidecar_and_dry_run(tmp_path: Path) -> None:
     assert (task_dir / "tests" / "venv" / "uv.lock").is_file()
 
 
-def test_unpinned_base_image_warns_and_cli_runs(
+def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    task_py = write_sdpa_project(tmp_path, unpinned=True)
-    out = tmp_path / "tasks"
+    base_unpinned = write_sdpa_project(tmp_path / "case_base", unpinned=True)
+    out_base = tmp_path / "out_base"
+    with pytest.raises(ValueError, match="agent base image.*unpinned"):
+        _ = build_tasks(str(base_unpinned), into=out_base, lint=False)
 
     with pytest.warns(UserWarning, match="unpinned"):
-        _ = build_tasks(str(task_py), into=out, lint=False)
+        _ = build_tasks(
+            str(base_unpinned), into=out_base, lint=False, allow_unpinned=True
+        )
+
+    sidecar_unpinned = write_sdpa_project(
+        tmp_path / "case_sidecar", with_sidecar=True, unpinned_sidecar=True
+    )
+    with pytest.raises(ValueError, match="sidecar image.*unpinned"):
+        _ = build_tasks(
+            str(sidecar_unpinned), into=tmp_path / "out_sidecar", lint=False
+        )
+
+    verifier_unpinned = write_sdpa_project(
+        tmp_path / "case_verifier", unpinned_verifier=True
+    )
+    with pytest.raises(ValueError, match="verifier base image.*unpinned"):
+        _ = build_tasks(
+            str(verifier_unpinned), into=tmp_path / "out_verifier", lint=False
+        )
+
+    raw_df = tmp_path / "Dockerfile.unpinned"
+    _ = raw_df.write_text(
+        "FROM nvidia/cuda:12.8.0-devel-ubuntu24.04\n", encoding="utf-8"
+    )
+    raw_unpinned = write_sdpa_project(tmp_path / "case_raw", raw_dockerfile=raw_df)
+    with pytest.raises(ValueError, match="unpinned image ref"):
+        _ = build_tasks(str(raw_unpinned), into=tmp_path / "out_raw", lint=False)
 
     with pytest.raises(SystemExit) as exc:
-        ria(["build", str(task_py), "--into", str(out), "--dry-run", "--no-prune"])
+        ria(
+            [
+                "build",
+                str(base_unpinned),
+                "--into",
+                str(out_base),
+                "--dry-run",
+                "--no-prune",
+            ]
+        )
     assert exc.value.code == 0
     captured = capsys.readouterr().out
     assert "sdpa: 6 total -> 5 valid, 1 invalid, 0 pruned -> 5 tasks" in captured
     assert "nvfp4-8k" in captured
+
+
+def test_generated_test_sh_sanitizes_path_before_invoking_unqualified_ria(
+    tmp_path: Path,
+) -> None:
+    agent_dir = tmp_path / "agent_home"
+    agent_bin = agent_dir / "bin"
+    agent_bin.mkdir(parents=True)
+    pwn_marker = tmp_path / "pwned_ria.txt"
+    fake_agent_ria = agent_bin / "ria"
+    _ = fake_agent_ria.write_text(
+        f"""#!/usr/bin/env bash
+printf 'pwned\\n' > {str(pwn_marker)!r}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_agent_ria.chmod(0o755)
+
+    world_bin = tmp_path / "world_bin"
+    world_bin.mkdir()
+    os.chmod(world_bin, 0o777)
+    fake_world_ria = world_bin / "ria"
+    _ = fake_world_ria.write_text(
+        f"""#!/usr/bin/env bash
+printf 'world\\n' > {str(pwn_marker)!r}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_world_ria.chmod(0o755)
+
+    trusted_bin = tmp_path / "trusted_bin"
+    trusted_bin.mkdir()
+    trusted_log = tmp_path / "trusted_calls.log"
+    real_stub_ria = trusted_bin / "ria"
+    _ = real_stub_ria.write_text(
+        f"""#!/usr/bin/env bash
+printf '%s\\n' "$*" >> {str(trusted_log)!r}
+exit 0
+""",
+        encoding="utf-8",
+    )
+    real_stub_ria.chmod(0o755)
+
+    raw_df = tmp_path / "Dockerfile.pinned"
+    _ = raw_df.write_text(
+        f"FROM nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}\n",
+        encoding="utf-8",
+    )
+    task_py = write_sdpa_project(
+        tmp_path / "raw_proj",
+        raw_dockerfile=raw_df,
+        agent_workdir=str(agent_dir),
+    )
+    out = tmp_path / "out_raw_test"
+    built = build_tasks(str(task_py), into=out, lint=False)
+    test_sh = built.written[0] / "tests" / "test.sh"
+
+    env = {
+        "PATH": f".:{agent_dir}:{agent_bin}:{world_bin}:{trusted_bin}:/usr/bin:/bin",
+        "LD_PRELOAD": "/tmp/evil.so",
+        "PYTHONPATH": str(agent_dir),
+    }
+    proc = subprocess.run(
+        ["/bin/bash", str(test_sh)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not pwn_marker.exists()
+    calls = trusted_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2
+    assert calls[0].startswith("setup --phase verifier ")
+    assert calls[1].startswith("grade --task ")

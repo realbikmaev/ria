@@ -118,12 +118,11 @@ def validate_agent_user(user: str | int) -> str | int:
 
 
 class setup_config(BaseModel):
-    """Root-phase setup timeout, allowlisted hosts, and private env."""
+    """Root-phase setup timeout and allowlisted hosts."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
     timeout_sec: float = default_stage_timeout_sec
-    env: dict[str, str] = Field(default_factory=dict)
     hosts: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")

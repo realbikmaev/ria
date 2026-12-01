@@ -16,8 +16,8 @@ from typing import cast
 
 from pydantic import BaseModel
 
-from ria.container import container, image
-from ria.fs import exec_mode, format_dotenv, write_executable
+from ria.container import container, dockerfile_unpinned_refs, image
+from ria.fs import exec_mode, write_executable
 from ria.generator import generator
 from ria.harbor import harbor, submission
 from ria.task import task
@@ -329,12 +329,30 @@ def copy_venv_files(venv_dir: Path, dst_dir: Path) -> None:
     _ = shutil.copy2(uv_lock, dst_dir / "uv.lock")
 
 
-def warn_if_image_unpinned(img: image, *, label: str) -> None:
-    if not img.is_pinned:
-        warnings.warn(
-            f"{label} {img.base!r} is unpinned; pin an @sha256:<digest>",
-            stacklevel=4,
-        )
+def ensure_image_pinned(
+    img: image, *, label: str, allow_unpinned: bool = False
+) -> None:
+    if img.base is not None:
+        if img.is_pinned:
+            return
+        msg = f"{label} {img.base!r} is unpinned; pin an @sha256:<digest>"
+        if allow_unpinned:
+            warnings.warn(msg, stacklevel=4)
+            return
+        raise ValueError(f"{msg} or pass --allow-unpinned")
+
+    assert img.dockerfile is not None
+    if not img.dockerfile.is_file():
+        raise FileNotFoundError(f"Dockerfile not found: {img.dockerfile}")
+    unpinned = dockerfile_unpinned_refs(img.dockerfile)
+    if not unpinned:
+        return
+    refs = ", ".join(repr(ref) for ref in unpinned)
+    msg = f"{label} {img.dockerfile} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+    if allow_unpinned:
+        warnings.warn(msg, stacklevel=4)
+        return
+    raise ValueError(f"{msg} or pass --allow-unpinned")
 
 
 def render_venv_sync_run(
@@ -372,13 +390,10 @@ def stage_ria_bundle(
     task_id: str,
     config_json: str,
     source: task_source,
-    setup_env: Mapping[str, str],
 ) -> None:
     ria_dir = context_dir / "ria"
     copy_ria_runtime(ria_dir / "runtime")
     copy_task_source(source, ria_src_dir=ria_dir / "src")
-    if setup_env:
-        _ = (ria_dir / ".env").write_text(format_dotenv(setup_env), encoding="utf-8")
     _ = (ria_dir / f"{task_id}.json").write_text(config_json, encoding="utf-8")
 
 
@@ -450,24 +465,22 @@ def prepare_context_and_dockerfile(
     source: task_source,
     user: str | int,
     workdir: str,
-    setup_env: Mapping[str, str],
     include_tests: bool,
+    label: str = "base image",
+    allow_unpinned: bool = False,
 ) -> None:
     context_dir.mkdir(parents=True, exist_ok=True)
+    ensure_image_pinned(box.image, label=label, allow_unpinned=allow_unpinned)
     if box.image.dockerfile is not None:
-        if not box.image.dockerfile.is_file():
-            raise FileNotFoundError(f"Dockerfile not found: {box.image.dockerfile}")
         _ = shutil.copy2(box.image.dockerfile, context_dir / "Dockerfile")
         return
 
     assert box.image.base is not None
-    warn_if_image_unpinned(box.image, label="base image")
     stage_ria_bundle(
         context_dir,
         task_id=task_id,
         config_json=config_json,
         source=source,
-        setup_env=setup_env,
     )
 
     lines = [
@@ -481,11 +494,9 @@ def prepare_context_and_dockerfile(
     ]
     if include_tests:
         lines.extend(["COPY test.sh /tests/test.sh", "RUN chmod 0700 /tests/test.sh"])
-    lines.append("COPY ria/src/ /ria/src/")
-    if setup_env:
-        lines.append("COPY ria/.env /ria/.env")
     lines.extend(
         [
+            "COPY ria/src/ /ria/src/",
             "RUN chmod -R 0700 /ria",
             f"COPY ria/{task_id}.json /ria/{task_id}.json",
             f"RUN chmod 0600 /ria/{task_id}.json",
@@ -496,10 +507,12 @@ def prepare_context_and_dockerfile(
     )
 
 
-def render_compose(sidecar: container) -> str:
+def render_compose(sidecar: container, *, allow_unpinned: bool = False) -> str:
     if sidecar.image.base is None:
         raise ValueError("sidecar container requires image.from_base(...)")
-    warn_if_image_unpinned(sidecar.image, label="sidecar image")
+    ensure_image_pinned(
+        sidecar.image, label="sidecar image", allow_unpinned=allow_unpinned
+    )
     service: dict[str, object] = {"image": sidecar.image.base}
     if sidecar.env:
         service["environment"] = dict(sidecar.env)
@@ -614,14 +627,63 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
 
 
 def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
+    assert spec.agent.workdir is not None
+    assert spec.verifier.workdir is not None
     quoted = shlex.quote(task_spec)
     verifier_ria = ria_bin_path(spec.verifier.container)
+    agent_workdir = shlex.quote(spec.agent.workdir)
+    verifier_workdir = shlex.quote(
+        spec.verifier.workdir if spec.verifier.workdir != "/" else spec.agent.workdir
+    )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 for var in "${{!LD_@}}" "${{!PYTHON@}}" BASH_ENV ENV CDPATH IFS TMPDIR TEMP TMP; do
   unset "$var"
 done
 export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1
+ria_blocked_agent={agent_workdir}
+ria_blocked_verifier={verifier_workdir}
+ria_blocked_agent_real="$(cd -P -- "$ria_blocked_agent" 2>/dev/null && pwd -P || printf '%s' "$ria_blocked_agent")"
+ria_blocked_verifier_real="$(cd -P -- "$ria_blocked_verifier" 2>/dev/null && pwd -P || printf '%s' "$ria_blocked_verifier")"
+ria_stat=""
+if [[ -x /usr/bin/stat ]]; then
+  ria_stat=/usr/bin/stat
+elif [[ -x /bin/stat ]]; then
+  ria_stat=/bin/stat
+fi
+ria_stat_fmt="-c"
+ria_stat_spec="%u %a"
+if [[ -n "$ria_stat" ]] && ! "$ria_stat" -c "%u %a" / >/dev/null 2>&1; then
+  ria_stat_fmt="-f"
+  ria_stat_spec="%u %Lp"
+fi
+ria_clean_path=""
+while IFS= read -r -d ':' ria_dir; do
+  [[ "$ria_dir" == /* ]] || continue
+  [[ "$ria_dir" == "$ria_blocked_agent" || "$ria_dir" == "$ria_blocked_agent/"* ]] && continue
+  [[ "$ria_dir" == "$ria_blocked_verifier" || "$ria_dir" == "$ria_blocked_verifier/"* ]] && continue
+  ria_resolved="$(cd -P -- "$ria_dir" 2>/dev/null && pwd -P)" || continue
+  [[ "$ria_resolved" == "$ria_blocked_agent" || "$ria_resolved" == "$ria_blocked_agent/"* ]] && continue
+  [[ "$ria_resolved" == "$ria_blocked_agent_real" || "$ria_resolved" == "$ria_blocked_agent_real/"* ]] && continue
+  [[ "$ria_resolved" == "$ria_blocked_verifier" || "$ria_resolved" == "$ria_blocked_verifier/"* ]] && continue
+  [[ "$ria_resolved" == "$ria_blocked_verifier_real" || "$ria_resolved" == "$ria_blocked_verifier_real/"* ]] && continue
+  if [[ -n "$ria_stat" ]]; then
+    ria_meta="$("$ria_stat" "$ria_stat_fmt" "$ria_stat_spec" "$ria_resolved" 2>/dev/null)" || continue
+    ria_uid="${{ria_meta%% *}}"
+    ria_perm="${{ria_meta##* }}"
+    (( (8#${{ria_perm}} & 2) == 0 )) || continue
+    if (( EUID == 0 )) && [[ "$ria_uid" != "0" ]]; then
+      continue
+    fi
+  else
+    case "$ria_resolved" in
+      /opt/venv/bin|/opt/ria/bin|/usr/local/sbin|/usr/local/bin|/usr/sbin|/usr/bin|/sbin|/bin) ;;
+      *) continue ;;
+    esac
+  fi
+  ria_clean_path="${{ria_clean_path:+${{ria_clean_path}}:}}${{ria_resolved}}"
+done <<< "${{PATH:-}}:"
+export PATH="${{ria_clean_path:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}"
 {verifier_ria} setup --phase verifier --task {quoted} --config /ria/{item.id}.json
 {verifier_ria} grade --task {quoted} --config /ria/{item.id}.json
 """
@@ -663,6 +725,7 @@ def build_task(
     with_hints: bool = False,
     overrides: Mapping[str, object] | None = None,
     seed: int | None = None,
+    allow_unpinned: bool = False,
 ) -> Path:
     """Emit a single vanilla Harbor `tasks/<id>/` directory."""
     spec = (
@@ -696,13 +759,15 @@ def build_task(
         source=source,
         user=spec.agent.user,
         workdir=spec.agent.workdir,
-        setup_env=spec.setup.env,
         include_tests=False,
+        label="agent base image",
+        allow_unpinned=allow_unpinned,
     )
     write_optional_qa_notes(task_dir, item)
     if spec.sidecar is not None:
         _ = (env_dir / "docker-compose.yaml").write_text(
-            render_compose(spec.sidecar), encoding="utf-8"
+            render_compose(spec.sidecar, allow_unpinned=allow_unpinned),
+            encoding="utf-8",
         )
     copy_optional_solve_script(task_dir, spec.solve)
 
@@ -720,8 +785,9 @@ def build_task(
             source=source,
             user=spec.verifier.user,
             workdir=spec.verifier.workdir,
-            setup_env=spec.setup.env,
             include_tests=True,
+            label="verifier base image",
+            allow_unpinned=allow_unpinned,
         )
     return task_dir
 
@@ -745,6 +811,7 @@ def build_tasks(
     with_hints: bool = False,
     prune: bool = True,
     lint: bool = True,
+    allow_unpinned: bool = False,
     overrides: Sequence[str] = (),
 ) -> build_result:
     """Resolve a task template, enumerate tasks, emit Harbor dirs, and lint."""
@@ -761,6 +828,7 @@ def build_tasks(
             into=out_dir,
             with_hints=with_hints,
             overrides=harbor_overrides,
+            allow_unpinned=allow_unpinned,
         )
         for item in gen.tasks
     ]

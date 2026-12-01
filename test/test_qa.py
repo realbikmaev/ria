@@ -7,21 +7,20 @@ import pytest
 
 from ria import build_tasks, init_project, run_task, stage_qa_task
 from ria.codegen import run_harbor_lint
+from ria.init import default_base_image
+from ria.qa import copy_task_tree_safe
 
 
 def test_stage_qa_task_copies_full_task_strips_secrets_and_lints_clean(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("RIA_TEST_HF_TOKEN", "hf_super_secret_token")
     project = init_project("sdpa", into=tmp_path)
     task_py = project / "sdpa" / "task.py"
     _ = task_py.write_text(
-        """import os
-from pathlib import Path
+        f"""from pathlib import Path
 from typing import override
 
-from ria import axis, container, harbor, image, phase, setup_config, stage, task
+from ria import axis, container, harbor, image, phase, stage, task
 
 
 class dtype(axis):
@@ -33,7 +32,7 @@ class sdpa(task):
 
     @override
     def instruction(self) -> str:
-        return f"Write `/home/agent/answer.txt` containing `{self.dtype}`."
+        return f"Write `/home/agent/answer.txt` containing `{{self.dtype}}`."
 
     @override
     def qa(self) -> str:
@@ -41,12 +40,10 @@ class sdpa(task):
 
     @override
     def build(self) -> harbor:
-        box = container(image=image.from_base("python:3.12-slim"))
-        token = os.environ.get("RIA_TEST_HF_TOKEN", "")
+        box = container(image=image.from_base({default_base_image!r}))
         return harbor(
             agent=stage(container=box, timeout_sec=600),
             verifier=stage(container=box, timeout_sec=120),
-            setup=setup_config(env={"HF_TOKEN": token}),
             solve=Path(__file__).resolve().parent / "solve.sh",
             submissions=["answer.txt"],
         )
@@ -69,8 +66,17 @@ class sdpa(task):
     prod_tasks = project / "tasks"
     built = build_tasks(str(task_py), into=prod_tasks, lint=True)
     prod_dir = built.written[0]
-    assert (prod_dir / "environment" / "ria" / ".env").is_file()
+    assert not (prod_dir / "environment" / "ria" / ".env").exists()
     assert (prod_dir / "environment" / "ria" / "qa_notes.txt").is_file()
+
+    _ = (prod_dir / "environment" / "ria" / ".env").write_text(
+        'HF_TOKEN="hf_super_secret_token"\n', encoding="utf-8"
+    )
+    prod_df_path = prod_dir / "environment" / "Dockerfile"
+    _ = prod_df_path.write_text(
+        prod_df_path.read_text(encoding="utf-8") + "COPY ria/.env /ria/.env\n",
+        encoding="utf-8",
+    )
 
     prod_instruction_before = (prod_dir / "instruction.md").read_text(encoding="utf-8")
     prod_toml_before = (prod_dir / "task.toml").read_text(encoding="utf-8")
@@ -205,6 +211,16 @@ task_id = "{victim}"
     )
     with pytest.raises(ValueError, match="QA snapshot leaks setup secret 'HF_TOKEN'"):
         _ = stage_qa_task(leak_task, tmp_path / "staged-leak")
+
+
+def test_copy_task_tree_safe_enforces_max_dirs_cap(tmp_path: Path) -> None:
+    wide_task = tmp_path / "wide-task"
+    wide_task.mkdir()
+    for idx in range(12):
+        (wide_task / f"empty_{idx:02d}").mkdir()
+
+    with pytest.raises(ValueError, match="exceeds max_dirs"):
+        copy_task_tree_safe(wide_task, tmp_path / "staged-wide", max_dirs=10)
 
 
 def test_stage_qa_task_builds_verifier_venv_when_present(tmp_path: Path) -> None:
