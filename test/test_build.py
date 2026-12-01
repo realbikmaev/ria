@@ -376,8 +376,15 @@ def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
         "FROM nvidia/cuda:12.8.0-devel-ubuntu24.04\n", encoding="utf-8"
     )
     raw_unpinned = write_sdpa_project(tmp_path / "case_raw", raw_dockerfile=raw_df)
-    with pytest.raises(ValueError, match="unpinned image ref"):
+    with pytest.raises(ValueError, match="allow-raw-dockerfile"):
         _ = build_tasks(str(raw_unpinned), into=tmp_path / "out_raw", lint=False)
+    with pytest.raises(ValueError, match="unpinned image ref"):
+        _ = build_tasks(
+            str(raw_unpinned),
+            into=tmp_path / "out_raw",
+            lint=False,
+            allow_raw_dockerfile=True,
+        )
 
     with pytest.raises(SystemExit) as exc:
         ria(
@@ -450,7 +457,7 @@ exit 0
         agent_workdir=str(agent_dir),
     )
     out = tmp_path / "out_raw_test"
-    built = build_tasks(str(task_py), into=out, lint=False)
+    built = build_tasks(str(task_py), into=out, lint=False, allow_raw_dockerfile=True)
     test_sh = built.written[0] / "tests" / "test.sh"
 
     env = {

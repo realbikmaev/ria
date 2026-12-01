@@ -16,6 +16,7 @@ from ria.fs import (
     copy_dir_fd_checked,
     copy_regular_file,
     file_mode,
+    group_other_mask,
     open_dir_checked,
     private_dir_mode,
     private_file_mode,
@@ -385,6 +386,54 @@ def sanitize_utf8_text(text: str) -> str:
     )
 
 
+def assert_private_root_owned(path: Path, *, expect_dir: bool, label: str) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"{label} cannot be a symlink: {path}")
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise RuntimeError(f"{label} cannot traverse symlink component: {parent}")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as err:
+        raise RuntimeError(f"{label} not found: {path}") from err
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"{label} must be a directory: {path}")
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(f"{label} must be a regular file: {path}")
+    if st.st_uid != 0:
+        raise RuntimeError(f"{label} must be owned by root: {path}")
+    if st.st_mode & group_other_mask:
+        raise RuntimeError(
+            f"{label} must not be group/world accessible (got {oct(stat.S_IMODE(st.st_mode))}): {path}"
+        )
+
+
+def assert_ria_runtime_custody(config_path: Path, task_spec: str) -> None:
+    if os.geteuid() != 0:
+        return
+    assert_private_root_owned(config_path, expect_dir=False, label="task config")
+    checked_roots: list[Path] = []
+    if (
+        default_marker_dir.exists()
+        or default_marker_dir.is_symlink()
+        or config_path.is_relative_to(default_marker_dir)
+    ):
+        checked_roots.append(default_marker_dir)
+    if config_path.parent.name == "ria" and config_path.parent not in checked_roots:
+        checked_roots.append(config_path.parent)
+    for ria_root in checked_roots:
+        assert_private_root_owned(ria_root, expect_dir=True, label="ria runtime dir")
+        ria_src = ria_root / "src"
+        if ria_src.exists() or ria_src.is_symlink():
+            assert_private_root_owned(ria_src, expect_dir=True, label="ria src dir")
+    raw_task_path, sep, _ = task_spec.rpartition(":")
+    task_file = Path(raw_task_path if sep else task_spec)
+    for ria_root in checked_roots:
+        if task_file.is_relative_to(ria_root):
+            assert_private_root_owned(task_file, expect_dir=False, label="task source")
+            break
+
+
 def load_task_and_spec(task_spec: str, config_path: Path) -> tuple[task, harbor]:
     task_cls = resolve_task_class(task_spec)
     item, overrides = task_cls.load_config_with_overrides(config_path)
@@ -403,9 +452,12 @@ def run_setup(
 ) -> bool:
     """Run idempotent phase setup; returns True if executed, False if already done."""
     marker = marker_path if marker_path is not None else default_marker_for(run_phase)
+    if marker.is_symlink():
+        raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
     if marker.exists():
         return False
 
+    assert_ria_runtime_custody(config_path, task_spec)
     item, spec = load_task_and_spec(task_spec, config_path)
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
@@ -413,6 +465,13 @@ def run_setup(
 
     match run_phase:
         case phase.agent:
+            if os.geteuid() != 0 and os.getegid() == 0:
+                raise RuntimeError("agent setup cannot run with gid 0")
+            try:
+                _ = resolve_non_root_uid_gid(spec.agent.user)
+            except KeyError:
+                if os.geteuid() == 0:
+                    raise
             workdir = Path(spec.agent.workdir)
             assert_safe_agent_workdir(workdir)
             workdir.mkdir(parents=True, exist_ok=True)
@@ -485,6 +544,7 @@ def run_grade(
     prev_cwd = Path.cwd()
     os.chdir("/")
     try:
+        assert_ria_runtime_custody(config_path, task_spec)
         item, spec = load_task_and_spec(task_spec, config_path)
         assert spec.agent.workdir is not None
         assert spec.verifier.workdir is not None
