@@ -5,10 +5,17 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-sha256_digest_re = re.compile(r"^[0-9a-f]{64}$")
+sha256_prefix = "@sha256:"
+sha256_digest_re = re.compile(r"[0-9a-f]{64}")
+min_port = 1
+max_port = 65_535
 
 
-@dataclass(frozen=True)
+def is_clean_token(value: str) -> bool:
+    return bool(value.strip()) and not any(ch.isspace() for ch in value)
+
+
+@dataclass(frozen=True, slots=True)
 class image_step:
     """Single immutable Dockerfile layer operation."""
 
@@ -16,7 +23,7 @@ class image_step:
     args: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class image:
     """Immutable Dockerfile DSL or raw Dockerfile reference."""
 
@@ -29,9 +36,7 @@ class image:
             raise ValueError("image requires exactly one of 'base' or 'dockerfile'")
         if self.dockerfile is not None and self.steps:
             raise ValueError("cannot layer steps onto image.from_dockerfile()")
-        if self.base is not None and (
-            not self.base.strip() or any(ch.isspace() for ch in self.base)
-        ):
+        if self.base is not None and not is_clean_token(self.base):
             raise ValueError(f"invalid base image ref: {self.base!r}")
 
     @classmethod
@@ -43,37 +48,32 @@ class image:
         return cls(dockerfile=Path(path))
 
     def append_steps(self, *new_steps: image_step) -> Self:
-        if self.dockerfile is not None:
-            raise ValueError("cannot layer steps onto image.from_dockerfile()")
         return replace(self, steps=(*self.steps, *new_steps))
 
     def apt(self, *packages: str) -> Self:
         if not packages:
             raise ValueError("image.apt() requires at least one package")
-        cleaned: list[str] = []
         for pkg in packages:
-            if not pkg.strip() or any(ch.isspace() for ch in pkg):
+            if not is_clean_token(pkg):
                 raise ValueError(f"invalid apt package name: {pkg!r}")
-            cleaned.append(pkg)
-        return self.append_steps(image_step(kind="apt", args=tuple(cleaned)))
+        return self.append_steps(image_step(kind="apt", args=packages))
 
     def env(self, **vars: str) -> Self:
         if not vars:
             raise ValueError("image.env() requires at least one variable")
-        new_steps = tuple(
-            image_step(kind="env", args=(key, value)) for key, value in vars.items()
+        return self.append_steps(
+            *(image_step(kind="env", args=(key, value)) for key, value in vars.items())
         )
-        return self.append_steps(*new_steps)
 
     def run(self, *commands: str) -> Self:
         if not commands:
             raise ValueError("image.run() requires at least one command")
-        new_steps: list[image_step] = []
         for cmd in commands:
             if not cmd.strip():
                 raise ValueError("image.run() command must be non-empty")
-            new_steps.append(image_step(kind="run", args=(cmd,)))
-        return self.append_steps(*new_steps)
+        return self.append_steps(
+            *(image_step(kind="run", args=(cmd,)) for cmd in commands)
+        )
 
     def copy(self, src: str | Path, dst: str) -> Self:
         src_str = str(src)
@@ -84,13 +84,10 @@ class image:
     @property
     def is_pinned(self) -> bool:
         """True if image uses an immutable `@sha256:<64-hex>` digest or raw Dockerfile."""
-        if self.dockerfile is not None:
+        if self.base is None:
             return True
-        assert self.base is not None
-        if "@sha256:" not in self.base:
-            return False
-        _, digest = self.base.split("@sha256:", 1)
-        return bool(sha256_digest_re.fullmatch(digest))
+        _, sep, digest = self.base.partition(sha256_prefix)
+        return bool(sep and sha256_digest_re.fullmatch(digest))
 
 
 class container(BaseModel):
@@ -122,6 +119,6 @@ class container(BaseModel):
         if self.gpu_types and (self.gpus is None or self.gpus <= 0):
             raise ValueError("gpu_types requires gpus > 0")
         for port in self.ports:
-            if not 1 <= port <= 65535:
-                raise ValueError(f"port must be in 1..65535, got {port}")
+            if not min_port <= port <= max_port:
+                raise ValueError(f"port must be in {min_port}..{max_port}, got {port}")
         return self

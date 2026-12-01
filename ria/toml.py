@@ -3,44 +3,74 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import cast
 
-bare_key_re = re.compile(r"^[A-Za-z0-9_-]+$")
+bare_key_re = re.compile(r"[A-Za-z0-9_-]+")
+yaml_indent_step = 2
 
 
 def format_toml_key(key: str) -> str:
-    if bare_key_re.match(key):
+    if bare_key_re.fullmatch(key):
         return key
     return json.dumps(key)
 
 
 def format_toml_value(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
-        return repr(value)
-    if isinstance(value, str):
-        return json.dumps(value)
-    if isinstance(value, (list, tuple)):
-        seq = cast(Sequence[object], value)
-        items = [format_toml_value(item) for item in seq]
-        return "[" + ", ".join(items) + "]"
-    if isinstance(value, Mapping):
-        mapping = cast(Mapping[object, object], value)
-        entries = [
-            f"{format_toml_key(str(k))} = {format_toml_value(v)}"
-            for k, v in mapping.items()
-            if v is not None
-        ]
-        return "{ " + ", ".join(entries) + " }"
-    raise TypeError(f"unsupported TOML value type: {type(value).__name__}")
+    match value:
+        case bool():
+            return "true" if value else "false"
+        case int():
+            return str(value)
+        case float():
+            return repr(value)
+        case str():
+            return json.dumps(value)
+        case list() | tuple():
+            seq = cast(Sequence[object], value)
+            items = ", ".join(format_toml_value(item) for item in seq)
+            return f"[{items}]"
+        case Mapping():
+            mapping = cast(Mapping[object, object], value)
+            entries = ", ".join(
+                f"{format_toml_key(str(k))} = {format_toml_value(v)}"
+                for k, v in mapping.items()
+                if v is not None
+            )
+            return f"{{ {entries} }}"
+        case _:
+            raise TypeError(f"unsupported TOML value type: {type(value).__name__}")
 
 
 def is_table_array(value: object) -> bool:
-    if not isinstance(value, (list, tuple)):
-        return False
-    seq = cast(Sequence[object], value)
-    return bool(seq) and all(isinstance(item, Mapping) for item in seq)
+    match value:
+        case list() | tuple():
+            seq = cast(Sequence[object], value)
+            return bool(seq) and all(isinstance(item, Mapping) for item in seq)
+        case _:
+            return False
+
+
+def partition_toml_entries(
+    data: Mapping[str, object],
+) -> tuple[
+    list[tuple[str, object]],
+    list[tuple[str, Mapping[str, object]]],
+    list[tuple[str, Sequence[Mapping[str, object]]]],
+]:
+    scalars: list[tuple[str, object]] = []
+    tables: list[tuple[str, Mapping[str, object]]] = []
+    arrays_of_tables: list[tuple[str, Sequence[Mapping[str, object]]]] = []
+    for key, value in data.items():
+        match value:
+            case None:
+                continue
+            case Mapping():
+                tables.append((key, cast(Mapping[str, object], value)))
+            case _ if is_table_array(value):
+                arrays_of_tables.append(
+                    (key, cast(Sequence[Mapping[str, object]], value))
+                )
+            case _:
+                scalars.append((key, value))
+    return scalars, tables, arrays_of_tables
 
 
 def emit_toml_table(
@@ -48,29 +78,14 @@ def emit_toml_table(
     data: Mapping[str, object],
     prefix: tuple[str, ...],
 ) -> None:
-    scalars: list[tuple[str, object]] = []
-    tables: list[tuple[str, Mapping[str, object]]] = []
-    arrays_of_tables: list[tuple[str, Sequence[Mapping[str, object]]]] = []
-
-    for key, value in data.items():
-        if value is None:
-            continue
-        if isinstance(value, Mapping):
-            tables.append((key, cast(Mapping[str, object], value)))
-        elif is_table_array(value):
-            arrays_of_tables.append((key, cast(Sequence[Mapping[str, object]], value)))
-        else:
-            scalars.append((key, value))
-
+    scalars, tables, arrays_of_tables = partition_toml_entries(data)
     if prefix and (scalars or (not tables and not arrays_of_tables)):
         if lines:
             lines.append("")
         header = ".".join(format_toml_key(part) for part in prefix)
         lines.append(f"[{header}]")
-
     for key, value in scalars:
         lines.append(f"{format_toml_key(key)} = {format_toml_value(value)}")
-
     for key, items in arrays_of_tables:
         header = ".".join(format_toml_key(part) for part in (*prefix, key))
         for item in items:
@@ -78,7 +93,6 @@ def emit_toml_table(
                 lines.append("")
             lines.append(f"[[{header}]]")
             emit_toml_table(lines, item, ())
-
     for key, sub in tables:
         emit_toml_table(lines, sub, (*prefix, key))
 
@@ -91,60 +105,76 @@ def dump_toml(data: Mapping[str, object]) -> str:
 
 
 def format_yaml_scalar(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    if isinstance(value, str):
-        return json.dumps(value)
-    raise TypeError(f"unsupported YAML scalar type: {type(value).__name__}")
+    match value:
+        case bool():
+            return "true" if value else "false"
+        case int() | float():
+            return str(value)
+        case str():
+            return json.dumps(value)
+        case _:
+            raise TypeError(f"unsupported YAML scalar type: {type(value).__name__}")
+
+
+def emit_yaml_entry(
+    lines: list[str],
+    prefix: str,
+    key: object,
+    item: object,
+    child_indent: int,
+) -> None:
+    match item:
+        case Mapping():
+            lines.append(f"{prefix}{key}:")
+            emit_yaml(lines, cast(object, item), child_indent)
+        case list() | tuple():
+            seq = cast(Sequence[object], item)
+            if not seq:
+                lines.append(f"{prefix}{key}: []")
+            else:
+                lines.append(f"{prefix}{key}:")
+                emit_yaml(lines, seq, child_indent)
+        case _:
+            lines.append(f"{prefix}{key}: {format_yaml_scalar(item)}")
+
+
+def emit_yaml_sequence_mapping(
+    lines: list[str],
+    mapping: Mapping[object, object],
+    indent: int,
+) -> None:
+    pad = " " * indent
+    entries = [(k, v) for k, v in mapping.items() if v is not None]
+    if not entries:
+        lines.append(f"{pad}- {{}}")
+        return
+    child_indent = indent + yaml_indent_step * 2
+    first_k, first_v = entries[0]
+    emit_yaml_entry(lines, f"{pad}- ", first_k, first_v, child_indent)
+    for k, v in entries[1:]:
+        emit_yaml_entry(lines, f"{pad}  ", k, v, child_indent)
 
 
 def emit_yaml(lines: list[str], value: object, indent: int) -> None:
     pad = " " * indent
-    if isinstance(value, Mapping):
-        mapping = cast(Mapping[object, object], value)
-        for key, item in mapping.items():
-            if item is None:
-                continue
-            if isinstance(item, Mapping):
-                lines.append(f"{pad}{key}:")
-                emit_yaml(lines, cast(object, item), indent + 2)
-            elif isinstance(item, (list, tuple)):
-                seq = cast(Sequence[object], item)
-                if not seq:
-                    lines.append(f"{pad}{key}: []")
-                else:
-                    lines.append(f"{pad}{key}:")
-                    emit_yaml(lines, seq, indent + 2)
-            else:
-                lines.append(f"{pad}{key}: {format_yaml_scalar(item)}")
-        return
-    if isinstance(value, (list, tuple)):
-        seq = cast(Sequence[object], value)
-        for item in seq:
-            if isinstance(item, Mapping):
-                mapping = cast(Mapping[object, object], item)
-                entries = [(k, v) for k, v in mapping.items() if v is not None]
-                if not entries:
-                    lines.append(f"{pad}- {{}}")
-                    continue
-                first_k, first_v = entries[0]
-                if isinstance(first_v, (Mapping, list, tuple)):
-                    lines.append(f"{pad}- {first_k}:")
-                    emit_yaml(lines, cast(object, first_v), indent + 4)
-                else:
-                    lines.append(f"{pad}- {first_k}: {format_yaml_scalar(first_v)}")
-                for k, v in entries[1:]:
-                    if isinstance(v, (Mapping, list, tuple)):
-                        lines.append(f"{pad}  {k}:")
-                        emit_yaml(lines, cast(object, v), indent + 4)
-                    else:
-                        lines.append(f"{pad}  {k}: {format_yaml_scalar(v)}")
-            else:
-                lines.append(f"{pad}- {format_yaml_scalar(item)}")
-        return
-    lines.append(f"{pad}{format_yaml_scalar(value)}")
+    match value:
+        case Mapping():
+            mapping = cast(Mapping[object, object], value)
+            for key, item in mapping.items():
+                if item is not None:
+                    emit_yaml_entry(lines, pad, key, item, indent + yaml_indent_step)
+        case list() | tuple():
+            seq = cast(Sequence[object], value)
+            for item in seq:
+                match item:
+                    case Mapping():
+                        emit_yaml_sequence_mapping(
+                            lines, cast(Mapping[object, object], item), indent
+                        )
+                    case _:
+                        lines.append(f"{pad}- {format_yaml_scalar(item)}")
+        case _:
+            lines.append(f"{pad}{format_yaml_scalar(value)}")
 
 
 def dump_yaml(data: Mapping[str, object]) -> str:

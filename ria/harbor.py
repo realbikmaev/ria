@@ -6,6 +6,16 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ria.container import container
 
+default_agent_user = "agent"
+default_verifier_user = "root"
+default_agent_workdir = "/home/agent"
+default_stage_timeout_sec = 1800.0
+default_submission_max_depth = 16
+default_submission_max_files = 1000
+default_submission_max_bytes = 10 * 1024 * 1024
+ascii_space = 32
+ascii_del = 127
+
 reserved_agent_workdir_exact = frozenset(
     {
         PurePosixPath("/"),
@@ -37,12 +47,12 @@ reserved_agent_workdir_roots = (
 )
 
 
+def has_control_chars(value: str) -> bool:
+    return any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in value)
+
+
 def validate_stage_workdir(workdir: str, *, allow_system: bool) -> str:
-    if (
-        not workdir
-        or workdir != workdir.strip()
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in workdir)
-    ):
+    if not workdir or workdir != workdir.strip() or has_control_chars(workdir):
         raise ValueError(f"stage workdir must be a clean POSIX path, got {workdir!r}")
     if not workdir.startswith("/"):
         raise ValueError(
@@ -55,20 +65,19 @@ def validate_stage_workdir(workdir: str, *, allow_system: bool) -> str:
         )
 
     parsed = PurePosixPath(workdir)
-    if not allow_system:
-        if parsed in reserved_agent_workdir_exact:
+    if allow_system:
+        return parsed.as_posix()
+    if parsed in reserved_agent_workdir_exact:
+        raise ValueError(f"agent workdir cannot be reserved system path: {workdir!r}")
+    for root in reserved_agent_workdir_roots:
+        if parsed == root or parsed.is_relative_to(root):
             raise ValueError(
-                f"agent workdir cannot be reserved system path: {workdir!r}"
+                f"agent workdir cannot be under protected path {root.as_posix()!r}: {workdir!r}"
             )
-        for root in reserved_agent_workdir_roots:
-            if parsed == root or parsed.is_relative_to(root):
-                raise ValueError(
-                    f"agent workdir cannot be under protected path {root.as_posix()!r}: {workdir!r}"
-                )
     return parsed.as_posix()
 
 
-def parse_non_root_id(token: str, *, label: str) -> None:
+def reject_root_id_token(token: str, *, label: str) -> None:
     if not token:
         raise ValueError(f"invalid agent {label}: empty")
     if token.lower() == "root":
@@ -82,25 +91,30 @@ def parse_non_root_id(token: str, *, label: str) -> None:
 
 
 def validate_agent_user(user: str | int) -> str | int:
-    if isinstance(user, bool):
-        raise TypeError("agent user cannot be a boolean")
-    if isinstance(user, int):
-        if user <= 0:
+    match user:
+        case bool():
+            raise TypeError("agent user cannot be a boolean")
+        case int() if user <= 0:
             raise ValueError("agent stage cannot run as root or non-positive uid")
-        return user
-    if (
-        not user
-        or user != user.strip()
-        or any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in user)
-    ):
-        raise ValueError(f"invalid agent user: {user!r}")
-    parts = user.split(":")
-    if len(parts) > 2:
-        raise ValueError(f"invalid agent user: {user!r}")
-    parse_non_root_id(parts[0], label="user")
-    if len(parts) == 2:
-        parse_non_root_id(parts[1], label="group")
-    return user
+        case int():
+            return user
+        case str():
+            if (
+                not user
+                or user != user.strip()
+                or has_control_chars(user)
+                or any(ch.isspace() for ch in user)
+            ):
+                raise ValueError(f"invalid agent user: {user!r}")
+            match user.split(":"):
+                case [user_token]:
+                    reject_root_id_token(user_token, label="user")
+                case [user_token, group_token]:
+                    reject_root_id_token(user_token, label="user")
+                    reject_root_id_token(group_token, label="group")
+                case _:
+                    raise ValueError(f"invalid agent user: {user!r}")
+            return user
 
 
 class setup_config(BaseModel):
@@ -108,7 +122,7 @@ class setup_config(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
-    timeout_sec: float = 1800.0
+    timeout_sec: float = default_stage_timeout_sec
     env: dict[str, str] = Field(default_factory=dict)
     hosts: list[str] = Field(default_factory=list)
 
@@ -125,7 +139,7 @@ class stage(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
     container: container
-    timeout_sec: float = 1800.0
+    timeout_sec: float = default_stage_timeout_sec
     user: str | int | None = None
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
@@ -146,9 +160,9 @@ class submission(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
     path: str
-    max_depth: int = 16
-    max_files: int = 1000
-    max_bytes: int = 10 * 1024 * 1024
+    max_depth: int = default_submission_max_depth
+    max_files: int = default_submission_max_files
+    max_bytes: int = default_submission_max_bytes
 
     @model_validator(mode="after")
     def check_submission(self) -> Self:
@@ -171,6 +185,25 @@ class submission(BaseModel):
         return self
 
 
+def normalize_submissions(
+    entries: Sequence[str | submission],
+) -> tuple[submission, ...]:
+    normalized: list[submission] = []
+    seen_paths: set[str] = set()
+    for entry in entries:
+        match entry:
+            case str():
+                item = submission(path=entry)
+            case submission():
+                item = entry
+        key = PurePosixPath(item.path).as_posix()
+        if key in seen_paths:
+            raise ValueError(f"duplicate submission path: {item.path!r}")
+        seen_paths.add(key)
+        normalized.append(item)
+    return tuple(normalized)
+
+
 class harbor(BaseModel):
     """Harbor task specification returned by `task.build()`."""
 
@@ -187,32 +220,20 @@ class harbor(BaseModel):
 
     @model_validator(mode="after")
     def apply_defaults_and_validate(self) -> Self:
-        raw_agent_user = self.agent.user if self.agent.user is not None else "agent"
-        agent_user = validate_agent_user(raw_agent_user)
-        raw_agent_workdir = (
-            self.agent.workdir if self.agent.workdir is not None else "/home/agent"
+        agent_user = validate_agent_user(
+            self.agent.user if self.agent.user is not None else default_agent_user
         )
-        agent_workdir = validate_stage_workdir(raw_agent_workdir, allow_system=False)
-        verifier_user = self.verifier.user if self.verifier.user is not None else "root"
-        raw_verifier_workdir = (
-            self.verifier.workdir
-            if self.verifier.workdir is not None
-            else "/home/agent"
+        agent_workdir = validate_stage_workdir(
+            self.agent.workdir or default_agent_workdir, allow_system=False
+        )
+        verifier_user = (
+            self.verifier.user
+            if self.verifier.user is not None
+            else default_verifier_user
         )
         verifier_workdir = validate_stage_workdir(
-            raw_verifier_workdir, allow_system=True
+            self.verifier.workdir or default_agent_workdir, allow_system=True
         )
-
-        normalized: list[submission] = []
-        seen_paths: set[str] = set()
-        for entry in self.submissions:
-            item = submission(path=entry) if isinstance(entry, str) else entry
-            key = PurePosixPath(item.path).as_posix()
-            if key in seen_paths:
-                raise ValueError(f"duplicate submission path: {item.path!r}")
-            seen_paths.add(key)
-            normalized.append(item)
-
         object.__setattr__(
             self,
             "agent",
@@ -227,5 +248,5 @@ class harbor(BaseModel):
                 update={"user": verifier_user, "workdir": verifier_workdir}
             ),
         )
-        object.__setattr__(self, "submissions", tuple(normalized))
+        object.__setattr__(self, "submissions", normalize_submissions(self.submissions))
         return self

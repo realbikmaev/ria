@@ -187,22 +187,25 @@ def test_toml_and_yaml_round_trip() -> None:
             "network_mode": "no-network",
             "healthcheck": {"command": "ria setup", "retries": 1},
         },
+        "metadata": {"line\nkey": "quoted"},
     }
     parsed = tomllib.loads(dump_toml(payload))
     assert parsed == payload
 
-    yaml_text = dump_yaml(
-        {
-            "services": {
-                "sidecar": {
-                    "image": f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}",
-                    "ports": ["8000:8000"],
-                }
+    empty_caps: list[str] = []
+    yaml_payload: dict[str, object] = {
+        "services": {
+            "sidecar": {
+                "image": f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}",
+                "ports": ["8000:8000"],
+                "devices": [{"driver": "nvidia", "capabilities": empty_caps}],
             }
         }
-    )
+    }
+    yaml_text = dump_yaml(yaml_payload)
     assert "services:\n  sidecar:\n" in yaml_text
     assert f'image: "vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"' in yaml_text
+    assert "capabilities: []" in yaml_text
 
 
 def test_uv_image_is_digest_pinned_without_tag() -> None:
