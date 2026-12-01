@@ -17,7 +17,7 @@ Authoring API (re-exported from `ria/__init__.py`):
 Expansion and codegen:
 
 - `ria/generator.py`: cartesian expansion across declared `axis` fields in declaration order, filtering invalid combinations via Pydantic validators or pruners and recording rejection counts.
-- `ria/codegen.py`: loads a target `task` file or `module:class`, bundles `ria` with its hash-locked `ria/runtime_requirements.txt` and `install.py` using a digest-pinned `uv` image, copies the task package into the build context, writes `Dockerfile`, `task.toml`, `instruction.md`, optional materialized `environment/ria/qa_notes.txt`, `tests/test.sh`, optional sidecar `docker-compose.yaml` and `solution/solve.sh`, applies `--set` overrides, and runs `harbor lint`.
+- `ria/codegen.py`: loads a target `task` file or `module:class`, bundles `ria` with root `pyproject.toml`, `uv.lock`, and `install.py` (`uv sync --inexact --frozen --no-install-project --no-dev`) using a digest-pinned `uv` image, copies the task package into the build context, writes `Dockerfile`, `task.toml`, `instruction.md`, optional materialized `environment/ria/qa_notes.txt`, `tests/test.sh`, optional sidecar `docker-compose.yaml` and `solution/solve.sh`, applies `--set` overrides, and runs `harbor lint`.
 - `ria/toml.py`: zero-dependency TOML and YAML serializers used by `codegen.py`.
 
 Container runtime (executes inside generated Docker/Modal containers):

@@ -1,6 +1,5 @@
 import json
 import shutil
-import subprocess
 import tomllib
 from pathlib import Path
 from typing import cast
@@ -206,30 +205,9 @@ def test_toml_and_yaml_round_trip() -> None:
     assert f'image: "vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"' in yaml_text
 
 
-def test_uv_image_is_digest_pinned_and_runtime_requirements_match_lock() -> None:
+def test_uv_image_is_digest_pinned_without_tag() -> None:
     assert image.from_base(uv_image).is_pinned is True
     assert ":" not in uv_image.split("@", 1)[0].rsplit("/", 1)[-1]
-    repo_root = Path(__file__).resolve().parent.parent
-    committed = (repo_root / "ria" / "runtime_requirements.txt").read_text(
-        encoding="utf-8"
-    )
-    assert "--hash=sha256:" in committed
-    proc = subprocess.run(
-        [
-            "uv",
-            "export",
-            "--frozen",
-            "--no-dev",
-            "--no-emit-project",
-            "--no-header",
-            "--hashes",
-        ],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert committed == proc.stdout
 
 
 def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -> None:
@@ -285,12 +263,15 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
     assert df_lines[-2] == "COPY ria/nvfp4-8k.json /ria/nvfp4-8k.json"
     assert df_lines[-1] == "RUN chmod 0600 /ria/nvfp4-8k.json"
     assert "uv sync --project /opt/venv-src --frozen" in dockerfile
-    assert "--no-deps --require-hashes -r /ria/runtime/requirements.txt" in dockerfile
+    assert (
+        "uv sync --project /ria/runtime --inexact --frozen --no-install-project --no-dev"
+        in dockerfile
+    )
     assert "/opt/venv/bin/python /ria/runtime/install.py" in dockerfile
     assert 'test "$(id -u agent)" -ne 0' in dockerfile
     assert (task_dir / "environment" / "ria" / ".env").is_file()
     assert (task_dir / "environment" / "ria" / "src" / "sdpa" / "helper.py").is_file()
-    assert (task_dir / "environment" / "ria" / "runtime" / "requirements.txt").is_file()
+    assert (task_dir / "environment" / "ria" / "runtime" / "uv.lock").is_file()
     assert (task_dir / "environment" / "ria" / "runtime" / "install.py").is_file()
     assert (task_dir / "solution" / "solve.sh").is_file()
     assert not (task_dir / "tests" / "Dockerfile").exists()

@@ -343,22 +343,15 @@ def stage_qa_task(task_dir: Path, dst: Path) -> Path:
     ]
     if has_verifier_venv:
         v_proj = PurePosixPath(container_task_path, "tests", "venv").as_posix()
-        v_req = PurePosixPath(
+        v_rt = PurePosixPath(
             container_task_path,
             "environment",
             "ria",
             "runtime",
-            "requirements.txt",
         ).as_posix()
-        v_install = PurePosixPath(
-            container_task_path,
-            "environment",
-            "ria",
-            "runtime",
-            "install.py",
-        ).as_posix()
+        v_install = PurePosixPath(v_rt, "install.py").as_posix()
         qa_lines.append(
-            f"RUN UV_PROJECT_ENVIRONMENT=/opt/verifier-venv uv sync --project {shlex.quote(v_proj)} --frozen --no-install-project --no-dev && uv pip install --python /opt/verifier-venv/bin/python --no-deps --require-hashes -r {shlex.quote(v_req)} && /opt/verifier-venv/bin/python {shlex.quote(v_install)} && chmod -R a+rX,a-w /opt/verifier-venv"
+            f"RUN UV_PROJECT_ENVIRONMENT=/opt/verifier-venv uv sync --project {shlex.quote(v_proj)} --frozen --no-install-project --no-dev && UV_PROJECT_ENVIRONMENT=/opt/verifier-venv uv sync --project {shlex.quote(v_rt)} --inexact --frozen --no-install-project --no-dev && /opt/verifier-venv/bin/python {shlex.quote(v_install)} && chmod -R a+rX,a-w /opt/verifier-venv"
         )
     _ = dockerfile_path.write_text(
         prod_dockerfile + "\n" + "\n".join(qa_lines) + "\n",
