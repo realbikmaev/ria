@@ -94,8 +94,13 @@ class sdpa(task):
     assert (mirror / "environment" / "ria" / "src" / "sdpa" / "task.py").is_file()
     assert (mirror / "environment" / "ria" / "runtime" / "ria" / "runtime.py").is_file()
     assert not (mirror / "environment" / "ria" / ".env").exists()
+    mirror_dockerfile = (mirror / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "COPY ria/.env /ria/.env" not in mirror_dockerfile
 
     dockerfile = (staged / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY ria/.env /ria/.env" in dockerfile
     assert "COPY task/ /home/agent/task/" in dockerfile
     assert "chmod -R a+rX,a-w /home/agent/task" in dockerfile
     assert "chmod -R a+rX,a-w" in dockerfile

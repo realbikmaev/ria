@@ -618,7 +618,7 @@ def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
     verifier_ria = ria_bin_path(spec.verifier.container)
     return f"""#!/usr/bin/env bash
 set -euo pipefail
-for var in "${{!LD_@}}" "${{!PYTHON@}}"; do
+for var in "${{!LD_@}}" "${{!PYTHON@}}" BASH_ENV ENV CDPATH IFS TMPDIR TEMP TMP; do
   unset "$var"
 done
 export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1

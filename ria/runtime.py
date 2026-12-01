@@ -24,11 +24,26 @@ from ria.fs import (
 from ria.harbor import harbor, submission, validate_agent_user, validate_stage_workdir
 from ria.task import phase, task
 
-default_marker = Path("/ria/.setup")
+default_marker_dir = Path("/ria")
 default_dotenv = Path("/ria/.env")
 default_reward = Path("/logs/verifier/reward.json")
 reward_json_indent = 2
 dangerous_env_prefixes = ("LD_", "PYTHON")
+dangerous_env_names = frozenset(
+    {
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+    }
+)
+
+
+def default_marker_for(run_phase: phase) -> Path:
+    return default_marker_dir / f".setup.{run_phase}"
 
 
 def load_dotenv(path: Path) -> None:
@@ -60,7 +75,7 @@ def is_trusted_path_entry(
 
 def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     for key in list(os.environ):
-        if key.startswith(dangerous_env_prefixes):
+        if key.startswith(dangerous_env_prefixes) or key in dangerous_env_names:
             _ = os.environ.pop(key, None)
     os.environ["PYTHONSAFEPATH"] = "1"
     os.environ["PYTHONNOUSERSITE"] = "1"
@@ -304,7 +319,7 @@ def run_setup(
     dotenv_path: Path | None = None,
 ) -> bool:
     """Run idempotent phase setup; returns True if executed, False if already done."""
-    marker = marker_path if marker_path is not None else default_marker
+    marker = marker_path if marker_path is not None else default_marker_for(run_phase)
     if marker.exists():
         return False
 
