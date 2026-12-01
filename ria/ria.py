@@ -101,10 +101,7 @@ def cmd_test(
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
     suite = run_tests(task_dir, tests=tests, env=env, into=into, jobs=jobs)
     for case in suite.cases:
-        status = "PASS" if case.passed else "FAIL"
-        reward_text = "none" if case.reward is None else f"{case.reward:.1f}"
-        suffix = f" ({case.exception})" if case.exception else ""
-        print(f"{status}  {case.kind}/{case.script.name}  reward={reward_text}{suffix}")
+        print(case.format_line())
     print(f"job: {suite.job_dir}")
     if not suite.ok:
         raise SystemExit(1)
