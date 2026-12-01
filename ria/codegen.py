@@ -1,9 +1,11 @@
+import grp
 import importlib
 import importlib.metadata
 import importlib.util
 import inspect
 import json
 import os
+import pwd
 import shlex
 import shutil
 import stat
@@ -149,6 +151,27 @@ def deep_merge(
     return merged
 
 
+def is_user_private_group(st: os.stat_result) -> bool:
+    try:
+        pw = pwd.getpwuid(st.st_uid)
+        gr = grp.getgrgid(st.st_gid)
+    except KeyError:
+        return False
+    return (
+        gr.gr_gid == pw.pw_gid
+        and gr.gr_name == pw.pw_name
+        and set(gr.gr_mem) <= {pw.pw_name}
+    )
+
+
+def has_unsafe_write_mode(st: os.stat_result) -> bool:
+    if st.st_mode & stat.S_IWOTH:
+        return True
+    if st.st_mode & stat.S_IWGRP:
+        return not is_user_private_group(st)
+    return False
+
+
 def is_safe_package_dir(directory: Path, *, expected_uid: int | None = None) -> bool:
     if directory == directory.parent or directory.is_symlink():
         return False
@@ -160,8 +183,7 @@ def is_safe_package_dir(directory: Path, *, expected_uid: int | None = None) -> 
         return False
     if not stat.S_ISDIR(dir_st.st_mode) or not stat.S_ISREG(init_st.st_mode):
         return False
-    unsafe_mode = stat.S_IWOTH | stat.S_IWGRP
-    if (dir_st.st_mode & unsafe_mode) or (init_st.st_mode & unsafe_mode):
+    if has_unsafe_write_mode(dir_st) or has_unsafe_write_mode(init_st):
         return False
     if dir_st.st_uid != init_st.st_uid:
         return False
@@ -508,6 +530,10 @@ def stage_ria_bundle(
     _ = (ria_dir / f"{task_id}.json").write_text(config_json, encoding="utf-8")
 
 
+def is_env_secret_dir(rel: PurePosixPath) -> bool:
+    return any(is_env_secret_filename(part) for part in rel.parts)
+
+
 def stage_image_steps(box: container, context_dir: Path) -> list[str]:
     lines: list[str] = []
     copy_index = 0
@@ -534,6 +560,10 @@ def stage_image_steps(box: container, context_dir: Path) -> list[str]:
                     ) from err
                 if stat.S_ISLNK(src_st.st_mode):
                     raise ValueError(f"symlink refused in image.copy: {src_path}")
+                if is_env_secret_filename(src_path.name):
+                    raise ValueError(
+                        f"secret dotenv file refused in image.copy: {src_path}"
+                    )
                 rel_name = f"{copy_index}_{src_path.name}"
                 copy_index += 1
                 staged = context_dir / "files" / rel_name
@@ -544,6 +574,8 @@ def stage_image_steps(box: container, context_dir: Path) -> list[str]:
                         staged,
                         limits=source_copy_limits,
                         context="image.copy",
+                        skip_file=is_env_secret_filename,
+                        skip_dir=is_env_secret_dir,
                         preserve_exec=True,
                     )
                 else:
@@ -779,14 +811,14 @@ def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
     verifier_workdir = shlex.quote(
         spec.verifier.workdir if spec.verifier.workdir != "/" else spec.agent.workdir
     )
-    return f"""#!/bin/bash
+    return f"""#!/bin/bash -p
 set -euo pipefail
-cd /
+builtin cd /
 while IFS= read -r ria_fn; do
-  unset -f "$ria_fn" 2>/dev/null || true
+  builtin unset -f "$ria_fn" 2>/dev/null || true
 done < <(compgen -A function)
 for var in "${{!LD_@}}" "${{!PYTHON@}}" "${{!BASH_FUNC_@}}" BASH_ENV ENV CDPATH IFS TMPDIR TEMP TMP SHELLOPTS BASHOPTS PS4; do
-  unset "$var" 2>/dev/null || true
+  builtin unset "$var" 2>/dev/null || true
 done
 export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1
 ria_blocked_agent={agent_workdir}

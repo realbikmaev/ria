@@ -34,6 +34,7 @@ from ria.codegen import (
     package_root_for,
     render_compose,
     resolve_task_class,
+    stage_image_steps,
 )
 from ria.container import dockerfile_unpinned_refs, image_step
 from ria.fs import copy_dir_fd_checked, open_dir_checked, parse_dotenv, tree_limits
@@ -338,10 +339,35 @@ def test_build_persists_overrides_isolates_verifier_network_and_excludes_secrets
     assert verifier_env["network_mode"] == "no-network"
 
     test_sh = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
-    assert test_sh.startswith("#!/bin/bash\n")
-    assert "\ncd /\n" in test_sh
+    assert test_sh.startswith("#!/bin/bash -p\n")
+    assert "\nbuiltin cd /\n" in test_sh
     assert "compgen -A function" in test_sh
     assert "(8#${ria_perm} & 18) == 0" in test_sh
+
+    starter_dir = tmp_path / "starter"
+    starter_dir.mkdir()
+    _ = (starter_dir / "code.py").write_text("x = 1\n", encoding="utf-8")
+    _ = (starter_dir / ".env").write_text("SECRET=do-not-copy\n", encoding="utf-8")
+    staged_ctx = tmp_path / "staged_ctx"
+    _ = stage_image_steps(
+        container(
+            image=image.from_base(pinned_image).copy(
+                str(starter_dir), "/home/agent/starter"
+            )
+        ),
+        staged_ctx,
+    )
+    assert (staged_ctx / "files" / "0_starter" / "code.py").is_file()
+    assert not (staged_ctx / "files" / "0_starter" / ".env").exists()
+    with pytest.raises(ValueError, match="secret dotenv file refused"):
+        _ = stage_image_steps(
+            container(
+                image=image.from_base(pinned_image).copy(
+                    str(starter_dir / ".env"), "/home/agent/.env"
+                )
+            ),
+            tmp_path / "staged_ctx_single",
+        )
 
     _, loaded_spec = load_task_and_spec(
         f"{bundled_pkg / 'task.py'}:sdpa",
@@ -431,6 +457,37 @@ class safe_demo(task):
     resolved = resolve_task_class(str(safe_task))
     assert resolved.__name__ == "safe_demo"
     assert str(hijack_parent) not in sys.path
+
+    upg_pkg = tmp_path / "upg_sdpa"
+    upg_pkg.mkdir()
+    os.chmod(upg_pkg, 0o775)
+    upg_init = upg_pkg / "__init__.py"
+    _ = upg_init.write_text("", encoding="utf-8")
+    os.chmod(upg_init, 0o664)
+    upg_task = upg_pkg / "task.py"
+    _ = upg_task.write_text("", encoding="utf-8")
+    pkg_st = os.lstat(upg_pkg)
+
+    def fake_pwuid(uid: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            pw_uid=uid, pw_gid=pkg_st.st_gid, pw_name="agentuser"
+        )
+
+    def fake_upg_grgid(gid: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(gr_gid=gid, gr_name="agentuser", gr_mem=[])
+
+    def fake_shared_grgid(gid: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            gr_gid=gid, gr_name="sharedgrp", gr_mem=["agentuser", "peer"]
+        )
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("ria.codegen.pwd.getpwuid", fake_pwuid)
+        mp.setattr("ria.codegen.grp.getgrgid", fake_upg_grgid)
+        assert package_root_for(upg_task) == upg_pkg
+
+        mp.setattr("ria.codegen.grp.getgrgid", fake_shared_grgid)
+        assert package_root_for(upg_task) is None
 
 
 def test_runtime_custody_grades_agent_workdir_handles_surrogates_and_checks_gid_zero(
