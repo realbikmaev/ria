@@ -70,6 +70,7 @@ def cmd_run(
     into: Path | None = None,
     qa: bool = False,
     dry_run: bool = False,
+    allow_unpinned: bool = False,
 ) -> None:
     """Run a built Harbor task using a `ria.toml` preset into `./job/<id>-<date>/`."""
     res = run_task(
@@ -81,6 +82,7 @@ def cmd_run(
         into=into,
         qa=qa,
         dry_run=dry_run,
+        allow_unpinned=allow_unpinned,
     )
     if dry_run:
         print(shlex.join(res.command))
@@ -99,9 +101,17 @@ def cmd_test(
     env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
     jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
+    allow_unpinned: bool = False,
 ) -> None:
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
-    suite = run_tests(task_dir, tests=tests, env=env, into=into, jobs=jobs)
+    suite = run_tests(
+        task_dir,
+        tests=tests,
+        env=env,
+        into=into,
+        allow_unpinned=allow_unpinned,
+        jobs=jobs,
+    )
     for case in suite.cases:
         print(case.format_line())
     print(f"job: {suite.job_dir}")

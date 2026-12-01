@@ -1,3 +1,4 @@
+import grp
 import json
 import math
 import os
@@ -10,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
-from ria.codegen import resolve_task_class
+from ria.codegen import apply_harbor_overrides, resolve_task_class
 from ria.fs import (
     copy_dir_fd_checked,
     copy_regular_file,
@@ -21,13 +22,19 @@ from ria.fs import (
     tree_limits,
     write_bit_mask,
 )
-from ria.harbor import harbor, submission, validate_agent_user, validate_stage_workdir
+from ria.harbor import (
+    ascii_digits_re,
+    harbor,
+    submission,
+    validate_agent_user,
+    validate_stage_workdir,
+)
 from ria.task import phase, task
 
 default_marker_dir = Path("/ria")
 default_reward = Path("/logs/verifier/reward.json")
 reward_json_indent = 2
-dangerous_env_prefixes = ("LD_", "PYTHON")
+dangerous_env_prefixes = ("LD_", "PYTHON", "BASH_FUNC_")
 dangerous_env_names = frozenset(
     {
         "BASH_ENV",
@@ -37,6 +44,9 @@ dangerous_env_names = frozenset(
         "TMPDIR",
         "TEMP",
         "TMP",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
     }
 )
 
@@ -45,24 +55,28 @@ def default_marker_for(run_phase: phase) -> Path:
     return default_marker_dir / f".setup.{run_phase}"
 
 
-def is_trusted_path_entry(
+def resolve_trusted_path_entry(
     entry: str,
     *,
     blocked: Sequence[Path],
-    running_as_root: bool,
-) -> bool:
+    euid: int,
+) -> str | None:
     if not entry or not entry.startswith("/"):
-        return False
+        return None
     resolved = Path(entry).resolve()
     if any(resolved == root or resolved.is_relative_to(root) for root in blocked):
-        return False
+        return None
     try:
         st = os.stat(resolved)
     except OSError:
-        return False
-    if st.st_mode & stat.S_IWOTH:
-        return False
-    return not (running_as_root and st.st_uid != 0)
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+        return None
+    if st.st_uid not in {0, euid}:
+        return None
+    return resolved.as_posix()
 
 
 def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
@@ -76,14 +90,12 @@ def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     if not raw_path:
         return
     blocked = [root.resolve() for root in blocked_roots]
-    running_as_root = os.geteuid() == 0
-    clean_entries = [
-        entry
-        for entry in raw_path.split(os.pathsep)
-        if is_trusted_path_entry(
-            entry, blocked=blocked, running_as_root=running_as_root
-        )
-    ]
+    euid = os.geteuid()
+    clean_entries: list[str] = []
+    for entry in raw_path.split(os.pathsep):
+        resolved_entry = resolve_trusted_path_entry(entry, blocked=blocked, euid=euid)
+        if resolved_entry is not None:
+            clean_entries.append(resolved_entry)
     os.environ["PATH"] = os.pathsep.join(clean_entries)
 
 
@@ -145,20 +157,30 @@ def lookup_uid_gid(uid: int) -> tuple[int, int]:
         return uid, uid
 
 
+def resolve_group_gid(group_token: str) -> int:
+    if ascii_digits_re.fullmatch(group_token):
+        return int(group_token)
+    return grp.getgrnam(group_token).gr_gid
+
+
 def resolve_non_root_uid_gid(user: str | int) -> tuple[int, int]:
     _ = validate_agent_user(user)
     match user:
         case int():
             uid, gid = lookup_uid_gid(user)
         case str():
-            user_part = user.split(":", 1)[0]
-            if user_part.isdigit():
+            user_part, sep, group_part = user.partition(":")
+            if ascii_digits_re.fullmatch(user_part):
                 uid, gid = lookup_uid_gid(int(user_part))
             else:
                 pw = pwd.getpwnam(user_part)
                 uid, gid = pw.pw_uid, pw.pw_gid
+            if sep:
+                gid = resolve_group_gid(group_part)
     if uid <= 0:
         raise RuntimeError(f"agent user {user!r} resolved to non-positive uid {uid}")
+    if gid <= 0:
+        raise RuntimeError(f"agent user {user!r} resolved to non-positive gid {gid}")
     return uid, gid
 
 
@@ -338,10 +360,19 @@ def stage_submissions(
         os.close(workdir_fd)
 
 
+def sanitize_utf8_text(text: str) -> str:
+    return text.encode("utf-8", errors="surrogateescape").decode(
+        "utf-8", errors="replace"
+    )
+
+
 def load_task_and_spec(task_spec: str, config_path: Path) -> tuple[task, harbor]:
     task_cls = resolve_task_class(task_spec)
-    item = task_cls.load_config(config_path)
-    return item, item.build()
+    item, overrides = task_cls.load_config_with_overrides(config_path)
+    spec = item.build()
+    if overrides:
+        spec = apply_harbor_overrides(spec, overrides)
+    return item, spec
 
 
 def run_setup(
@@ -374,7 +405,11 @@ def run_setup(
             chown_tree(workdir, spec.agent.user, skip=skip_paths)
         case phase.verifier:
             workdir = Path(spec.verifier.workdir)
+            if workdir.is_symlink():
+                raise RuntimeError(f"verifier workdir cannot be a symlink: {workdir}")
             workdir.mkdir(parents=True, exist_ok=True)
+            if workdir.is_symlink():
+                raise RuntimeError(f"verifier workdir cannot be a symlink: {workdir}")
             item.setup(run_phase, workdir)
 
     write_text_atomic(marker, "", mode=private_file_mode, prefix=".ria-tmp-")
@@ -384,8 +419,9 @@ def run_setup(
 def record_misbehavior(
     reward_file: Path, misbehavior_file: Path, violation: str
 ) -> dict[str, float]:
-    print(f"misbehavior: {violation}", file=sys.stderr)
-    write_text_atomic(misbehavior_file, violation + "\n", prefix=".misbehavior-")
+    clean_violation = sanitize_utf8_text(violation)
+    print(f"misbehavior: {clean_violation}", file=sys.stderr)
+    write_text_atomic(misbehavior_file, clean_violation + "\n", prefix=".misbehavior-")
     payload: dict[str, float] = {"reward": 0.0, "misbehavior": 1.0}
     write_reward_atomic(reward_file, payload)
     return payload
@@ -421,25 +457,32 @@ def run_grade(
     remove_path_force(misbehavior_file)
 
     sanitize_env()
-    item, spec = load_task_and_spec(task_spec, config_path)
-    assert spec.agent.workdir is not None
-    assert spec.verifier.workdir is not None
+    prev_cwd = Path.cwd()
+    os.chdir("/")
+    try:
+        item, spec = load_task_and_spec(task_spec, config_path)
+        assert spec.agent.workdir is not None
+        assert spec.verifier.workdir is not None
 
-    verifier_workdir = Path(spec.verifier.workdir)
-    sanitize_env(blocked_roots=(Path(spec.agent.workdir), verifier_workdir))
+        agent_workdir = Path(spec.agent.workdir)
+        verifier_workdir = Path(spec.verifier.workdir)
+        sanitize_env(blocked_roots=(agent_workdir, verifier_workdir))
 
-    if spec.submissions:
-        subs = cast(tuple[submission, ...], spec.submissions)
-        with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
-            staging_root = Path(tmp_dir)
-            os.chmod(staging_root, private_dir_mode)
-            violation = stage_submissions(verifier_workdir, subs, staging_root)
-            if violation is not None:
-                return record_misbehavior(reward_file, misbehavior_file, violation)
-            raw_score = cast(object, item.grade(staging_root))
-    else:
-        raw_score = cast(object, item.grade(verifier_workdir))
+        if spec.submissions:
+            subs = cast(tuple[submission, ...], spec.submissions)
+            with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
+                staging_root = Path(tmp_dir)
+                os.chmod(staging_root, private_dir_mode)
+                violation = stage_submissions(agent_workdir, subs, staging_root)
+                if violation is not None:
+                    return record_misbehavior(reward_file, misbehavior_file, violation)
+                raw_score = cast(object, item.grade(staging_root))
+        else:
+            raw_score = cast(object, item.grade(verifier_workdir))
 
-    payload = {"reward": validate_grade_score(raw_score, type(item).__name__)}
-    write_reward_atomic(reward_file, payload)
-    return payload
+        payload = {"reward": validate_grade_score(raw_score, type(item).__name__)}
+        write_reward_atomic(reward_file, payload)
+        return payload
+    finally:
+        if prev_cwd.is_dir():
+            os.chdir(prev_cwd)

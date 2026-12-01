@@ -1,17 +1,24 @@
 import os
+import re
 import shlex
 import shutil
 import stat
-from collections.abc import Callable, Mapping
+import tempfile
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ria.codegen import qa_notes_rel_path, render_venv_sync_run
 from ria.fs import (
+    copy_chunk_bytes,
     copy_tree_checked,
+    is_env_secret_filename,
     load_task_toml,
     max_metadata_file_bytes,
-    parse_dotenv,
+    parse_dotenv_entries,
+    private_dir_mode,
     read_regular_text,
     task_id_from_toml,
     tree_limits,
@@ -26,19 +33,26 @@ max_task_tree_dirs = 2_000
 max_task_tree_bytes = 256 * 1024 * 1024
 min_secret_scan_len = 4
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
-setup_env_rel_paths = (
-    Path("environment") / "ria" / ".env",
-    Path("tests") / "ria" / ".env",
-)
 mirror_dockerfile_rel_paths = (
     Path("environment") / "Dockerfile",
     Path("tests") / "Dockerfile",
 )
-dotenv_copy_directive = "COPY ria/.env /ria/.env"
+mirror_compose_rel_paths = (
+    Path("environment") / "docker-compose.yaml",
+    Path("environment") / "docker-compose.yml",
+    Path("tests") / "docker-compose.yaml",
+    Path("tests") / "docker-compose.yml",
+)
+placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+compose_env_kv_re = re.compile(r"^(\s+)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$")
+redacted_placeholder = "<redacted>"
 
 
-def is_env_secret_filename(name: str) -> bool:
-    return name == ".env" or name.startswith(".env.") or name.endswith(".env")
+@dataclass(slots=True)
+class ac_node:
+    edges: dict[int, int]
+    fail: int
+    hit_key: str | None
 
 
 def copy_task_tree_safe(
@@ -94,39 +108,118 @@ def load_qa_notes(task_dir: Path) -> str | None:
     return text if text else None
 
 
-def parse_dotenv_secrets(path: Path) -> dict[str, str]:
-    try:
-        _ = os.lstat(path)
-    except FileNotFoundError:
-        return {}
-    text = read_regular_text(path, max_bytes=max_metadata_file_bytes, context="dotenv")
-    return {
-        key: value
-        for key, value in parse_dotenv(text).items()
-        if len(value) >= min_secret_scan_len
-    }
+def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for root, dirnames, filenames in os.walk(src, followlinks=False):
+        base = Path(root)
+        rel_base = base.relative_to(src)
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if PurePosixPath(*(rel_base / name).parts) != qa_mirror_rel_dir
+        ]
+        for name in sorted(filenames):
+            if not is_env_secret_filename(name):
+                continue
+            env_path = base / name
+            text = read_regular_text(
+                env_path, max_bytes=max_metadata_file_bytes, context="dotenv"
+            )
+            for key, value in parse_dotenv_entries(text):
+                if len(value) >= min_secret_scan_len:
+                    found.append((key, value))
+    return found
 
 
-def verify_no_setup_secrets_leaked(src: Path, snapshot_dir: Path) -> None:
-    """Fail closed if any setup `.env` secret literal appears anywhere in the QA snapshot."""
-    secrets: dict[str, str] = {}
-    for rel_env in setup_env_rel_paths:
-        secrets.update(parse_dotenv_secrets(src / rel_env))
-    if not secrets:
+def build_secret_automaton(needles: Sequence[tuple[str, bytes]]) -> list[ac_node]:
+    nodes = [ac_node(edges={}, fail=0, hit_key=None)]
+    for key, pattern in needles:
+        state = 0
+        for byte in pattern:
+            nxt = nodes[state].edges.get(byte)
+            if nxt is None:
+                nxt = len(nodes)
+                nodes[state].edges[byte] = nxt
+                nodes.append(ac_node(edges={}, fail=0, hit_key=None))
+            state = nxt
+        if nodes[state].hit_key is None:
+            nodes[state].hit_key = key
+
+    queue: deque[int] = deque()
+    for target in nodes[0].edges.values():
+        queue.append(target)
+    while queue:
+        curr = queue.popleft()
+        for byte, nxt in nodes[curr].edges.items():
+            queue.append(nxt)
+            fallback = nodes[curr].fail
+            while fallback and byte not in nodes[fallback].edges:
+                fallback = nodes[fallback].fail
+            nodes[nxt].fail = nodes[fallback].edges.get(byte, 0)
+            if nodes[nxt].hit_key is None:
+                nodes[nxt].hit_key = nodes[nodes[nxt].fail].hit_key
+    return nodes
+
+
+def scan_file_for_secrets(file_path: Path, automaton: list[ac_node]) -> str | None:
+    state = 0
+    with file_path.open("rb") as handle:
+        while chunk := handle.read(copy_chunk_bytes):
+            for byte in chunk:
+                while state and byte not in automaton[state].edges:
+                    state = automaton[state].fail
+                state = automaton[state].edges.get(byte, 0)
+                hit = automaton[state].hit_key
+                if hit is not None:
+                    return hit
+    return None
+
+
+def verify_no_setup_secrets_leaked(
+    src: Path,
+    snapshot_dir: Path,
+    *,
+    extra_secrets: Sequence[tuple[str, str]] = (),
+) -> None:
+    """Fail closed if any setup `.env` or redacted literal secret appears anywhere in the QA snapshot."""
+    raw_entries = [*collect_dotenv_secret_entries(src), *extra_secrets]
+    seen_values: set[bytes] = set()
+    needles: list[tuple[str, bytes]] = []
+    for key, val in raw_entries:
+        if len(val) < min_secret_scan_len:
+            continue
+        encoded = val.encode("utf-8")
+        if encoded not in seen_values:
+            seen_values.add(encoded)
+            needles.append((key, encoded))
+    if not needles:
         return
 
-    needles = [(key, val.encode("utf-8")) for key, val in secrets.items()]
-    for root, _, filenames in os.walk(snapshot_dir, followlinks=False):
+    automaton = build_secret_automaton(needles)
+    for root, dirnames, filenames in os.walk(snapshot_dir, followlinks=False):
+        dirnames.sort()
         base = Path(root)
-        for name in filenames:
+        for name in sorted(filenames):
             file_path = base / name
-            content = file_path.read_bytes()
-            for key, needle in needles:
-                if needle in content:
-                    rel = file_path.relative_to(snapshot_dir).as_posix()
-                    raise ValueError(
-                        f"QA snapshot leaks setup secret {key!r} in {rel}; load setup secrets from os.environ instead of hardcoding literals in task files"
-                    )
+            leaked_key = scan_file_for_secrets(file_path, automaton)
+            if leaked_key is not None:
+                rel = file_path.relative_to(snapshot_dir).as_posix()
+                raise ValueError(
+                    f"QA snapshot leaks setup secret {leaked_key!r} in {rel}; load setup secrets from os.environ instead of hardcoding literals in task files"
+                )
+
+
+def is_dotenv_copy_line(line: str) -> bool:
+    tokens = line.strip().split()
+    if not tokens or tokens[0].upper() not in {"COPY", "ADD"}:
+        return False
+    for tok in tokens[1:]:
+        cleaned = tok.strip("[]\",'")
+        if not cleaned or cleaned.startswith("--"):
+            continue
+        if is_env_secret_filename(PurePosixPath(cleaned).name):
+            return True
+    return False
 
 
 def strip_dotenv_copy_directives(snapshot_dir: Path) -> None:
@@ -137,9 +230,42 @@ def strip_dotenv_copy_directives(snapshot_dir: Path) -> None:
         kept = [
             line
             for line in dockerfile_path.read_text(encoding="utf-8").splitlines()
-            if line.strip() != dotenv_copy_directive
+            if not is_dotenv_copy_line(line)
         ]
         _ = dockerfile_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+
+
+def redact_mirror_task_toml_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
+    toml_path = snapshot_dir / "task.toml"
+    if not toml_path.is_file():
+        return []
+    data = load_task_toml(snapshot_dir)
+    redacted: list[tuple[str, str]] = []
+    changed = False
+    for section_name in ("verifier", "environment", "solution"):
+        section = data.get(section_name)
+        if not isinstance(section, dict):
+            continue
+        section_dict = cast(dict[str, object], section)
+        env_table = section_dict.get("env")
+        if not isinstance(env_table, dict):
+            continue
+        env_dict = cast(dict[str, object], env_table)
+        updated_env: dict[str, object] = {}
+        for key, raw_val in env_dict.items():
+            if isinstance(raw_val, str) and not placeholder_env_re.fullmatch(
+                raw_val.strip()
+            ):
+                if len(raw_val) >= min_secret_scan_len:
+                    redacted.append((f"{section_name}.env.{key}", raw_val))
+                updated_env[key] = redacted_placeholder
+                changed = True
+            else:
+                updated_env[key] = raw_val
+        section_dict["env"] = updated_env
+    if changed:
+        _ = toml_path.write_text(dump_toml(data), encoding="utf-8")
+    return redacted
 
 
 def render_qa_instruction(
@@ -207,8 +333,52 @@ def prepare_clean_qa_destination(src: Path, dst: Path) -> Path:
     return resolved_dst
 
 
-def is_qa_mirror_dir(rel: PurePosixPath) -> bool:
-    return rel == qa_mirror_rel_dir
+def is_skipped_qa_mirror_dir(rel: PurePosixPath) -> bool:
+    return rel == qa_mirror_rel_dir or any(
+        is_env_secret_filename(part) for part in rel.parts
+    )
+
+
+def redact_mirror_compose_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
+    redacted: list[tuple[str, str]] = []
+    for rel in mirror_compose_rel_paths:
+        compose_path = snapshot_dir / rel
+        if not compose_path.is_file():
+            continue
+        raw_lines = compose_path.read_text(encoding="utf-8").splitlines()
+        out_lines: list[str] = []
+        changed = False
+        env_indent: int | None = None
+        for line in raw_lines:
+            stripped = line.lstrip()
+            indent = len(line) - len(stripped)
+            if env_indent is not None and stripped and indent <= env_indent:
+                env_indent = None
+            if stripped == "environment:":
+                env_indent = indent
+                out_lines.append(line)
+                continue
+            if env_indent is not None:
+                match = compose_env_kv_re.match(line)
+                if match is not None:
+                    pad, key, raw_val = match.groups()
+                    unquoted = (
+                        raw_val[1:-1]
+                        if len(raw_val) >= 2
+                        and raw_val[0] == raw_val[-1]
+                        and raw_val[0] in {'"', "'"}
+                        else raw_val
+                    )
+                    if unquoted and not placeholder_env_re.fullmatch(unquoted):
+                        if len(unquoted) >= min_secret_scan_len:
+                            redacted.append((f"{rel.as_posix()}.{key}", unquoted))
+                        out_lines.append(f'{pad}{key}: "{redacted_placeholder}"')
+                        changed = True
+                        continue
+            out_lines.append(line)
+        if changed:
+            _ = compose_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    return redacted
 
 
 def mirror_task_without_secrets(resolved_dst: Path) -> Path:
@@ -219,10 +389,16 @@ def mirror_task_without_secrets(resolved_dst: Path) -> Path:
         resolved_dst,
         snapshot_dir,
         skip_env_files=True,
-        skip_dir=is_qa_mirror_dir,
+        skip_dir=is_skipped_qa_mirror_dir,
     )
     strip_dotenv_copy_directives(snapshot_dir)
-    verify_no_setup_secrets_leaked(resolved_dst, snapshot_dir)
+    redacted_secrets = [
+        *redact_mirror_task_toml_secrets(snapshot_dir),
+        *redact_mirror_compose_secrets(snapshot_dir),
+    ]
+    verify_no_setup_secrets_leaked(
+        resolved_dst, snapshot_dir, extra_secrets=redacted_secrets
+    )
     return snapshot_dir
 
 
@@ -305,27 +481,40 @@ def stage_qa_task(task_dir: Path, dst: Path) -> Path:
     """Clone a built Harbor task into `dst` configured for white-box QA auditing."""
     src = task_dir.resolve()
     resolved_dst = prepare_clean_qa_destination(src, dst)
-    copy_task_tree_safe(src, resolved_dst, skip_env_files=False)
+    resolved_dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_stage = Path(tempfile.mkdtemp(prefix=".ria-qa-stage-", dir=resolved_dst.parent))
+    os.chmod(tmp_stage, private_dir_mode)
+    try:
+        copy_task_tree_safe(src, tmp_stage, skip_env_files=False)
 
-    prod_toml = load_task_toml(resolved_dst)
-    task_id = task_id_from_toml(prod_toml, fallback=src.name)
-    workdir = read_workdir(prod_toml)
-    qa_notes = load_qa_notes(resolved_dst)
+        prod_toml = load_task_toml(tmp_stage)
+        task_id = task_id_from_toml(prod_toml, fallback=src.name)
+        workdir = read_workdir(prod_toml)
+        qa_notes = load_qa_notes(tmp_stage)
 
-    snapshot_dir = mirror_task_without_secrets(resolved_dst)
-    has_verifier_venv = has_verifier_venv_files(snapshot_dir)
+        snapshot_dir = mirror_task_without_secrets(tmp_stage)
+        has_verifier_venv = has_verifier_venv_files(snapshot_dir)
 
-    append_qa_layers_to_dockerfile(
-        resolved_dst, workdir=workdir, has_verifier_venv=has_verifier_venv
-    )
-    write_qa_task_toml(resolved_dst, prod_toml, workdir=workdir)
-    write_qa_instruction(
-        resolved_dst,
-        task_id,
-        workdir=workdir,
-        qa_notes=qa_notes,
-        has_verifier_venv=has_verifier_venv,
-    )
+        append_qa_layers_to_dockerfile(
+            tmp_stage, workdir=workdir, has_verifier_venv=has_verifier_venv
+        )
+        write_qa_task_toml(tmp_stage, prod_toml, workdir=workdir)
+        write_qa_instruction(
+            tmp_stage,
+            task_id,
+            workdir=workdir,
+            qa_notes=qa_notes,
+            has_verifier_venv=has_verifier_venv,
+        )
+        if dst.is_symlink():
+            raise ValueError(f"QA staging destination cannot be a symlink: {dst}")
+        if resolved_dst.exists():
+            shutil.rmtree(resolved_dst)
+        os.rename(tmp_stage, resolved_dst)
+    except BaseException:
+        if tmp_stage.exists():
+            shutil.rmtree(tmp_stage)
+        raise
     return resolved_dst
 
 

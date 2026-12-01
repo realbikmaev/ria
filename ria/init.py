@@ -132,13 +132,34 @@ class {pkg}(task):
 
 
 def reject_existing_project(root: Path, pkg_dir: Path) -> None:
-    collisions = [
+    if root.is_symlink():
+        raise ValueError(f"target project root cannot be a symlink: {root}")
+    symlink_targets = [
+        path
+        for path in (
+            root / "pyproject.toml",
+            root / "ria.toml",
+            root / ".gitignore",
+            pkg_dir,
+            pkg_dir / "__init__.py",
+            pkg_dir / "task.py",
+            pkg_dir / "solve.sh",
+            pkg_dir / "test",
+            pkg_dir / "test" / "pass",
+            pkg_dir / "test" / "fail",
+        )
+        if path.is_symlink()
+    ]
+    if symlink_targets:
+        joined = ", ".join(str(path) for path in symlink_targets)
+        raise ValueError(f"refusing to follow symlink in target project: {joined}")
+    existing = [
         path
         for path in (root / "pyproject.toml", root / "ria.toml", pkg_dir)
         if path.exists()
     ]
-    if collisions:
-        joined = ", ".join(str(path) for path in collisions)
+    if existing:
+        joined = ", ".join(str(path) for path in existing)
         raise FileExistsError(f"target project already initialized: {joined}")
 
 
@@ -161,7 +182,10 @@ def write_starter_package(pkg_dir: Path, pkg: str) -> None:
 def init_project(name: str, *, into: Path | None = None) -> Path:
     """Scaffold a minimal flat ria task project."""
     slug, pkg = normalize_project_name(name)
-    root = (into if into is not None else Path.cwd()) / slug
+    base = into if into is not None else Path.cwd()
+    if base.is_symlink():
+        raise ValueError(f"target parent directory cannot be a symlink: {base}")
+    root = base / slug
     pkg_dir = root / pkg
     reject_existing_project(root, pkg_dir)
     write_project_root_files(root, slug)

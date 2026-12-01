@@ -8,23 +8,36 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, cast
+from typing import BinaryIO, Protocol, Self, cast
 
 copy_chunk_bytes = 65_536
 file_mode = 0o644
 exec_mode = 0o755
 private_file_mode = 0o600
+private_exec_mode = 0o700
 private_dir_mode = 0o700
 exec_bit_mask = 0o111
 write_bit_mask = 0o222
+group_other_mask = 0o077
 max_metadata_file_bytes = 256 * 1024
+min_scan_entry_slack = 256
 safe_open_flags = (
     os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 )
+safe_write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 safe_dir_open_flags = (
     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
 task_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+dotenv_export_re = re.compile(r"^export\s+")
+
+
+class dir_scanner(Protocol):
+    def __iter__(self) -> Self: ...
+
+    def __next__(self) -> os.DirEntry[str]: ...
+
+    def close(self) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,11 +53,15 @@ class tree_limits:
 @dataclass(slots=True)
 class dir_walk_frame:
     fd: int
-    names: list[str]
-    index: int
+    scanner: dir_scanner
     dst: Path
     rel_prefix: PurePosixPath
     depth: int
+
+
+def is_env_secret_filename(name: str) -> bool:
+    lower = name.lower()
+    return lower == ".env" or lower.startswith(".env.") or lower.endswith(".env")
 
 
 def validate_task_id(task_id: str) -> str:
@@ -123,6 +140,14 @@ def read_regular_text(
     return b"".join(chunks).decode("utf-8")
 
 
+def choose_copy_mode(st: os.stat_result, *, preserve_exec: bool) -> int:
+    is_private = (st.st_mode & group_other_mask) == 0
+    is_exec = preserve_exec and bool(st.st_mode & exec_bit_mask)
+    if is_private:
+        return private_exec_mode if is_exec else private_file_mode
+    return exec_mode if is_exec else file_mode
+
+
 def copy_regular_file(
     src: str | Path,
     dst: Path,
@@ -134,7 +159,6 @@ def copy_regular_file(
     dir_fd: int | None = None,
 ) -> int:
     written = 0
-    mode = file_mode
     with open_regular_file_checked(
         src,
         max_bytes=remaining_bytes,
@@ -142,18 +166,40 @@ def copy_regular_file(
         context=context,
         dir_fd=dir_fd,
     ) as (reader, st):
-        if preserve_exec and (st.st_mode & exec_bit_mask):
-            mode = exec_mode
+        mode = choose_copy_mode(st, preserve_exec=preserve_exec)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        with dst.open("wb") as writer:
-            while chunk := reader.read(copy_chunk_bytes):
-                written += len(chunk)
-                if written > remaining_bytes:
-                    raise ValueError(f"{context} exceeds max_bytes limit at: {label}")
-                _ = writer.write(chunk)
-    if preserve_exec:
-        os.chmod(dst, mode)
+        out_fd = os.open(dst, safe_write_flags, mode)
+        try:
+            os.fchmod(out_fd, mode)
+            with os.fdopen(out_fd, "wb") as writer:
+                out_fd = -1
+                while chunk := reader.read(copy_chunk_bytes):
+                    written += len(chunk)
+                    if written > remaining_bytes:
+                        raise ValueError(
+                            f"{context} exceeds max_bytes limit at: {label}"
+                        )
+                    _ = writer.write(chunk)
+        finally:
+            if out_fd >= 0:
+                os.close(out_fd)
     return written
+
+
+def open_walk_frame(
+    fd: int,
+    dst: Path,
+    rel_prefix: PurePosixPath,
+    depth: int,
+) -> dir_walk_frame:
+    scanner: dir_scanner = os.scandir(fd)
+    return dir_walk_frame(
+        fd=fd,
+        scanner=scanner,
+        dst=dst,
+        rel_prefix=rel_prefix,
+        depth=depth,
+    )
 
 
 def copy_dir_fd_checked(
@@ -176,28 +222,35 @@ def copy_dir_fd_checked(
     files_seen = 0
     dirs_seen = 0
     bytes_seen = 0
+    entries_seen = 0
+    max_entries = (limits.max_files + limits.max_dirs) * 2 + min_scan_entry_slack
     stack = [
-        dir_walk_frame(
-            fd=root_fd,
-            names=sorted(os.listdir(root_fd)),
-            index=0,
-            dst=dst,
-            rel_prefix=rel_root if rel_root is not None else PurePosixPath(),
-            depth=0,
+        open_walk_frame(
+            root_fd,
+            dst,
+            rel_root if rel_root is not None else PurePosixPath(),
+            0,
         )
     ]
 
     try:
         while stack:
             frame = stack[-1]
-            if frame.index >= len(frame.names):
+            entry = next(frame.scanner, None)
+            if entry is None:
                 finished = stack.pop()
+                finished.scanner.close()
                 if finished.fd != root_fd:
                     os.close(finished.fd)
                 continue
 
-            name = frame.names[frame.index]
-            frame.index += 1
+            entries_seen += 1
+            if entries_seen > max_entries:
+                raise ValueError(
+                    f"{context} exceeds directory entry scan cap ({max_entries})"
+                )
+
+            name = entry.name
             entry_rel = frame.rel_prefix / name
             rel = entry_rel.as_posix()
             entry_st = os.stat(name, dir_fd=frame.fd, follow_symlinks=False)
@@ -221,18 +274,16 @@ def copy_dir_fd_checked(
                     child_fd = open_dir_checked(
                         name, label=rel, context=context, dir_fd=frame.fd
                     )
-                    next_dst = frame.dst / name
-                    next_dst.mkdir(parents=True, exist_ok=True)
-                    stack.append(
-                        dir_walk_frame(
-                            fd=child_fd,
-                            names=sorted(os.listdir(child_fd)),
-                            index=0,
-                            dst=next_dst,
-                            rel_prefix=entry_rel,
-                            depth=next_depth,
+                    try:
+                        next_dst = frame.dst / name
+                        next_dst.mkdir(parents=True, exist_ok=True)
+                        child_frame = open_walk_frame(
+                            child_fd, next_dst, entry_rel, next_depth
                         )
-                    )
+                    except BaseException:
+                        os.close(child_fd)
+                        raise
+                    stack.append(child_frame)
                 case stat.S_IFREG:
                     if skip_file is not None and skip_file(name):
                         continue
@@ -255,6 +306,7 @@ def copy_dir_fd_checked(
                     raise ValueError(f"special file refused in {context}: {rel}")
     finally:
         for leftover in stack:
+            leftover.scanner.close()
             if leftover.fd != root_fd:
                 os.close(leftover.fd)
 
@@ -291,23 +343,67 @@ def copy_tree_checked(
         os.close(root_fd)
 
 
-def parse_dotenv(text: str) -> dict[str, str]:
-    values: dict[str, str] = {}
+def decode_double_quoted_dotenv(raw: str) -> str:
+    idx = 1
+    escaped = False
+    while idx < len(raw):
+        ch = raw[idx]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = raw[: idx + 1]
+            try:
+                parsed = cast(object, json.loads(quoted))
+                return parsed if isinstance(parsed, str) else raw[1:idx]
+            except json.JSONDecodeError:
+                return raw[1:idx]
+        idx += 1
+    return raw[1:]
+
+
+def decode_single_quoted_dotenv(raw: str) -> str:
+    closing = raw.find("'", 1)
+    if closing != -1:
+        return raw[1:closing]
+    return raw[1:]
+
+
+def strip_unquoted_dotenv_comment(raw: str) -> str:
+    for idx, ch in enumerate(raw):
+        if ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].rstrip()
+    return raw.rstrip()
+
+
+def parse_dotenv_value(raw_value: str) -> str:
+    stripped = raw_value.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith('"'):
+        return decode_double_quoted_dotenv(stripped)
+    if stripped.startswith("'"):
+        return decode_single_quoted_dotenv(stripped)
+    return strip_unquoted_dotenv_comment(stripped)
+
+
+def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, raw_value = line.split("=", 1)
-        key = key.strip()
+        raw_key, raw_value = line.split("=", 1)
+        key = dotenv_export_re.sub("", raw_key.strip()).strip()
         if not key:
             continue
-        try:
-            parsed = cast(object, json.loads(raw_value))
-            value = parsed if isinstance(parsed, str) else raw_value
-        except json.JSONDecodeError:
-            value = raw_value
-        values[key] = value
-    return values
+        entries.append((key, parse_dotenv_value(raw_value)))
+    return entries
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    return dict(parse_dotenv_entries(text))
 
 
 def write_executable(path: Path, text: str) -> None:

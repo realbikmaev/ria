@@ -2,6 +2,7 @@ import hashlib
 import json
 import random
 import secrets
+from collections.abc import Mapping
 from pathlib import Path
 from typing import ClassVar, Self, cast, final, override
 
@@ -15,6 +16,7 @@ seed_bits = 64
 derived_seed_bytes = 4
 config_json_indent = 2
 config_envelope_keys = frozenset({"seed", "config"})
+config_envelope_with_overrides_keys = frozenset({"seed", "config", "overrides"})
 
 
 class phase(axis):
@@ -125,20 +127,28 @@ class task(BaseModel):
         """Enumerate all axis combinations, group invalid combos, and run optional prune."""
         return generate_tasks(cls, prune=prune, **knobs)
 
-    def dump_config(self, *, seed: int | None = None) -> str:
+    def dump_config(
+        self,
+        *,
+        seed: int | None = None,
+        overrides: Mapping[str, object] | None = None,
+    ) -> str:
         """Serialize `{seed, config}` envelope (excluding computed fields) to JSON."""
         if seed is not None:
             _ = self.bind_seed(seed)
         actual_seed = self._rng.ensure()[0]
         computed = set(type(self).model_computed_fields)
         config = self.model_dump(mode="json", exclude=computed)
-        return json.dumps(
-            {"seed": actual_seed, "config": config}, indent=config_json_indent
-        )
+        envelope: dict[str, object] = {"seed": actual_seed, "config": config}
+        if overrides:
+            envelope["overrides"] = dict(overrides)
+        return json.dumps(envelope, indent=config_json_indent)
 
     @classmethod
-    def load_config(cls, source: str | Path) -> Self:
-        """Validate a `{task.id}.json` envelope or file path back into this task class."""
+    def load_config_with_overrides(
+        cls, source: str | Path
+    ) -> tuple[Self, dict[str, object]]:
+        """Validate a `{task.id}.json` envelope into `(task, harbor_overrides)`."""
         raw = source.read_text(encoding="utf-8") if isinstance(source, Path) else source
         parsed = cast(object, json.loads(raw))
         if not isinstance(parsed, dict):
@@ -146,14 +156,28 @@ class task(BaseModel):
                 "task config JSON must be an object with 'seed' and 'config'"
             )
         payload = cast(dict[str, object], parsed)
-        if frozenset(payload) != config_envelope_keys:
+        keys = frozenset(payload)
+        if keys not in {config_envelope_keys, config_envelope_with_overrides_keys}:
             raise ValueError(
                 "task config JSON must contain exactly 'seed' and 'config'"
             )
+        raw_overrides = payload.get("overrides", {})
+        if not isinstance(raw_overrides, dict):
+            raise TypeError("task config 'overrides' must be a JSON object")
+        overrides = {
+            str(key): val
+            for key, val in cast(dict[object, object], raw_overrides).items()
+        }
         match payload["seed"]:
             case bool():
                 raise TypeError("task config 'seed' must be an integer")
             case int() as seed:
-                return cls.model_validate(payload["config"]).bind_seed(seed)
+                return cls.model_validate(payload["config"]).bind_seed(seed), overrides
             case _:
                 raise TypeError("task config 'seed' must be an integer")
+
+    @classmethod
+    def load_config(cls, source: str | Path) -> Self:
+        """Validate a `{task.id}.json` envelope or file path back into this task class."""
+        item, _ = cls.load_config_with_overrides(source)
+        return item

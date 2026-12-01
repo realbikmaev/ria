@@ -3,10 +3,13 @@ import importlib.metadata
 import importlib.util
 import inspect
 import json
+import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -17,9 +20,17 @@ from typing import cast
 from pydantic import BaseModel
 
 from ria.container import container, dockerfile_unpinned_refs, image
-from ria.fs import exec_mode, write_executable
+from ria.fs import (
+    copy_regular_file,
+    copy_tree_checked,
+    is_env_secret_filename,
+    read_regular_text,
+    tree_limits,
+    validate_task_id,
+    write_executable,
+)
 from ria.generator import generator
-from ria.harbor import harbor, submission
+from ria.harbor import harbor, submission, validate_extra_toml
 from ria.task import task
 from ria.toml import dump_toml, dump_yaml
 
@@ -27,7 +38,16 @@ uv_image = "ghcr.io/astral-sh/uv@sha256:cf4eedcaa81655197f625739489effcbe71b61ce
 uv_sync_flags = "--frozen --no-install-project --no-dev"
 harbor_schema_version = "1.4"
 qa_notes_rel_path = Path("environment") / "ria" / "qa_notes.txt"
-task_source_ignore = ("__pycache__", "*.pyc", ".DS_Store")
+task_source_ignored_dirs = frozenset(
+    {"__pycache__", ".git", ".venv", "test", "tests", "job", "tasks", "dist", "build"}
+)
+task_source_ignored_files = frozenset({".DS_Store", "solve.sh"})
+source_copy_limits = tree_limits(
+    max_depth=32,
+    max_files=10_000,
+    max_dirs=2_000,
+    max_bytes=256 * 1024 * 1024,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,9 +76,13 @@ def parse_override_value(raw: str) -> object:
 
 def parse_set_args(
     items: Sequence[str],
+    *,
+    task_cls: type[task] | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     knobs: dict[str, object] = {}
     harbor_overrides: dict[str, object] = {}
+    task_fields = task_cls.field_names() if task_cls is not None else frozenset[str]()
+    harbor_fields = frozenset(harbor.model_fields)
     for entry in items:
         if "=" not in entry:
             raise ValueError(f"--set expects key=value, got {entry!r}")
@@ -67,7 +91,7 @@ def parse_set_args(
         if not key:
             raise ValueError(f"--set key must be non-empty, got {entry!r}")
         value = parse_override_value(raw_value)
-        if "." in key:
+        if "." in key or (key not in task_fields and key in harbor_fields):
             harbor_overrides[key] = value
         else:
             knobs[key] = value
@@ -101,8 +125,8 @@ def replace_model_path[m: BaseModel](
 def apply_harbor_overrides(spec: harbor, overrides: Mapping[str, object]) -> harbor:
     updated = spec
     for path, value in overrides.items():
-        parts = [part for part in path.split(".") if part]
-        if not parts:
+        parts = path.split(".")
+        if not parts or any(not part for part in parts):
             raise ValueError(f"invalid override path: {path!r}")
         updated = replace_model_path(updated, parts, value)
     return updated
@@ -125,11 +149,28 @@ def deep_merge(
     return merged
 
 
+def is_safe_package_dir(directory: Path) -> bool:
+    if directory == directory.parent or directory.is_symlink():
+        return False
+    init_file = directory / "__init__.py"
+    try:
+        dir_st = os.lstat(directory)
+        init_st = os.lstat(init_file)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(dir_st.st_mode) or not stat.S_ISREG(init_st.st_mode):
+        return False
+    if dir_st.st_mode & stat.S_IWOTH:
+        return False
+    euid = os.geteuid()
+    return euid == 0 or (dir_st.st_uid == euid and init_st.st_uid == euid)
+
+
 def package_root_for(file_path: Path) -> Path | None:
-    if not (file_path.parent / "__init__.py").is_file():
+    if not is_safe_package_dir(file_path.parent):
         return None
     pkg = file_path.parent
-    while (pkg.parent / "__init__.py").is_file():
+    while is_safe_package_dir(pkg.parent):
         pkg = pkg.parent
     return pkg
 
@@ -305,16 +346,42 @@ def copy_ria_runtime(dst: Path) -> None:
     )
 
 
+def is_ignored_task_source_file(name: str) -> bool:
+    return (
+        name in task_source_ignored_files
+        or name.endswith(".pyc")
+        or is_env_secret_filename(name)
+    )
+
+
+def is_ignored_task_source_dir(rel: PurePosixPath) -> bool:
+    return any(
+        part in task_source_ignored_dirs or is_env_secret_filename(part)
+        for part in rel.parts
+    )
+
+
 def copy_task_source(source: task_source, *, ria_src_dir: Path) -> None:
     ria_src_dir.mkdir(parents=True, exist_ok=True)
     if source.is_package:
-        _ = shutil.copytree(
+        copy_tree_checked(
             source.path,
             ria_src_dir / source.path.name,
-            ignore=shutil.ignore_patterns(*task_source_ignore),
+            limits=source_copy_limits,
+            context="task source",
+            skip_file=is_ignored_task_source_file,
+            skip_dir=is_ignored_task_source_dir,
+            preserve_exec=True,
         )
     else:
-        _ = shutil.copy2(source.path, ria_src_dir / source.path.name)
+        _ = copy_regular_file(
+            source.path,
+            ria_src_dir / source.path.name,
+            remaining_bytes=source_copy_limits.max_bytes,
+            label=source.path.name,
+            context="task source",
+            preserve_exec=True,
+        )
 
 
 def copy_venv_files(venv_dir: Path, dst_dir: Path) -> None:
@@ -325,8 +392,20 @@ def copy_venv_files(venv_dir: Path, dst_dir: Path) -> None:
     if not uv_lock.is_file():
         raise FileNotFoundError(f"venv uv.lock not found: {uv_lock}")
     dst_dir.mkdir(parents=True, exist_ok=True)
-    _ = shutil.copy2(pyproject, dst_dir / "pyproject.toml")
-    _ = shutil.copy2(uv_lock, dst_dir / "uv.lock")
+    _ = copy_regular_file(
+        pyproject,
+        dst_dir / "pyproject.toml",
+        remaining_bytes=source_copy_limits.max_bytes,
+        label=str(pyproject),
+        context="venv pyproject.toml",
+    )
+    _ = copy_regular_file(
+        uv_lock,
+        dst_dir / "uv.lock",
+        remaining_bytes=source_copy_limits.max_bytes,
+        label=str(uv_lock),
+        context="venv uv.lock",
+    )
 
 
 def ensure_image_pinned(
@@ -405,7 +484,7 @@ def stage_image_steps(box: container, context_dir: Path) -> list[str]:
             case "apt":
                 pkgs = " ".join(shlex.quote(pkg) for pkg in step.args)
                 lines.append(
-                    f"RUN apt-get update && apt-get install -y --no-install-recommends {pkgs} && rm -rf /var/lib/apt/lists/*"
+                    f"RUN apt-get update && apt-get install -y --no-install-recommends -- {pkgs} && rm -rf /var/lib/apt/lists/*"
                 )
             case "env":
                 key, value = step.args
@@ -415,17 +494,37 @@ def stage_image_steps(box: container, context_dir: Path) -> list[str]:
             case "copy":
                 src_raw, dst = step.args
                 src_path = Path(src_raw)
-                if not src_path.exists():
-                    raise FileNotFoundError(f"image.copy source not found: {src_path}")
+                try:
+                    src_st = os.lstat(src_path)
+                except FileNotFoundError as err:
+                    raise FileNotFoundError(
+                        f"image.copy source not found: {src_path}"
+                    ) from err
+                if stat.S_ISLNK(src_st.st_mode):
+                    raise ValueError(f"symlink refused in image.copy: {src_path}")
                 rel_name = f"{copy_index}_{src_path.name}"
                 copy_index += 1
                 staged = context_dir / "files" / rel_name
                 staged.parent.mkdir(parents=True, exist_ok=True)
-                if src_path.is_dir():
-                    _ = shutil.copytree(src_path, staged)
+                if stat.S_ISDIR(src_st.st_mode):
+                    copy_tree_checked(
+                        src_path,
+                        staged,
+                        limits=source_copy_limits,
+                        context="image.copy",
+                        preserve_exec=True,
+                    )
                 else:
-                    _ = shutil.copy2(src_path, staged)
-                lines.append(f"COPY files/{rel_name} {dst}")
+                    _ = copy_regular_file(
+                        src_path,
+                        staged,
+                        remaining_bytes=source_copy_limits.max_bytes,
+                        label=str(src_path),
+                        context="image.copy",
+                        preserve_exec=True,
+                    )
+                copy_args = json.dumps([f"files/{rel_name}", dst])
+                lines.append(f"COPY {copy_args}")
     return lines
 
 
@@ -447,13 +546,19 @@ def render_venv_layers(box: container, context_dir: Path) -> list[str]:
 def render_non_root_user_layer(user: str | int) -> list[str]:
     if not isinstance(user, str) or user == "root":
         return []
-    user_name = user.split(":", 1)[0]
+    user_name, sep, group_name = user.partition(":")
     if user_name.isdigit():
         return []
     quoted = shlex.quote(user_name)
-    return [
-        f'RUN (id -u {quoted} >/dev/null 2>&1 || useradd -m -s /bin/bash {quoted}) && test "$(id -u {quoted})" -ne 0'
+    checks = [
+        f"(id -u {quoted} >/dev/null 2>&1 || useradd -m -s /bin/bash {quoted})",
+        f'test "$(id -u {quoted})" -ne 0',
+        f'test "$(id -g {quoted})" -ne 0',
     ]
+    if sep and group_name and not group_name.isdigit():
+        quoted_group = shlex.quote(group_name)
+        checks.append(f'test "$(getent group {quoted_group} | cut -d: -f3)" -ne 0')
+    return ["RUN " + " && ".join(checks)]
 
 
 def prepare_context_and_dockerfile(
@@ -517,7 +622,7 @@ def render_compose(sidecar: container, *, allow_unpinned: bool = False) -> str:
     if sidecar.env:
         service["environment"] = dict(sidecar.env)
     if sidecar.ports:
-        service["ports"] = [f"{port}:{port}" for port in sidecar.ports]
+        service["ports"] = [f"127.0.0.1:{port}:{port}" for port in sidecar.ports]
     if sidecar.command:
         service["command"] = list(sidecar.command)
     if sidecar.gpus is not None and sidecar.gpus > 0:
@@ -564,8 +669,10 @@ def render_environment_table(
     item: task, spec: harbor, *, task_spec: str
 ) -> dict[str, object]:
     assert spec.agent.workdir is not None
+    safe_id = validate_task_id(item.id)
     agent_ria = ria_bin_path(spec.agent.container)
-    setup_cmd = f"{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config /ria/{item.id}.json"
+    config_arg = shlex.quote(f"/ria/{safe_id}.json")
+    setup_cmd = f"{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config {config_arg}"
     table: dict[str, object] = {
         **network_fields(spec.setup.hosts, default="public"),
         **container_resource_fields(spec.agent.container),
@@ -594,20 +701,22 @@ def render_verifier_table(spec: harbor) -> dict[str, object]:
     verifier_env = {**spec.verifier.container.env, **spec.verifier.env}
     if verifier_env:
         table["env"] = verifier_env
-    if spec.verifier.container != spec.agent.container:
-        table["environment"] = {
-            **container_resource_fields(spec.verifier.container),
-            "workdir": spec.verifier.workdir,
-        }
+    verifier_env_table: dict[str, object] = {
+        **network_fields(spec.verifier.hosts),
+        **container_resource_fields(spec.verifier.container),
+        "workdir": spec.verifier.workdir,
+    }
+    table["environment"] = verifier_env_table
     return table
 
 
 def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
+    safe_id = validate_task_id(item.id)
     root: dict[str, object] = {
         "schema_version": harbor_schema_version,
-        "metadata": {"task_id": item.id, **spec.metadata},
+        "metadata": {**spec.metadata, "task_id": safe_id},
     }
     if spec.submissions:
         subs = cast(tuple[submission, ...], spec.submissions)
@@ -622,6 +731,7 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     }
     root["verifier"] = render_verifier_table(spec)
     if spec.extra_toml:
+        validate_extra_toml(spec.extra_toml)
         root = deep_merge(root, spec.extra_toml)
     return dump_toml(root)
 
@@ -629,16 +739,22 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
 def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
     assert spec.agent.workdir is not None
     assert spec.verifier.workdir is not None
+    safe_id = validate_task_id(item.id)
     quoted = shlex.quote(task_spec)
+    config_arg = shlex.quote(f"/ria/{safe_id}.json")
     verifier_ria = ria_bin_path(spec.verifier.container)
     agent_workdir = shlex.quote(spec.agent.workdir)
     verifier_workdir = shlex.quote(
         spec.verifier.workdir if spec.verifier.workdir != "/" else spec.agent.workdir
     )
-    return f"""#!/usr/bin/env bash
+    return f"""#!/bin/bash
 set -euo pipefail
-for var in "${{!LD_@}}" "${{!PYTHON@}}" BASH_ENV ENV CDPATH IFS TMPDIR TEMP TMP; do
-  unset "$var"
+cd /
+while IFS= read -r ria_fn; do
+  unset -f "$ria_fn" 2>/dev/null || true
+done < <(compgen -A function)
+for var in "${{!LD_@}}" "${{!PYTHON@}}" "${{!BASH_FUNC_@}}" BASH_ENV ENV CDPATH IFS TMPDIR TEMP TMP SHELLOPTS BASHOPTS PS4; do
+  unset "$var" 2>/dev/null || true
 done
 export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1
 ria_blocked_agent={agent_workdir}
@@ -671,8 +787,8 @@ while IFS= read -r -d ':' ria_dir; do
     ria_meta="$("$ria_stat" "$ria_stat_fmt" "$ria_stat_spec" "$ria_resolved" 2>/dev/null)" || continue
     ria_uid="${{ria_meta%% *}}"
     ria_perm="${{ria_meta##* }}"
-    (( (8#${{ria_perm}} & 2) == 0 )) || continue
-    if (( EUID == 0 )) && [[ "$ria_uid" != "0" ]]; then
+    (( (8#${{ria_perm}} & 18) == 0 )) || continue
+    if [[ "$ria_uid" != "0" && "$ria_uid" != "$EUID" ]]; then
       continue
     fi
   else
@@ -684,8 +800,8 @@ while IFS= read -r -d ':' ria_dir; do
   ria_clean_path="${{ria_clean_path:+${{ria_clean_path}}:}}${{ria_resolved}}"
 done <<< "${{PATH:-}}:"
 export PATH="${{ria_clean_path:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}}"
-{verifier_ria} setup --phase verifier --task {quoted} --config /ria/{item.id}.json
-{verifier_ria} grade --task {quoted} --config /ria/{item.id}.json
+{verifier_ria} setup --phase verifier --task {quoted} --config {config_arg}
+{verifier_ria} grade --task {quoted} --config {config_arg}
 """
 
 
@@ -712,10 +828,10 @@ def copy_optional_solve_script(task_dir: Path, solve: Path | None) -> None:
         return
     if not solve.is_file():
         raise FileNotFoundError(f"solve script not found: {solve}")
-    solve_dst = task_dir / "solution" / "solve.sh"
-    solve_dst.parent.mkdir(parents=True, exist_ok=True)
-    _ = shutil.copy2(solve, solve_dst)
-    solve_dst.chmod(exec_mode)
+    content = read_regular_text(
+        solve, max_bytes=source_copy_limits.max_bytes, context="solve script"
+    )
+    write_executable(task_dir / "solution" / "solve.sh", content)
 
 
 def build_task(
@@ -728,6 +844,7 @@ def build_task(
     allow_unpinned: bool = False,
 ) -> Path:
     """Emit a single vanilla Harbor `tasks/<id>/` directory."""
+    safe_id = validate_task_id(item.id)
     spec = (
         apply_harbor_overrides(item.build(), overrides) if overrides else item.build()
     )
@@ -736,13 +853,15 @@ def build_task(
     assert spec.verifier.user is not None
     assert spec.verifier.workdir is not None
 
-    task_dir = into / item.id
+    task_dir = into / safe_id
+    if task_dir.is_symlink():
+        raise ValueError(f"task output path cannot be a symlink: {task_dir}")
     if task_dir.exists():
         shutil.rmtree(task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
 
     source = resolve_task_source(type(item))
-    config_json = item.dump_config(seed=seed)
+    config_json = item.dump_config(seed=seed, overrides=overrides)
 
     write_instruction(task_dir, item, with_hints=with_hints)
     _ = (task_dir / "task.toml").write_text(
@@ -754,7 +873,7 @@ def build_task(
     prepare_context_and_dockerfile(
         spec.agent.container,
         context_dir=env_dir,
-        task_id=item.id,
+        task_id=safe_id,
         config_json=config_json,
         source=source,
         user=spec.agent.user,
@@ -780,7 +899,7 @@ def build_task(
         prepare_context_and_dockerfile(
             spec.verifier.container,
             context_dir=tests_dir,
-            task_id=item.id,
+            task_id=safe_id,
             config_json=config_json,
             source=source,
             user=spec.verifier.user,
@@ -796,8 +915,12 @@ def run_harbor_lint(task_dirs: Sequence[Path]) -> None:
     harbor_bin = shutil.which("harbor")
     if harbor_bin is None or not task_dirs:
         return
-    cmd = [harbor_bin, "lint", *(str(path) for path in task_dirs)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    resolved = [str(path.resolve()) for path in task_dirs]
+    cmd = [harbor_bin, "lint", "--", *resolved]
+    with tempfile.TemporaryDirectory(prefix="ria-lint-") as lint_cwd:
+        proc = subprocess.run(
+            cmd, cwd=lint_cwd, capture_output=True, text=True, check=False
+        )
     if proc.returncode != 0:
         output = (proc.stdout + "\n" + proc.stderr).strip()
         raise RuntimeError(f"harbor lint failed:\n{output}")
@@ -816,7 +939,7 @@ def build_tasks(
 ) -> build_result:
     """Resolve a task template, enumerate tasks, emit Harbor dirs, and lint."""
     task_cls = resolve_task_class(target)
-    knobs, harbor_overrides = parse_set_args(overrides)
+    knobs, harbor_overrides = parse_set_args(overrides, task_cls=task_cls)
     gen = task_cls.generate(prune=prune, **knobs)
     if dry_run:
         return build_result(gen=gen, written=[])

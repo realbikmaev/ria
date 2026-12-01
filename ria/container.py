@@ -1,3 +1,4 @@
+import math
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -5,16 +6,41 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ria.fs import read_regular_text
+
 sha256_prefix = "@sha256:"
 sha256_digest_re = re.compile(r"[0-9a-f]{64}")
+env_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+parser_directive_re = re.compile(r"^#\s*([A-Za-z]+)\s*=\s*(.+?)\s*$")
+heredoc_re = re.compile(r"<<(-)?(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 min_port = 1
 max_port = 65_535
+ascii_space = 32
+ascii_del = 127
 copy_from_flag_prefix = "--from="
+run_mount_flag_prefix = "--mount="
 dockerfile_as_min_tokens = 3
+env_step_arity = 2
+copy_step_arity = 2
+run_step_arity = 1
+
+
+def has_control_chars(value: str) -> bool:
+    return any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in value)
 
 
 def is_clean_token(value: str) -> bool:
-    return bool(value.strip()) and not any(ch.isspace() for ch in value)
+    return (
+        bool(value.strip())
+        and not has_control_chars(value)
+        and not any(ch.isspace() for ch in value)
+    )
+
+
+def validate_env_key(key: str, *, label: str = "env var") -> str:
+    if not env_key_re.fullmatch(key):
+        raise ValueError(f"invalid {label} name: {key!r}")
+    return key
 
 
 def is_digest_pinned_ref(ref: str) -> bool:
@@ -22,33 +48,110 @@ def is_digest_pinned_ref(ref: str) -> bool:
     return bool(sep and sha256_digest_re.fullmatch(digest))
 
 
-def logical_dockerfile_lines(text: str) -> list[str]:
+def parse_dockerfile_directives(
+    raw_lines: list[str],
+) -> tuple[str, list[str], int]:
+    escape_char = "\\"
+    unpinned_directives: list[str] = []
+    seen_directives: set[str] = set()
+    idx = 0
+    while idx < len(raw_lines):
+        stripped = raw_lines[idx].strip()
+        match = parser_directive_re.match(stripped)
+        if match is None:
+            break
+        key = match.group(1).lower()
+        val = match.group(2).strip()
+        if key not in {"escape", "syntax"} or key in seen_directives:
+            break
+        seen_directives.add(key)
+        if key == "escape" and val in {"\\", "`"}:
+            escape_char = val
+        elif key == "syntax" and not is_digest_pinned_ref(val):
+            unpinned_directives.append(val)
+        idx += 1
+    return escape_char, unpinned_directives, idx
+
+
+def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
+    found: list[tuple[str, bool]] = []
+    for match in heredoc_re.finditer(line):
+        strip_tabs = match.group(1) == "-"
+        delimiter = match.group(3)
+        found.append((delimiter, strip_tabs))
+    return found
+
+
+def logical_dockerfile_lines(
+    text: str, *, escape_char: str = "\\", start_idx: int = 0
+) -> list[str]:
+    raw_lines = text.splitlines()
     logical: list[str] = []
     pending = ""
-    for raw_line in text.splitlines():
+    heredoc_queue: list[tuple[str, bool]] = []
+    for raw_line in raw_lines[start_idx:]:
+        if heredoc_queue:
+            delim, strip_tabs = heredoc_queue[0]
+            candidate = raw_line.lstrip("\t") if strip_tabs else raw_line
+            if candidate == delim:
+                _ = heredoc_queue.pop(0)
+            continue
         stripped = raw_line.strip()
-        if not pending and (not stripped or stripped.startswith("#")):
+        if not stripped or stripped.startswith("#"):
             continue
-        if pending and stripped.startswith("#"):
-            continue
-        if stripped.endswith("\\"):
+        if stripped.endswith(escape_char):
             pending += stripped[:-1] + " "
             continue
-        logical.append((pending + stripped).strip())
+        completed = (pending + stripped).strip()
         pending = ""
+        logical.append(completed)
+        heredoc_queue.extend(extract_heredoc_delimiters(completed))
     if pending.strip():
         logical.append(pending.strip())
     return logical
 
 
-def dockerfile_unpinned_refs(path: Path) -> tuple[str, ...]:
-    """Return unpinned external image refs from `FROM` and `COPY --from=` lines."""
+def extract_mount_from_sources(tokens: list[str]) -> list[str]:
+    sources: list[str] = []
+    for tok in tokens:
+        if not tok.startswith("--"):
+            break
+        if not tok.lower().startswith(run_mount_flag_prefix):
+            continue
+        spec = tok[len(run_mount_flag_prefix) :]
+        for item in spec.split(","):
+            key, sep, value = item.partition("=")
+            if sep and key.strip().lower() == "from" and value.strip():
+                sources.append(value.strip())
+    return sources
+
+
+def check_external_source(source: str, stages: set[str], unpinned: list[str]) -> None:
+    if (
+        source
+        and not source.isdigit()
+        and source.lower() != "scratch"
+        and source.lower() not in stages
+        and not is_digest_pinned_ref(source)
+    ):
+        unpinned.append(source)
+
+
+def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
+    """Return unpinned external image refs from directives, `FROM`, `COPY/ADD --from=`, and `RUN --mount=from=`."""
+    raw_lines = text.splitlines()
+    escape_char, unpinned, start_idx = parse_dockerfile_directives(raw_lines)
     stages: set[str] = set()
-    unpinned: list[str] = []
-    for line in logical_dockerfile_lines(path.read_text(encoding="utf-8")):
+    for line in logical_dockerfile_lines(
+        text, escape_char=escape_char, start_idx=start_idx
+    ):
         tokens = line.split()
         if not tokens:
             continue
+        if tokens[0].upper() == "ONBUILD":
+            tokens = tokens[1:]
+            if not tokens:
+                continue
         match tokens[0].upper():
             case "FROM":
                 args = [tok for tok in tokens[1:] if not tok.startswith("--")]
@@ -63,23 +166,25 @@ def dockerfile_unpinned_refs(path: Path) -> tuple[str, ...]:
                     unpinned.append(ref)
                 if len(args) >= dockerfile_as_min_tokens and args[1].upper() == "AS":
                     stages.add(args[2].lower())
-            case "COPY":
+            case "COPY" | "ADD":
                 for tok in tokens[1:]:
                     if not tok.startswith("--"):
                         break
                     if not tok.lower().startswith(copy_from_flag_prefix):
                         continue
                     source = tok[len(copy_from_flag_prefix) :]
-                    if (
-                        source
-                        and not source.isdigit()
-                        and source.lower() not in stages
-                        and not is_digest_pinned_ref(source)
-                    ):
-                        unpinned.append(source)
+                    check_external_source(source, stages, unpinned)
+            case "RUN":
+                for source in extract_mount_from_sources(tokens[1:]):
+                    check_external_source(source, stages, unpinned)
             case _:
                 pass
     return tuple(unpinned)
+
+
+def dockerfile_unpinned_refs(path: Path) -> tuple[str, ...]:
+    """Return unpinned external image refs from a regular Dockerfile."""
+    return dockerfile_unpinned_refs_text(read_regular_text(path, context="Dockerfile"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +193,43 @@ class image_step:
 
     kind: Literal["apt", "env", "run", "copy"]
     args: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        match self.kind:
+            case "apt":
+                if not self.args:
+                    raise ValueError("image.apt() requires at least one package")
+                for pkg in self.args:
+                    if not is_clean_token(pkg) or pkg.startswith("-"):
+                        raise ValueError(f"invalid apt package name: {pkg!r}")
+            case "env":
+                if len(self.args) != env_step_arity:
+                    raise ValueError("image.env() step requires (key, value)")
+                _ = validate_env_key(self.args[0], label="image env var")
+            case "run":
+                if len(self.args) != run_step_arity or not self.args[0].strip():
+                    raise ValueError("image.run() command must be non-empty")
+                if (
+                    "\n" in self.args[0]
+                    or "\r" in self.args[0]
+                    or "\x00" in self.args[0]
+                ):
+                    raise ValueError(
+                        "image.run() command must be a single line without newlines"
+                    )
+            case "copy":
+                if len(self.args) != copy_step_arity:
+                    raise ValueError("image.copy() step requires (src, dst)")
+                src_str, dst_str = self.args
+                if (
+                    not src_str.strip()
+                    or not dst_str.strip()
+                    or has_control_chars(src_str)
+                    or has_control_chars(dst_str)
+                ):
+                    raise ValueError(
+                        f"image.copy() requires clean non-empty src and dst, got {(src_str, dst_str)!r}"
+                    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,17 +319,25 @@ class container(BaseModel):
 
     @model_validator(mode="after")
     def check_resources(self) -> Self:
-        if self.cpus is not None and self.cpus <= 0:
-            raise ValueError(f"cpus must be > 0, got {self.cpus}")
-        if self.gpus is not None and self.gpus < 0:
+        if isinstance(self.cpus, bool) or (
+            self.cpus is not None and (not math.isfinite(self.cpus) or self.cpus <= 0)
+        ):
+            raise ValueError(f"cpus must be > 0 and finite, got {self.cpus}")
+        if isinstance(self.gpus, bool) or (self.gpus is not None and self.gpus < 0):
             raise ValueError(f"gpus must be >= 0, got {self.gpus}")
-        if self.memory_mb is not None and self.memory_mb <= 0:
+        if isinstance(self.memory_mb, bool) or (
+            self.memory_mb is not None and self.memory_mb <= 0
+        ):
             raise ValueError(f"memory_mb must be > 0, got {self.memory_mb}")
-        if self.storage_mb is not None and self.storage_mb <= 0:
+        if isinstance(self.storage_mb, bool) or (
+            self.storage_mb is not None and self.storage_mb <= 0
+        ):
             raise ValueError(f"storage_mb must be > 0, got {self.storage_mb}")
         if self.gpu_types and (self.gpus is None or self.gpus <= 0):
             raise ValueError("gpu_types requires gpus > 0")
+        for key in self.env:
+            _ = validate_env_key(key, label="container env var")
         for port in self.ports:
-            if not min_port <= port <= max_port:
+            if isinstance(port, bool) or not min_port <= port <= max_port:
                 raise ValueError(f"port must be in {min_port}..{max_port}, got {port}")
         return self
