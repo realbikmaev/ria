@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 import time
 import tomllib
 import types
@@ -28,7 +29,12 @@ from ria import (
     stage_qa_task,
     task,
 )
-from ria.codegen import apply_harbor_overrides, package_root_for, render_compose
+from ria.codegen import (
+    apply_harbor_overrides,
+    package_root_for,
+    render_compose,
+    resolve_task_class,
+)
 from ria.container import dockerfile_unpinned_refs, image_step
 from ria.fs import copy_dir_fd_checked, open_dir_checked, parse_dotenv, tree_limits
 from ria.qa import copy_task_tree_safe, verify_no_setup_secrets_leaked
@@ -370,6 +376,61 @@ def test_package_root_for_stops_at_world_writable_parent(tmp_path: Path) -> None
     _ = task_file.write_text("", encoding="utf-8")
 
     assert package_root_for(task_file) == pkg
+
+    grp_parent = tmp_path / "grp_shared"
+    grp_parent.mkdir()
+    os.chmod(grp_parent, 0o775)
+    _ = (grp_parent / "__init__.py").write_text("", encoding="utf-8")
+    grp_pkg = grp_parent / "sdpa_grp"
+    grp_pkg.mkdir()
+    _ = (grp_pkg / "__init__.py").write_text("", encoding="utf-8")
+    grp_task = grp_pkg / "task.py"
+    _ = grp_task.write_text("", encoding="utf-8")
+    assert package_root_for(grp_task) == grp_pkg
+
+    hijack_parent = tmp_path / "sticky_parent"
+    hijack_parent.mkdir()
+    _ = (hijack_parent / "colorsys.py").write_text(
+        'raise RuntimeError("sys.path hijacked")\n', encoding="utf-8"
+    )
+    safe_pkg = hijack_parent / "safe_sdpa"
+    safe_pkg.mkdir()
+    _ = (safe_pkg / "__init__.py").write_text("", encoding="utf-8")
+    _ = (safe_pkg / "helper.py").write_text("tag = 'ok'\n", encoding="utf-8")
+    safe_task = safe_pkg / "task.py"
+    _ = safe_task.write_text(
+        """import colorsys
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+from safe_sdpa.helper import tag
+
+
+class mode(axis):
+    a = ...
+
+
+class safe_demo(task):
+    mode: mode
+
+    @override
+    def instruction(self) -> str:
+        return f"{tag}:{colorsys.rgb_to_hls(1.0, 0.0, 0.0)[0]}"
+
+    @override
+    def build(self) -> harbor:
+        box = container(
+            image=image.from_base(
+                "nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:" + "a" * 64
+            )
+        )
+        return harbor(agent=stage(container=box), verifier=stage(container=box))
+""",
+        encoding="utf-8",
+    )
+    resolved = resolve_task_class(str(safe_task))
+    assert resolved.__name__ == "safe_demo"
+    assert str(hijack_parent) not in sys.path
 
 
 def test_runtime_custody_grades_agent_workdir_handles_surrogates_and_checks_gid_zero(
