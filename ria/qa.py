@@ -1,8 +1,10 @@
+import json
 import os
 import re
 import shlex
 import shutil
 import stat
+import sys
 import tempfile
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -11,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ria.codegen import qa_notes_rel_path, render_venv_sync_run
+from ria.container import parse_dockerfile_directives
 from ria.fs import (
     copy_chunk_bytes,
     copy_tree_checked,
@@ -31,20 +34,30 @@ max_task_tree_depth = 32
 max_task_tree_files = 10_000
 max_task_tree_dirs = 2_000
 max_task_tree_bytes = 256 * 1024 * 1024
+max_total_dotenv_bytes = 1024 * 1024
+max_secret_automaton_nodes = 200_000
 min_secret_scan_len = 4
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
-mirror_dockerfile_rel_paths = (
-    Path("environment") / "Dockerfile",
-    Path("tests") / "Dockerfile",
+mirror_compose_filenames = (
+    "docker-compose.yaml",
+    "docker-compose.yml",
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.override.yaml",
+    "docker-compose.override.yml",
+    "compose.override.yaml",
+    "compose.override.yml",
 )
-mirror_compose_rel_paths = (
-    Path("environment") / "docker-compose.yaml",
-    Path("environment") / "docker-compose.yml",
-    Path("tests") / "docker-compose.yaml",
-    Path("tests") / "docker-compose.yml",
-)
+darwin_system_symlinks = frozenset({Path("/var"), Path("/tmp")})
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+compose_env_header_re = re.compile(r"^(\s*)environment\s*:\s*(.*)$")
+compose_inline_env_map_re = re.compile(r"(environment\s*:\s*)\{([^{}]*)\}")
+compose_inline_env_list_re = re.compile(r"(environment\s*:\s*)\[([^\[\]]*)\]")
 compose_env_kv_re = re.compile(r"^(\s+)([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*$")
+compose_env_list_re = re.compile(r"^(\s*-\s+)(.+?)\s*$")
+compose_anchor_re = re.compile(r"^&[A-Za-z0-9_.-]+\s*")
+dockerfile_env_re = re.compile(r"^\s*ENV\s+(.+)$", re.IGNORECASE)
+dockerfile_legacy_env_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$")
 redacted_placeholder = "<redacted>"
 
 
@@ -110,6 +123,7 @@ def load_qa_notes(task_dir: Path) -> str | None:
 
 def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
+    total_bytes = 0
     for root, dirnames, filenames in os.walk(src, followlinks=False):
         base = Path(root)
         rel_base = base.relative_to(src)
@@ -122,9 +136,18 @@ def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
             if not is_env_secret_filename(name):
                 continue
             env_path = base / name
-            text = read_regular_text(
-                env_path, max_bytes=max_metadata_file_bytes, context="dotenv"
-            )
+            remaining = max_total_dotenv_bytes - total_bytes
+            if remaining <= 0:
+                raise ValueError(
+                    f"QA dotenv secret scan exceeds total byte cap ({max_total_dotenv_bytes})"
+                )
+            file_limit = min(max_metadata_file_bytes, remaining)
+            text = read_regular_text(env_path, max_bytes=file_limit, context="dotenv")
+            total_bytes += len(text.encode("utf-8"))
+            if total_bytes > max_total_dotenv_bytes:
+                raise ValueError(
+                    f"QA dotenv secret scan exceeds total byte cap ({max_total_dotenv_bytes})"
+                )
             for key, value in parse_dotenv_entries(text):
                 if len(value) >= min_secret_scan_len:
                     found.append((key, value))
@@ -138,6 +161,10 @@ def build_secret_automaton(needles: Sequence[tuple[str, bytes]]) -> list[ac_node
         for byte in pattern:
             nxt = nodes[state].edges.get(byte)
             if nxt is None:
+                if len(nodes) >= max_secret_automaton_nodes:
+                    raise ValueError(
+                        f"QA secret scanner exceeds automaton node cap ({max_secret_automaton_nodes})"
+                    )
                 nxt = len(nodes)
                 nodes[state].edges[byte] = nxt
                 nodes.append(ac_node(edges={}, fail=0, hit_key=None))
@@ -209,6 +236,59 @@ def verify_no_setup_secrets_leaked(
                 )
 
 
+def discover_mirror_stage_dirs(
+    snapshot_dir: Path, *, verifier_only: bool = False
+) -> list[Path]:
+    dirs: list[Path] = []
+    if not verifier_only:
+        env_dir = snapshot_dir / "environment"
+        if env_dir.is_dir() and not env_dir.is_symlink():
+            dirs.append(env_dir)
+    tests_dir = snapshot_dir / "tests"
+    if tests_dir.is_dir() and not tests_dir.is_symlink():
+        dirs.append(tests_dir)
+    steps_dir = snapshot_dir / "steps"
+    if steps_dir.is_dir() and not steps_dir.is_symlink():
+        for step_dir in sorted(steps_dir.iterdir()):
+            if step_dir.is_symlink() or not step_dir.is_dir():
+                continue
+            step_tests = step_dir / "tests"
+            if step_tests.is_dir() and not step_tests.is_symlink():
+                dirs.append(step_tests)
+            if not verifier_only:
+                step_env = step_dir / "environment"
+                if step_env.is_dir() and not step_env.is_symlink():
+                    dirs.append(step_env)
+    return dirs
+
+
+def discover_mirror_dockerfile_paths(
+    snapshot_dir: Path, *, verifier_only: bool = False
+) -> list[Path]:
+    paths: list[Path] = []
+    for stage_dir in discover_mirror_stage_dirs(
+        snapshot_dir, verifier_only=verifier_only
+    ):
+        for entry in sorted(stage_dir.iterdir()):
+            if (
+                not entry.is_symlink()
+                and entry.is_file()
+                and (entry.name == "Dockerfile" or entry.name.startswith("Dockerfile."))
+            ):
+                paths.append(entry)
+    return paths
+
+
+def discover_mirror_compose_paths(snapshot_dir: Path) -> list[Path]:
+    paths: list[Path] = []
+    for stage_dir in discover_mirror_stage_dirs(snapshot_dir, verifier_only=False):
+        for name in mirror_compose_filenames:
+            candidate = stage_dir / name
+            if candidate.is_file() and not candidate.is_symlink():
+                paths.append(candidate)
+    return paths
+
+
 def is_dotenv_copy_line(line: str) -> bool:
     tokens = line.strip().split()
     if not tokens or tokens[0].upper() not in {"COPY", "ADD"}:
@@ -223,10 +303,7 @@ def is_dotenv_copy_line(line: str) -> bool:
 
 
 def strip_dotenv_copy_directives(snapshot_dir: Path) -> None:
-    for rel in mirror_dockerfile_rel_paths:
-        dockerfile_path = snapshot_dir / rel
-        if not dockerfile_path.is_file():
-            continue
+    for dockerfile_path in discover_mirror_dockerfile_paths(snapshot_dir):
         kept = [
             line
             for line in dockerfile_path.read_text(encoding="utf-8").splitlines()
@@ -235,35 +312,42 @@ def strip_dotenv_copy_directives(snapshot_dir: Path) -> None:
         _ = dockerfile_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
 
+def redact_toml_secret_node(
+    node: object,
+    path: str,
+    redacted: list[tuple[str, str]],
+) -> bool:
+    changed = False
+    if isinstance(node, dict):
+        mapping = cast(dict[str, object], node)
+        for key, value in list(mapping.items()):
+            child_path = f"{path}.{key}" if path else key
+            if key in {"env", "headers"} and isinstance(value, dict):
+                env_dict = cast(dict[str, object], value)
+                for env_key, raw_val in list(env_dict.items()):
+                    if isinstance(raw_val, str) and not placeholder_env_re.fullmatch(
+                        raw_val.strip()
+                    ):
+                        if len(raw_val) >= min_secret_scan_len:
+                            redacted.append((f"{child_path}.{env_key}", raw_val))
+                        env_dict[env_key] = redacted_placeholder
+                        changed = True
+            elif redact_toml_secret_node(value, child_path, redacted):
+                changed = True
+    elif isinstance(node, list):
+        for idx, elem in enumerate(cast(list[object], node)):
+            if redact_toml_secret_node(elem, f"{path}[{idx}]", redacted):
+                changed = True
+    return changed
+
+
 def redact_mirror_task_toml_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
     toml_path = snapshot_dir / "task.toml"
     if not toml_path.is_file():
         return []
     data = load_task_toml(snapshot_dir)
     redacted: list[tuple[str, str]] = []
-    changed = False
-    for section_name in ("verifier", "environment", "solution"):
-        section = data.get(section_name)
-        if not isinstance(section, dict):
-            continue
-        section_dict = cast(dict[str, object], section)
-        env_table = section_dict.get("env")
-        if not isinstance(env_table, dict):
-            continue
-        env_dict = cast(dict[str, object], env_table)
-        updated_env: dict[str, object] = {}
-        for key, raw_val in env_dict.items():
-            if isinstance(raw_val, str) and not placeholder_env_re.fullmatch(
-                raw_val.strip()
-            ):
-                if len(raw_val) >= min_secret_scan_len:
-                    redacted.append((f"{section_name}.env.{key}", raw_val))
-                updated_env[key] = redacted_placeholder
-                changed = True
-            else:
-                updated_env[key] = raw_val
-        section_dict["env"] = updated_env
-    if changed:
+    if redact_toml_secret_node(data, "", redacted):
         _ = toml_path.write_text(dump_toml(data), encoding="utf-8")
     return redacted
 
@@ -317,9 +401,24 @@ check whether a degenerate, shortcut, or specification-violating submission can 
     return body
 
 
-def prepare_clean_qa_destination(src: Path, dst: Path) -> Path:
+def assert_no_symlink_qa_ancestors(dst: Path) -> None:
     if dst.is_symlink():
         raise ValueError(f"QA staging destination cannot be a symlink: {dst}")
+    raw_abs = dst if dst.is_absolute() else (Path.cwd() / dst)
+    for part in (raw_abs, *raw_abs.parents):
+        if not part.is_symlink():
+            continue
+        if sys.platform == "darwin" and part in darwin_system_symlinks:
+            try:
+                if os.lstat(part).st_uid == 0:
+                    continue
+            except OSError:
+                pass
+        raise ValueError(f"QA staging destination cannot traverse symlink: {part}")
+
+
+def prepare_clean_qa_destination(src: Path, dst: Path) -> Path:
+    assert_no_symlink_qa_ancestors(dst)
     resolved_dst = dst.resolve()
     if (
         resolved_dst == Path("/")
@@ -339,45 +438,445 @@ def is_skipped_qa_mirror_dir(rel: PurePosixPath) -> bool:
     )
 
 
-def redact_mirror_compose_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
-    redacted: list[tuple[str, str]] = []
-    for rel in mirror_compose_rel_paths:
-        compose_path = snapshot_dir / rel
-        if not compose_path.is_file():
+def strip_inline_yaml_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    idx = 0
+    while idx < len(raw):
+        ch = raw[idx]
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and idx + 1 < len(raw):
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "#" and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].rstrip()
+        idx += 1
+    return raw.rstrip()
+
+
+def unquote_yaml_scalar(raw: str) -> str:
+    cleaned = strip_inline_yaml_comment(raw).strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        if cleaned[0] == '"':
+            try:
+                decoded = cast(object, json.loads(cleaned))
+                if isinstance(decoded, str):
+                    return decoded
+            except json.JSONDecodeError:
+                pass
+        return cleaned[1:-1]
+    return cleaned
+
+
+def split_top_level_commas(raw: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    idx = 0
+    while idx < len(raw):
+        ch = raw[idx]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            buf.append(ch)
+            if ch == "\\" and idx + 1 < len(raw):
+                buf.append(raw[idx + 1])
+                idx += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == ",":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        idx += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def redact_compose_json_node(
+    node: object,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> bool:
+    changed = False
+    if isinstance(node, dict):
+        mapping = cast(dict[str, object], node)
+        for key, value in list(mapping.items()):
+            if key == "environment":
+                if isinstance(value, dict):
+                    env_dict = cast(dict[str, object], value)
+                    for env_k, env_v in list(env_dict.items()):
+                        if isinstance(env_v, str) and not placeholder_env_re.fullmatch(
+                            env_v.strip()
+                        ):
+                            if len(env_v) >= min_secret_scan_len:
+                                redacted.append((f"{rel_label}.{env_k}", env_v))
+                            env_dict[env_k] = redacted_placeholder
+                            changed = True
+                elif isinstance(value, list):
+                    env_list = cast(list[object], value)
+                    for idx, item in enumerate(env_list):
+                        if not isinstance(item, str) or "=" not in item:
+                            continue
+                        env_k, env_v = item.split("=", 1)
+                        if env_v and not placeholder_env_re.fullmatch(env_v.strip()):
+                            if len(env_v) >= min_secret_scan_len:
+                                redacted.append((f"{rel_label}.{env_k.strip()}", env_v))
+                            env_list[idx] = f"{env_k}={redacted_placeholder}"
+                            changed = True
+            elif redact_compose_json_node(value, rel_label, redacted):
+                changed = True
+    elif isinstance(node, list):
+        for elem in cast(list[object], node):
+            if redact_compose_json_node(elem, rel_label, redacted):
+                changed = True
+    return changed
+
+
+def try_parse_compose_json(text: str) -> object | None:
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#") or stripped == "---":
+            idx += 1
             continue
-        raw_lines = compose_path.read_text(encoding="utf-8").splitlines()
-        out_lines: list[str] = []
-        changed = False
-        env_indent: int | None = None
-        for line in raw_lines:
-            stripped = line.lstrip()
-            indent = len(line) - len(stripped)
-            if env_indent is not None and stripped and indent <= env_indent:
+        break
+    rest = "\n".join(lines[idx:]).strip()
+    if not rest.startswith("{"):
+        return None
+    try:
+        return cast(object, json.loads(rest))
+    except json.JSONDecodeError:
+        return None
+
+
+def redact_inline_flow_mapping(
+    inner: str,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> tuple[str, bool]:
+    changed = False
+    out_items: list[str] = []
+    for raw_item in split_top_level_commas(inner):
+        item = raw_item.strip()
+        if not item or ":" not in item:
+            if item:
+                out_items.append(item)
+            continue
+        raw_k, raw_v = item.split(":", 1)
+        key = unquote_yaml_scalar(raw_k)
+        val = unquote_yaml_scalar(raw_v)
+        if val and not placeholder_env_re.fullmatch(val):
+            if len(val) >= min_secret_scan_len:
+                redacted.append((f"{rel_label}.{key}", val))
+            out_items.append(f'{raw_k.strip()}: "{redacted_placeholder}"')
+            changed = True
+        else:
+            out_items.append(item)
+    return "{ " + ", ".join(out_items) + " }", changed
+
+
+def redact_inline_flow_list(
+    inner: str,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> tuple[str, bool]:
+    changed = False
+    out_items: list[str] = []
+    for raw_item in split_top_level_commas(inner):
+        item = raw_item.strip()
+        if not item:
+            continue
+        unquoted = unquote_yaml_scalar(item)
+        if "=" in unquoted:
+            env_k, env_v = unquoted.split("=", 1)
+            val = unquote_yaml_scalar(env_v)
+            if val and not placeholder_env_re.fullmatch(val):
+                if len(val) >= min_secret_scan_len:
+                    redacted.append((f"{rel_label}.{env_k.strip()}", val))
+                out_items.append(f'"{env_k.strip()}={redacted_placeholder}"')
+                changed = True
+                continue
+        out_items.append(item)
+    return "[" + ", ".join(out_items) + "]", changed
+
+
+def redact_compose_yaml_text(
+    text: str,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> tuple[str, bool]:
+    raw_lines = text.splitlines()
+    out_lines: list[str] = []
+    changed = False
+    env_indent: int | None = None
+    flow_mode: str | None = None
+    for line in raw_lines:
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if flow_mode is not None:
+            close_char = "}" if flow_mode == "{" else "]"
+            clean = strip_inline_yaml_comment(stripped)
+            body = clean.rstrip(close_char).strip()
+            if flow_mode == "{" and ":" in body:
+                rewritten, item_changed = redact_inline_flow_mapping(
+                    body, rel_label, redacted
+                )
+                if item_changed:
+                    inner = rewritten[2:-2]
+                    suffix = close_char if close_char in clean else ","
+                    out_lines.append(f"{' ' * indent}{inner}{suffix}")
+                    changed = True
+                else:
+                    out_lines.append(line)
+            elif flow_mode == "[" and body:
+                rewritten, item_changed = redact_inline_flow_list(
+                    body, rel_label, redacted
+                )
+                if item_changed:
+                    inner = rewritten[1:-1]
+                    suffix = close_char if close_char in clean else ","
+                    out_lines.append(f"{' ' * indent}{inner}{suffix}")
+                    changed = True
+                else:
+                    out_lines.append(line)
+            else:
+                out_lines.append(line)
+            if close_char in clean:
+                flow_mode = None
+            continue
+
+        if env_indent is not None and stripped and not stripped.startswith("#"):
+            is_list_item = stripped.startswith("-")
+            if (is_list_item and indent < env_indent) or (
+                not is_list_item and indent <= env_indent
+            ):
                 env_indent = None
-            if stripped == "environment:":
-                env_indent = indent
+
+        header = compose_env_header_re.match(line)
+        if header is not None:
+            pad, raw_tail = header.groups()
+            tail = compose_anchor_re.sub(
+                "", strip_inline_yaml_comment(raw_tail).strip()
+            ).strip()
+            if tail.startswith("{") and tail.endswith("}"):
+                rewritten, item_changed = redact_inline_flow_mapping(
+                    tail[1:-1], rel_label, redacted
+                )
+                out_lines.append(f"{pad}environment: {rewritten}")
+                changed = changed or item_changed
+                continue
+            if tail.startswith("[") and tail.endswith("]"):
+                rewritten, item_changed = redact_inline_flow_list(
+                    tail[1:-1], rel_label, redacted
+                )
+                out_lines.append(f"{pad}environment: {rewritten}")
+                changed = changed or item_changed
+                continue
+            if tail.startswith("{"):
+                flow_mode = "{"
                 out_lines.append(line)
                 continue
-            if env_indent is not None:
-                match = compose_env_kv_re.match(line)
-                if match is not None:
-                    pad, key, raw_val = match.groups()
-                    unquoted = (
-                        raw_val[1:-1]
-                        if len(raw_val) >= 2
-                        and raw_val[0] == raw_val[-1]
-                        and raw_val[0] in {'"', "'"}
-                        else raw_val
-                    )
-                    if unquoted and not placeholder_env_re.fullmatch(unquoted):
-                        if len(unquoted) >= min_secret_scan_len:
-                            redacted.append((f"{rel.as_posix()}.{key}", unquoted))
-                        out_lines.append(f'{pad}{key}: "{redacted_placeholder}"')
+            if tail.startswith("["):
+                flow_mode = "["
+                out_lines.append(line)
+                continue
+            env_indent = len(pad)
+            out_lines.append(line)
+            continue
+
+        if env_indent is not None:
+            list_match = compose_env_list_re.match(line)
+            if list_match is not None:
+                prefix, raw_item = list_match.groups()
+                unquoted = unquote_yaml_scalar(raw_item)
+                if "=" in unquoted:
+                    env_k, env_v = unquoted.split("=", 1)
+                    val = unquote_yaml_scalar(env_v)
+                    if val and not placeholder_env_re.fullmatch(val):
+                        if len(val) >= min_secret_scan_len:
+                            redacted.append((f"{rel_label}.{env_k.strip()}", val))
+                        out_lines.append(
+                            f'{prefix}"{env_k.strip()}={redacted_placeholder}"'
+                        )
                         changed = True
                         continue
-            out_lines.append(line)
+            kv_match = compose_env_kv_re.match(line)
+            if kv_match is not None:
+                pad, key, raw_val = kv_match.groups()
+                val = unquote_yaml_scalar(raw_val)
+                if val and not placeholder_env_re.fullmatch(val):
+                    if len(val) >= min_secret_scan_len:
+                        redacted.append((f"{rel_label}.{key}", val))
+                    out_lines.append(f'{pad}{key}: "{redacted_placeholder}"')
+                    changed = True
+                    continue
+        inline_updated = line
+        inline_changed = False
+
+        def replace_inline_map(match: re.Match[str]) -> str:
+            nonlocal inline_changed
+            rewritten, item_changed = redact_inline_flow_mapping(
+                match.group(2), rel_label, redacted
+            )
+            if item_changed:
+                inline_changed = True
+                return f"{match.group(1)}{rewritten}"
+            return match.group(0)
+
+        def replace_inline_list(match: re.Match[str]) -> str:
+            nonlocal inline_changed
+            rewritten, item_changed = redact_inline_flow_list(
+                match.group(2), rel_label, redacted
+            )
+            if item_changed:
+                inline_changed = True
+                return f"{match.group(1)}{rewritten}"
+            return match.group(0)
+
+        inline_updated = compose_inline_env_map_re.sub(
+            replace_inline_map, inline_updated
+        )
+        inline_updated = compose_inline_env_list_re.sub(
+            replace_inline_list, inline_updated
+        )
+        if inline_changed:
+            changed = True
+        out_lines.append(inline_updated)
+    return "\n".join(out_lines) + "\n", changed
+
+
+def redact_mirror_compose_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
+    redacted: list[tuple[str, str]] = []
+    for compose_path in discover_mirror_compose_paths(snapshot_dir):
+        rel_label = compose_path.relative_to(snapshot_dir).as_posix()
+        text = compose_path.read_text(encoding="utf-8")
+        parsed_json = try_parse_compose_json(text)
+        if parsed_json is not None:
+            if redact_compose_json_node(parsed_json, rel_label, redacted):
+                _ = compose_path.write_text(
+                    json.dumps(parsed_json, indent=2) + "\n", encoding="utf-8"
+                )
+            continue
+        updated, changed = redact_compose_yaml_text(text, rel_label, redacted)
         if changed:
-            _ = compose_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+            _ = compose_path.write_text(updated, encoding="utf-8")
+    return redacted
+
+
+def split_dockerfile_env_pairs(body: str) -> list[tuple[str, str]] | None:
+    try:
+        tokens = shlex.split(body, posix=True)
+    except ValueError:
+        return None
+    if not tokens or "=" not in tokens[0]:
+        return None
+    pairs: list[tuple[str, str]] = []
+    for tok in tokens:
+        if "=" not in tok:
+            return None
+        key, val = tok.split("=", 1)
+        pairs.append((key, val))
+    return pairs
+
+
+def redact_dockerfile_env_line(
+    logical_line: str,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> tuple[str, bool]:
+    match = dockerfile_env_re.match(logical_line)
+    if match is None:
+        return logical_line, False
+    body = match.group(1).strip()
+    pairs = split_dockerfile_env_pairs(body)
+    if pairs is not None:
+        changed = False
+        rendered: list[str] = []
+        for key, val in pairs:
+            if key != "PATH" and val and not placeholder_env_re.fullmatch(val.strip()):
+                if len(val) >= min_secret_scan_len:
+                    redacted.append((f"{rel_label}.ENV.{key}", val))
+                rendered.append(f'{key}="{redacted_placeholder}"')
+                changed = True
+            else:
+                rendered.append(f"{key}={json.dumps(val)}")
+        if changed:
+            return "ENV " + " ".join(rendered), True
+        return logical_line, False
+
+    legacy = dockerfile_legacy_env_re.match(body)
+    if legacy is None:
+        return logical_line, False
+    key, raw_val = legacy.groups()
+    val = unquote_yaml_scalar(raw_val)
+    if key != "PATH" and val and not placeholder_env_re.fullmatch(val.strip()):
+        if len(val) >= min_secret_scan_len:
+            redacted.append((f"{rel_label}.ENV.{key}", val))
+        return f'ENV {key}="{redacted_placeholder}"', True
+    return logical_line, False
+
+
+def redact_mirror_dockerfile_env_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
+    redacted: list[tuple[str, str]] = []
+    for dockerfile_path in discover_mirror_dockerfile_paths(
+        snapshot_dir, verifier_only=True
+    ):
+        rel_label = dockerfile_path.relative_to(snapshot_dir).as_posix()
+        raw_lines = dockerfile_path.read_text(encoding="utf-8").splitlines()
+        escape_char, _, start_idx = parse_dockerfile_directives(raw_lines)
+        out_lines: list[str] = list(raw_lines[:start_idx])
+        changed = False
+        idx = start_idx
+        while idx < len(raw_lines):
+            line = raw_lines[idx]
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                out_lines.append(line)
+                idx += 1
+                continue
+            group = [line]
+            combined = stripped
+            while combined.rstrip().endswith(escape_char) and idx + 1 < len(raw_lines):
+                idx += 1
+                nxt = raw_lines[idx]
+                group.append(nxt)
+                combined = combined.rstrip()[:-1] + " " + nxt.lstrip()
+            rewritten, line_changed = redact_dockerfile_env_line(
+                combined, rel_label, redacted
+            )
+            if line_changed:
+                out_lines.append(rewritten)
+                changed = True
+            else:
+                out_lines.extend(group)
+            idx += 1
+        if changed:
+            _ = dockerfile_path.write_text(
+                "\n".join(out_lines) + "\n", encoding="utf-8"
+            )
     return redacted
 
 
@@ -395,6 +894,7 @@ def mirror_task_without_secrets(resolved_dst: Path) -> Path:
     redacted_secrets = [
         *redact_mirror_task_toml_secrets(snapshot_dir),
         *redact_mirror_compose_secrets(snapshot_dir),
+        *redact_mirror_dockerfile_env_secrets(snapshot_dir),
     ]
     verify_no_setup_secrets_leaked(
         resolved_dst, snapshot_dir, extra_secrets=redacted_secrets
@@ -507,9 +1007,16 @@ def stage_qa_task(task_dir: Path, dst: Path) -> Path:
             qa_notes=qa_notes,
             has_verifier_venv=has_verifier_venv,
         )
-        if dst.is_symlink():
-            raise ValueError(f"QA staging destination cannot be a symlink: {dst}")
-        if resolved_dst.exists():
+        assert_no_symlink_qa_ancestors(dst)
+        try:
+            dst_st = os.lstat(resolved_dst)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None:
+            if stat.S_ISLNK(dst_st.st_mode):
+                raise ValueError(
+                    f"QA staging destination cannot be a symlink: {resolved_dst}"
+                )
             shutil.rmtree(resolved_dst)
         os.rename(tmp_stage, resolved_dst)
     except BaseException:

@@ -553,7 +553,15 @@ def test_package_root_for_stops_at_world_writable_parent(tmp_path: Path) -> None
     _ = (grp_pkg / "__init__.py").write_text("", encoding="utf-8")
     grp_task = grp_pkg / "task.py"
     _ = grp_task.write_text("", encoding="utf-8")
-    assert package_root_for(grp_task) == grp_pkg
+
+    def fake_shared_parent_grgid(gid: int) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            gr_gid=gid, gr_name="sharedgrp", gr_mem=["agentuser", "peer"]
+        )
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("ria.codegen.grp.getgrgid", fake_shared_parent_grgid)
+        assert package_root_for(grp_task) == grp_pkg
 
     hijack_parent = tmp_path / "sticky_parent"
     hijack_parent.mkdir()
@@ -967,7 +975,55 @@ KEY_THREE="double-quoted-secret"
 [verifier.env]
 LITERAL_JUDGE_KEY = "super-secret-judge-literal"
 KEEP_REF = "${JUDGE_TOKEN}"
+
+[verifier.environment.env]
+VE_SECRET = "verifier-env-literal-2222"
+
+[[environment.mcp_servers]]
+name = "srv"
+[environment.mcp_servers.headers]
+Authorization = "Bearer mcp-literal-3333"
 """,
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    environment: # inline comment
+    - LIST_SEC=compose-list-5555
+    - KEEP_PASS
+  flow_svc:
+    image: "{pinned_image}"
+    environment: {{ FLOW_SEC: "compose-flow-6666" }}
+""",
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "environment" / "compose.yaml").write_text(
+        f"""services:
+  alt:
+    image: "{pinned_image}"
+    environment:
+      ALT_SEC: "compose-alt-7777"
+""",
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "tests" / "docker-compose.yml").write_text(
+        '{"services":{"v":{"environment":{"JSON_SEC":"compose-json-8888"}}}}\n',
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "tests" / "Dockerfile").write_text(
+        f"""FROM {pinned_image}
+ENV PATH="/opt/venv/bin:${{PATH}}"
+ENV VERIFIER_DF_KEY=verifier-df-literal-0000
+ENV VERIFIER_DF_SPACE verifier-df-space-0001
+""",
+        encoding="utf-8",
+    )
+    step_tests = prod_dir / "steps" / "s1" / "tests"
+    step_tests.mkdir(parents=True)
+    _ = (step_tests / "Dockerfile").write_text(
+        f"FROM {pinned_image}\nENV STEP_SECRET=step-df-literal-9999\n",
         encoding="utf-8",
     )
 
@@ -981,6 +1037,46 @@ KEEP_REF = "${JUDGE_TOKEN}"
     verifier_env = cast(dict[str, object], mirror_toml["verifier"]["env"])
     assert verifier_env["LITERAL_JUDGE_KEY"] == "<redacted>"
     assert verifier_env["KEEP_REF"] == "${JUDGE_TOKEN}"
+    for leaked in (
+        "super-secret-judge-literal",
+        "verifier-env-literal-2222",
+        "mcp-literal-3333",
+        "compose-list-5555",
+        "compose-flow-6666",
+        "compose-alt-7777",
+        "compose-json-8888",
+        "verifier-df-literal-0000",
+        "verifier-df-space-0001",
+        "step-df-literal-9999",
+    ):
+        for rel_file in (
+            "task.toml",
+            "environment/docker-compose.yaml",
+            "environment/compose.yaml",
+            "tests/docker-compose.yml",
+            "tests/Dockerfile",
+            "steps/s1/tests/Dockerfile",
+        ):
+            assert leaked not in (mirror / rel_file).read_text(encoding="utf-8")
+
+    victim_parent = tmp_path / "victim_parent"
+    (victim_parent / "staged").mkdir(parents=True)
+    precious = victim_parent / "staged" / "precious.txt"
+    _ = precious.write_text("keep-me", encoding="utf-8")
+    link_parent = tmp_path / "link_parent"
+    os.symlink(victim_parent, link_parent)
+    with pytest.raises(ValueError, match="symlink"):
+        _ = stage_qa_task(prod_dir, link_parent / "staged")
+    assert precious.read_text(encoding="utf-8") == "keep-me"
+
+    victim_dir = tmp_path / "victim_dir"
+    victim_dir.mkdir()
+    pre_dst = tmp_path / "pre_dst"
+    pre_dst.mkdir()
+    os.symlink(victim_dir, pre_dst / "environment")
+    with pytest.raises(ValueError, match="symlink refused"):
+        copy_task_tree_safe(prod_dir, pre_dst)
+    assert list(victim_dir.iterdir()) == []
 
     _ = (prod_dir / "environment" / "ria" / "src" / "sdpa" / "leak.py").write_text(
         'val = "first-secret-value"\n', encoding="utf-8"
@@ -1000,6 +1096,23 @@ KEEP_REF = "${JUDGE_TOKEN}"
     start = time.monotonic()
     verify_no_setup_secrets_leaked(perf_src, perf_snap)
     assert (time.monotonic() - start) < 5.0
+
+    bloated_src = tmp_path / "bloated_src"
+    bloated_src.mkdir()
+    chunk_line = "K=" + ("x" * 100) + "\n"
+    chunk_text = chunk_line * 2000
+    for idx in range(6):
+        _ = (bloated_src / f".env.{idx}").write_text(chunk_text, encoding="utf-8")
+    with pytest.raises(ValueError, match="total byte cap|max_bytes"):
+        verify_no_setup_secrets_leaked(bloated_src, perf_snap)
+
+    wide_needles = [(f"K{idx}", f"u{idx:06d}_" + ("a" * 30)) for idx in range(7000)]
+    with pytest.raises(ValueError, match="automaton node cap"):
+        verify_no_setup_secrets_leaked(
+            tmp_path / "empty_src" if (tmp_path / "empty_src").exists() else perf_snap,
+            perf_snap,
+            extra_secrets=wide_needles,
+        )
 
 
 def test_run_blocks_cwd_fallback_builtin_shadowing_import_paths_acp_kwargs_and_env_local(

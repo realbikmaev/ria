@@ -53,8 +53,8 @@ class tree_limits:
 @dataclass(slots=True)
 class dir_walk_frame:
     fd: int
+    dst_fd: int
     scanner: dir_scanner
-    dst: Path
     rel_prefix: PurePosixPath
     depth: int
 
@@ -86,6 +86,12 @@ def open_dir_checked(
         if err.errno == errno.ELOOP:
             raise ValueError(f"symlink refused in {context}: {label}") from err
         if err.errno == errno.ENOTDIR:
+            try:
+                st = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symlink refused in {context}: {label}") from err
             raise ValueError(f"not a directory in {context}: {label}") from err
         raise
 
@@ -151,15 +157,30 @@ def choose_copy_mode(st: os.stat_result, *, preserve_exec: bool) -> int:
     return exec_mode if is_exec else file_mode
 
 
+def open_or_create_dir_checked(
+    name: str | Path,
+    *,
+    label: str,
+    context: str,
+    dir_fd: int | None = None,
+) -> int:
+    try:
+        os.mkdir(name, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+    return open_dir_checked(name, label=label, context=context, dir_fd=dir_fd)
+
+
 def copy_regular_file(
     src: str | Path,
-    dst: Path,
+    dst: str | Path,
     *,
     remaining_bytes: int,
     label: str,
     context: str,
     preserve_exec: bool = False,
     dir_fd: int | None = None,
+    dst_dir_fd: int | None = None,
 ) -> int:
     written = 0
     with open_regular_file_checked(
@@ -170,8 +191,11 @@ def copy_regular_file(
         dir_fd=dir_fd,
     ) as (reader, st):
         mode = choose_copy_mode(st, preserve_exec=preserve_exec)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        out_fd = os.open(dst, safe_write_flags, mode)
+        if dst_dir_fd is None:
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            out_fd = os.open(dst, safe_write_flags, mode)
+        else:
+            out_fd = os.open(dst, safe_write_flags, mode, dir_fd=dst_dir_fd)
         try:
             os.fchmod(out_fd, mode)
             with os.fdopen(out_fd, "wb") as writer:
@@ -191,15 +215,15 @@ def copy_regular_file(
 
 def open_walk_frame(
     fd: int,
-    dst: Path,
+    dst_fd: int,
     rel_prefix: PurePosixPath,
     depth: int,
 ) -> dir_walk_frame:
     scanner: dir_scanner = os.scandir(fd)
     return dir_walk_frame(
         fd=fd,
+        dst_fd=dst_fd,
         scanner=scanner,
-        dst=dst,
         rel_prefix=rel_prefix,
         depth=depth,
     )
@@ -220,23 +244,27 @@ def copy_dir_fd_checked(
         raise ValueError(f"{context} exceeds max_depth ({limits.max_depth})")
     if limits.max_dirs < 0:
         raise ValueError(f"{context} exceeds max_dirs ({limits.max_dirs})")
+    if dst.is_symlink():
+        raise ValueError(f"symlink refused in {context}: {dst}")
 
-    dst.mkdir(parents=True, exist_ok=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst_root_fd = open_or_create_dir_checked(dst, label=str(dst), context=context)
     files_seen = 0
     dirs_seen = 0
     bytes_seen = 0
     entries_seen = 0
     max_entries = (limits.max_files + limits.max_dirs) * 2 + min_scan_entry_slack
-    stack = [
-        open_walk_frame(
-            root_fd,
-            dst,
-            rel_root if rel_root is not None else PurePosixPath(),
-            0,
-        )
-    ]
+    stack: list[dir_walk_frame] = []
 
     try:
+        stack.append(
+            open_walk_frame(
+                root_fd,
+                dst_root_fd,
+                rel_root if rel_root is not None else PurePosixPath(),
+                0,
+            )
+        )
         while stack:
             frame = stack[-1]
             entry = next(frame.scanner, None)
@@ -245,6 +273,8 @@ def copy_dir_fd_checked(
                 finished.scanner.close()
                 if finished.fd != root_fd:
                     os.close(finished.fd)
+                if finished.dst_fd != dst_root_fd:
+                    os.close(finished.dst_fd)
                 continue
 
             entries_seen += 1
@@ -277,13 +307,17 @@ def copy_dir_fd_checked(
                     child_fd = open_dir_checked(
                         name, label=rel, context=context, dir_fd=frame.fd
                     )
+                    child_dst_fd = -1
                     try:
-                        next_dst = frame.dst / name
-                        next_dst.mkdir(parents=True, exist_ok=True)
+                        child_dst_fd = open_or_create_dir_checked(
+                            name, label=rel, context=context, dir_fd=frame.dst_fd
+                        )
                         child_frame = open_walk_frame(
-                            child_fd, next_dst, entry_rel, next_depth
+                            child_fd, child_dst_fd, entry_rel, next_depth
                         )
                     except BaseException:
+                        if child_dst_fd >= 0:
+                            os.close(child_dst_fd)
                         os.close(child_fd)
                         raise
                     stack.append(child_frame)
@@ -297,12 +331,13 @@ def copy_dir_fd_checked(
                         )
                     copied = copy_regular_file(
                         name,
-                        frame.dst / name,
+                        name,
                         remaining_bytes=limits.max_bytes - bytes_seen,
                         label=rel,
                         context=context,
                         preserve_exec=preserve_exec,
                         dir_fd=frame.fd,
+                        dst_dir_fd=frame.dst_fd,
                     )
                     bytes_seen += copied
                 case _:
@@ -312,6 +347,9 @@ def copy_dir_fd_checked(
             leftover.scanner.close()
             if leftover.fd != root_fd:
                 os.close(leftover.fd)
+            if leftover.dst_fd != dst_root_fd:
+                os.close(leftover.dst_fd)
+        os.close(dst_root_fd)
 
 
 def copy_tree_checked(
