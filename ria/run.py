@@ -369,8 +369,7 @@ def is_trusted_config_dir(directory: Path) -> bool:
         return False
     if not stat.S_ISDIR(st.st_mode) or (st.st_mode & stat.S_IWOTH):
         return False
-    euid = os.geteuid()
-    return euid == 0 or st.st_uid == euid
+    return st.st_uid == os.geteuid()
 
 
 def is_trusted_config_file(path: Path) -> bool:
@@ -380,8 +379,7 @@ def is_trusted_config_file(path: Path) -> bool:
         return False
     if not stat.S_ISREG(st.st_mode) or (st.st_mode & stat.S_IWOTH):
         return False
-    euid = os.geteuid()
-    return euid == 0 or st.st_uid == euid
+    return st.st_uid == os.geteuid()
 
 
 def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path:
@@ -1163,17 +1161,20 @@ class test_script:
 
 def discover_tests_dir(root: Path) -> Path:
     """Find unique `<root>/<pkg>/test` directory containing `pass` or `fail`."""
+    if not is_trusted_config_dir(root):
+        raise FileNotFoundError(
+            f"no `<pkg>/test/{{pass,fail}}` directory found under {root}; pass --tests"
+        )
     candidates: list[Path] = []
     for child in sorted(root.iterdir()):
         if (
-            child.is_symlink()
-            or not child.is_dir()
-            or child.name.startswith(".")
+            child.name.startswith(".")
             or child.name in ignored_project_dirs
+            or not is_trusted_config_dir(child)
         ):
             continue
         test_dir = child / "test"
-        if test_dir.is_symlink() or not test_dir.is_dir():
+        if not is_trusted_config_dir(test_dir):
             continue
         pass_dir = test_dir / "pass"
         fail_dir = test_dir / "fail"

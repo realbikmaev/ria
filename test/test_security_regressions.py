@@ -34,9 +34,12 @@ from ria.fs import copy_dir_fd_checked, open_dir_checked, parse_dotenv, tree_lim
 from ria.qa import copy_task_tree_safe, verify_no_setup_secrets_leaked
 from ria.run import (
     agent_preset,
+    discover_tests_dir,
     expand_env,
     extract_compose_interpolated_vars,
     find_project_root,
+    is_trusted_config_dir,
+    is_trusted_config_file,
     load_config,
     ria_config,
 )
@@ -633,6 +636,23 @@ HIJACK = "1"
     child_task.mkdir()
     assert find_project_root(child_task, cwd=child_task) == world_dir.resolve()
     assert load_config(world_dir) == ria_config()
+
+    peer_pass = world_dir / "peer_pkg" / "test" / "pass"
+    peer_pass.mkdir(parents=True)
+    _ = (peer_pass / "hijack.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        _ = discover_tests_dir(world_dir)
+
+    owned_dir = tmp_path / "owned_cfg"
+    owned_dir.mkdir()
+    owned_cfg = owned_dir / "ria.toml"
+    _ = owned_cfg.write_text("[env]\n", encoding="utf-8")
+    actual_uid = os.lstat(owned_dir).st_uid
+    foreign_euid = 0 if actual_uid != 0 else 1000
+    monkeypatch.setattr(os, "geteuid", lambda: foreign_euid)
+    assert not is_trusted_config_dir(owned_dir)
+    assert not is_trusted_config_file(owned_cfg)
+    monkeypatch.undo()
 
     with pytest.raises(ValidationError, match="built-in agent preset"):
         _ = ria_config.model_validate({"agent": {"oracle": {"agent": "codex"}}})
