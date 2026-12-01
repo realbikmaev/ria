@@ -102,17 +102,23 @@ blocked_agent_kwarg_suffixes = (
 blocked_compose_keys = frozenset(
     {
         "cap_add",
+        "cgroup_parent",
         "configs",
+        "device_cgroup_rules",
         "env_file",
         "extends",
+        "extra_hosts",
         "include",
         "network_mode",
         "networks",
         "post_start",
         "pre_stop",
+        "runtime",
         "secrets",
         "security_opt",
+        "sysctls",
         "volumes",
+        "volumes_from",
     }
 )
 blocked_compose_namespace_keys = frozenset(
@@ -1446,12 +1452,30 @@ def validate_task_toml_and_dockerfiles(
             if not isinstance(step_obj, Mapping):
                 continue
             step_map = cast(Mapping[str, object], step_obj)
+            step_workdir = agent_workdir
+            step_agent = step_map.get("agent")
+            if isinstance(step_agent, Mapping):
+                step_agent_map = cast(Mapping[str, object], step_agent)
+                step_agent_user = step_agent_map.get("user")
+                if step_agent_user is not None:
+                    if not isinstance(step_agent_user, (str, int)):
+                        raise TypeError(
+                            f"task.toml steps[{idx}].agent.user must be a string or int"
+                        )
+                    _ = validate_agent_user(step_agent_user)
+                validate_stage_network_policy(
+                    step_agent_map,
+                    label=f"steps[{idx}].agent",
+                    forbid_public=True,
+                )
             step_env = step_map.get("environment")
             if isinstance(step_env, Mapping):
                 step_env_map = cast(Mapping[str, object], step_env)
                 step_wd = step_env_map.get("workdir")
                 if isinstance(step_wd, str) and step_wd.strip():
-                    _ = validate_stage_workdir(step_wd.strip(), allow_system=False)
+                    step_workdir = PurePosixPath(
+                        validate_stage_workdir(step_wd.strip(), allow_system=False)
+                    )
                 validate_stage_network_policy(
                     step_env_map,
                     label=f"steps[{idx}].environment",
@@ -1462,6 +1486,7 @@ def validate_task_toml_and_dockerfiles(
                     label=f"steps[{idx}].environment",
                     allow_unpinned=allow_unpinned,
                 )
+            validate_task_artifacts(step_map, agent_workdir=step_workdir)
             step_verifier = step_map.get("verifier")
             if isinstance(step_verifier, Mapping):
                 validate_verifier_table(

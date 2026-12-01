@@ -1421,6 +1421,40 @@ services:
   s:
     file: /etc/passwd
 """,
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    device_cgroup_rules:
+      - "a *:* rwm"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    volumes_from:
+      - "container:other"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    cgroup_parent: "/"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    sysctls:
+      net.ipv4.ip_forward: 1
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    extra_hosts:
+      - "h:host-gateway"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    runtime: "runc"
+""",
     ):
         _ = compose_path.write_text(bad_compose, encoding="utf-8")
         with pytest.raises(ValueError):
@@ -1528,6 +1562,30 @@ task_id = "nvfp4"
 name = "s1"
 [steps.verifier.environment]
 docker_image = "python:3.12-slim"
+""",
+        """schema_version = "1.4"
+[metadata]
+task_id = "nvfp4"
+[[steps]]
+name = "s1"
+[steps.agent]
+user = "root"
+""",
+        """schema_version = "1.4"
+[metadata]
+task_id = "nvfp4"
+[[steps]]
+name = "s1"
+[steps.agent]
+user = "agent"
+network_mode = "public"
+""",
+        """schema_version = "1.4"
+[metadata]
+task_id = "nvfp4"
+[[steps]]
+name = "s1"
+artifacts = ["/ria/nvfp4.json"]
 """,
     ):
         _ = (task_dir / "task.toml").write_text(bad_task_toml, encoding="utf-8")
