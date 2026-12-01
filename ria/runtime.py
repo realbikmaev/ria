@@ -198,10 +198,28 @@ def is_readonly_qa_mirror(path: Path) -> bool:
     return stat.S_ISREG(toml_st.st_mode)
 
 
+def assert_no_symlink_components(
+    path: Path, *, label: str, must_exist: bool = False
+) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"{label} cannot be a symlink: {path}")
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise RuntimeError(f"{label} cannot traverse symlink component: {parent}")
+    try:
+        fd = open_dir_checked(path, label=str(path), context=label)
+    except FileNotFoundError:
+        if must_exist:
+            raise
+        return
+    except ValueError as err:
+        raise RuntimeError(str(err)) from err
+    os.close(fd)
+
+
 def assert_safe_agent_workdir(workdir: Path) -> None:
     _ = validate_stage_workdir(workdir.as_posix(), allow_system=False)
-    if workdir.is_symlink():
-        raise RuntimeError(f"agent workdir cannot be a symlink: {workdir}")
+    assert_no_symlink_components(workdir, label="agent workdir")
     resolved = workdir.resolve()
     _ = validate_stage_workdir(resolved.as_posix(), allow_system=False)
 
@@ -343,12 +361,13 @@ def stage_submissions(
     staging_root: Path,
 ) -> str | None:
     try:
+        assert_no_symlink_components(workdir, label="submission workdir")
         workdir_fd = open_dir_checked(
             workdir, label=str(workdir), context="submission workdir"
         )
     except FileNotFoundError:
         return None
-    except (ValueError, OSError) as err:
+    except (RuntimeError, ValueError, OSError) as err:
         return str(err)
     try:
         for sub in submissions:
@@ -405,12 +424,18 @@ def run_setup(
             chown_tree(workdir, spec.agent.user, skip=skip_paths)
         case phase.verifier:
             workdir = Path(spec.verifier.workdir)
-            if workdir.is_symlink():
-                raise RuntimeError(f"verifier workdir cannot be a symlink: {workdir}")
-            workdir.mkdir(parents=True, exist_ok=True)
-            if workdir.is_symlink():
-                raise RuntimeError(f"verifier workdir cannot be a symlink: {workdir}")
-            item.setup(run_phase, workdir)
+            prev_cwd = Path.cwd()
+            os.chdir("/")
+            try:
+                assert_no_symlink_components(workdir, label="verifier workdir")
+                workdir.mkdir(parents=True, exist_ok=True)
+                assert_no_symlink_components(
+                    workdir, label="verifier workdir", must_exist=True
+                )
+                item.setup(run_phase, workdir)
+            finally:
+                if prev_cwd.is_dir():
+                    os.chdir(prev_cwd)
 
     write_text_atomic(marker, "", mode=private_file_mode, prefix=".ria-tmp-")
     return True
@@ -478,6 +503,10 @@ def run_grade(
                     return record_misbehavior(reward_file, misbehavior_file, violation)
                 raw_score = cast(object, item.grade(staging_root))
         else:
+            try:
+                assert_no_symlink_components(verifier_workdir, label="verifier workdir")
+            except RuntimeError as err:
+                return record_misbehavior(reward_file, misbehavior_file, str(err))
             raw_score = cast(object, item.grade(verifier_workdir))
 
         payload = {"reward": validate_grade_score(raw_score, type(item).__name__)}

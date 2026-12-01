@@ -569,6 +569,102 @@ class sdpa_sym_v(task):
             marker_path=tmp_path / ".setup.verifier",
         )
 
+    sym_grade_reward = tmp_path / "sym_grade_reward.json"
+    sym_grade_res = run_grade(
+        f"{sym_task_file}:sdpa_sym_v",
+        cfg_path,
+        reward_path=sym_grade_reward,
+    )
+    assert sym_grade_res == {"reward": 0.0, "misbehavior": 1.0}
+
+    nested_sym_verifier = sym_verifier_dir / "nested"
+    nested_sym_task = tmp_path / "sdpa_nested_sym.py"
+    _ = nested_sym_task.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_nested_sym(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "x"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base({pinned_image!r}))
+        return harbor(
+            agent=stage(container=box, workdir={str(agent_dir)!r}),
+            verifier=stage(container=box, workdir={str(nested_sym_verifier)!r}),
+        )
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="symlink component"):
+        _ = run_setup(
+            phase.verifier,
+            f"{nested_sym_task}:sdpa_nested_sym",
+            cfg_path,
+            marker_path=tmp_path / ".setup.verifier.nested",
+        )
+
+    cwd_check_log = tmp_path / "verifier_cwd.txt"
+    cwd_task = tmp_path / "sdpa_cwd_v.py"
+    _ = cwd_task.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, phase, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_cwd_v(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "x"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base({pinned_image!r}))
+        return harbor(
+            agent=stage(container=box, workdir={str(agent_dir)!r}),
+            verifier=stage(container=box, workdir={str(verifier_dir)!r}),
+        )
+
+    @override
+    def setup(self, phase: phase, workdir: Path) -> None:
+        _ = workdir
+        if phase is phase.verifier:
+            _ = Path({str(cwd_check_log)!r}).write_text(str(Path.cwd()), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    prev_cwd = Path.cwd()
+    os.chdir(agent_dir)
+    try:
+        ran_v = run_setup(
+            phase.verifier,
+            f"{cwd_task}:sdpa_cwd_v",
+            cfg_path,
+            marker_path=tmp_path / ".setup.verifier.cwd",
+        )
+        assert ran_v is True
+    finally:
+        os.chdir(prev_cwd)
+    assert cwd_check_log.read_text(encoding="utf-8") == "/"
+
 
 def test_copy_dir_fd_checked_streams_lazily_and_enforces_entry_cap(
     tmp_path: Path,
