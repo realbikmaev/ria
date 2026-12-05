@@ -1,6 +1,6 @@
 from ria.axis import axis
 from ria.codegen import build_result, build_task, build_tasks
-from ria.container import container, image, image_step
+from ria.container import container, image, image_step, sidecar
 from ria.dataset import dataset
 from ria.generator import generator
 from ria.harbor import harbor, setup_config, stage, submission
@@ -42,6 +42,7 @@ __all__ = [
     "run_task",
     "run_tests",
     "setup_config",
+    "sidecar",
     "stage",
     "stage_qa_task",
     "submission",

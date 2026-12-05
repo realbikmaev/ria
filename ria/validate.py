@@ -507,11 +507,19 @@ def check_strict_bundle_structure(
     except (FileNotFoundError, ValueError, OSError):
         violations.append("missing or invalid required directory: environment/")
         env_fd = -1
+    has_env_compose = False
     if env_fd >= 0:
         try:
             check_non_canonical_compose_files(
                 env_fd, stage_label="environment", violations=violations
             )
+            try:
+                _ = os.stat(
+                    canonical_compose_filename, dir_fd=env_fd, follow_symlinks=False
+                )
+                has_env_compose = True
+            except FileNotFoundError:
+                pass
             env_checks: list[str | None] = [
                 check_regular_file_at(
                     env_fd, ("Dockerfile",), label="environment/Dockerfile"
@@ -611,7 +619,7 @@ def check_strict_bundle_structure(
                         "tests/test.sh does not match canonical ria verifier script"
                     )
 
-        if has_verifier_df or has_verifier_compose:
+        if has_env_compose or has_verifier_df or has_verifier_compose:
             v_checks: list[str | None] = [
                 check_regular_file_at(
                     tests_fd, ("Dockerfile",), label="tests/Dockerfile"

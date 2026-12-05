@@ -2,12 +2,14 @@ import json
 import os
 import pwd
 import shutil
+import socket
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
+import ria.runtime as runtime_mod
 from ria import phase, run_grade, run_setup
 from ria.fs import copy_tree_checked, tree_limits
 from ria.runtime import (
@@ -472,3 +474,204 @@ def test_sanitize_env_strips_poisoned_vars_and_workdir_path(
     assert os.environ["PYTHONSAFEPATH"] == "1"
     assert os.environ["PYTHONNOUSERSITE"] == "1"
     assert os.environ["PATH"] == "/usr/bin"
+
+
+def test_run_setup_probes_sidecar_tcp_ports_and_times_out(tmp_path: Path) -> None:
+    workdir = tmp_path / "home"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        live_port = cast(tuple[str, int], listener.getsockname())[1]
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = cast(tuple[str, int], closed_sock.getsockname())[1]
+
+        task_py = tmp_path / "sdpa_probe.py"
+        _ = task_py.write_text(
+            f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, setup_config, sidecar, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_probe(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "probe sidecars"
+
+    @override
+    def build(self) -> harbor:
+        base = image.from_base("python:3.12-slim")
+        box = container(image=base)
+        return harbor(
+            agent=stage(
+                container=box,
+                workdir={str(workdir)!r},
+                sidecars={{"svc": sidecar(image=base, ports=[{live_port}])}},
+            ),
+            verifier=stage(
+                container=box,
+                workdir={str(workdir)!r},
+                timeout_sec=0.35,
+                sidecars={{"judge": sidecar(image=base, ports=[{closed_port}])}},
+            ),
+            setup=setup_config(timeout_sec=2.0),
+        )
+""",
+            encoding="utf-8",
+        )
+        cfg_path = tmp_path / "nvfp4.json"
+        _ = cfg_path.write_text(
+            json.dumps({"seed": 7, "config": {"dtype": "nvfp4"}}), encoding="utf-8"
+        )
+
+        ran_agent = run_setup(
+            phase.agent,
+            f"{task_py}:sdpa_probe",
+            cfg_path,
+            marker_path=tmp_path / ".setup.agent",
+        )
+        assert ran_agent is True
+
+        with pytest.raises(
+            TimeoutError, match=f"verifier.*'judge'.*127\\.0\\.0\\.1:{closed_port}"
+        ):
+            _ = run_setup(
+                phase.verifier,
+                f"{task_py}:sdpa_probe",
+                cfg_path,
+                marker_path=tmp_path / ".setup.verifier",
+            )
+
+
+def test_run_grade_stages_sidecar_artifacts_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workdir = tmp_path / "home"
+    workdir.mkdir()
+    sidecar_root = tmp_path / "ria-sidecar"
+    grade_log = tmp_path / "grade.log"
+    reward_path = tmp_path / "logs" / "reward.json"
+
+    task_py = tmp_path / "sdpa_sidecar_grade.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, sidecar, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_sidecar_grade(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "grade sidecar artifacts"
+
+    @override
+    def build(self) -> harbor:
+        base = image.from_base("python:3.12-slim")
+        box = container(image=base)
+        return harbor(
+            agent=stage(
+                container=box,
+                workdir={str(workdir)!r},
+                sidecars={{
+                    "judge": sidecar(
+                        image=base,
+                        artifacts=[
+                            "/ria-sidecar/judge/report.json",
+                            "/ria-sidecar/judge/logs",
+                        ],
+                    )
+                }},
+            ),
+            verifier=stage(container=box, workdir={str(workdir)!r}),
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        _ = Path({str(grade_log)!r}).write_text("called", encoding="utf-8")
+        report = (out / "sidecar" / "judge" / "report.json").read_text(encoding="utf-8")
+        log_entry = (out / "sidecar" / "judge" / "logs" / "a.txt").read_text(
+            encoding="utf-8"
+        )
+        return 1.0 if report.strip() == "ok" and log_entry.strip() == "trace" else 0.0
+""",
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "nvfp4.json"
+    _ = cfg_path.write_text(
+        json.dumps({"seed": 11, "config": {"dtype": "nvfp4"}}), encoding="utf-8"
+    )
+
+    missing_res = run_grade(
+        f"{task_py}:sdpa_sidecar_grade",
+        cfg_path,
+        reward_path=reward_path,
+        sidecar_root=sidecar_root,
+    )
+    assert missing_res == {"reward": 0.0, "misbehavior": 1.0}
+    assert not grade_log.exists()
+    assert "missing required sidecar artifact" in reward_path.with_name(
+        "misbehavior.txt"
+    ).read_text(encoding="utf-8")
+
+    judge_dir = sidecar_root / "judge"
+    (judge_dir / "logs").mkdir(parents=True)
+    _ = (judge_dir / "report.json").write_text("ok\n", encoding="utf-8")
+    _ = (judge_dir / "logs" / "a.txt").write_text("trace\n", encoding="utf-8")
+
+    ok_res = run_grade(
+        f"{task_py}:sdpa_sidecar_grade",
+        cfg_path,
+        reward_path=reward_path,
+        sidecar_root=sidecar_root,
+    )
+    assert ok_res == {"reward": 1.0}
+    assert grade_log.exists()
+    grade_log.unlink()
+
+    secret = tmp_path / "host_secret.txt"
+    _ = secret.write_text("nope", encoding="utf-8")
+    (judge_dir / "report.json").unlink()
+    os.symlink(secret, judge_dir / "report.json")
+    sym_res = run_grade(
+        f"{task_py}:sdpa_sidecar_grade",
+        cfg_path,
+        reward_path=reward_path,
+        sidecar_root=sidecar_root,
+    )
+    assert sym_res == {"reward": 0.0, "misbehavior": 1.0}
+    assert not grade_log.exists()
+    assert "symlink" in reward_path.with_name("misbehavior.txt").read_text(
+        encoding="utf-8"
+    )
+
+    (judge_dir / "report.json").unlink()
+    _ = (judge_dir / "report.json").write_bytes(b"x" * 64)
+    monkeypatch.setattr(runtime_mod, "default_submission_max_bytes", 16)
+    big_res = run_grade(
+        f"{task_py}:sdpa_sidecar_grade",
+        cfg_path,
+        reward_path=reward_path,
+        sidecar_root=sidecar_root,
+    )
+    assert big_res == {"reward": 0.0, "misbehavior": 1.0}
+    assert not grade_log.exists()
+    assert "max_bytes" in reward_path.with_name("misbehavior.txt").read_text(
+        encoding="utf-8"
+    )

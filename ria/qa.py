@@ -759,6 +759,64 @@ def redact_mirror_compose_secrets(
     return redacted, custom_dockerfiles
 
 
+def collect_sidecar_mirror_dockerfiles(
+    stage_fd: int,
+    *,
+    stage_dir: Path,
+    stage_label: str,
+    is_verifier: bool,
+    targets: dict[tuple[Path, tuple[str, ...]], bool],
+) -> None:
+    try:
+        root_st = os.stat("sidecar", dir_fd=stage_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(root_st.st_mode):
+        raise ValueError(f"symlink refused in QA mirror: {stage_label}/sidecar")
+    if not stat.S_ISDIR(root_st.st_mode):
+        return
+    sidecar_root_fd = open_dir_checked(
+        "sidecar",
+        label=f"{stage_label}/sidecar",
+        context="QA mirror",
+        dir_fd=stage_fd,
+    )
+    try:
+        with os.scandir(sidecar_root_fd) as root_scanner:
+            service_names = sorted(entry.name for entry in root_scanner)
+        for service_name in service_names:
+            try:
+                svc_st = os.stat(
+                    service_name, dir_fd=sidecar_root_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(svc_st.st_mode) or not stat.S_ISDIR(svc_st.st_mode):
+                continue
+            svc_fd = open_dir_checked(
+                service_name,
+                label=f"{stage_label}/sidecar/{service_name}",
+                context="QA mirror",
+                dir_fd=sidecar_root_fd,
+            )
+            try:
+                with os.scandir(svc_fd) as svc_scanner:
+                    df_names = sorted(entry.name for entry in svc_scanner)
+                for df_name in df_names:
+                    if not (
+                        df_name == "Dockerfile" or df_name.startswith("Dockerfile.")
+                    ):
+                        continue
+                    df_st = os.stat(df_name, dir_fd=svc_fd, follow_symlinks=False)
+                    if stat.S_ISREG(df_st.st_mode):
+                        key = (stage_dir, ("sidecar", service_name, df_name))
+                        targets[key] = targets.get(key, False) or is_verifier
+            finally:
+                os.close(svc_fd)
+    finally:
+        os.close(sidecar_root_fd)
+
+
 def sanitize_mirror_dockerfiles(
     snapshot_dir: Path,
     custom_dockerfiles: Sequence[tuple[Path, str, str, bool]],
@@ -778,6 +836,13 @@ def sanitize_mirror_dockerfiles(
                 if stat.S_ISREG(entry_st.st_mode):
                     key = (stage_dir, (name,))
                     targets[key] = targets.get(key, False) or is_verifier
+            collect_sidecar_mirror_dockerfiles(
+                stage_fd,
+                stage_dir=stage_dir,
+                stage_label=stage_label,
+                is_verifier=is_verifier,
+                targets=targets,
+            )
         finally:
             os.close(stage_fd)
 
@@ -875,6 +940,20 @@ def append_qa_layers_to_dockerfile(
     )
 
 
+def artifact_entry_matches(entry: object, target: str) -> bool:
+    match entry:
+        case str():
+            return entry == target
+        case Mapping():
+            entry_map = cast(Mapping[object, object], entry)
+            return entry_map.get("source") == target and entry_map.get("service") in {
+                None,
+                "main",
+            }
+        case _:
+            return False
+
+
 def write_qa_task_toml(
     resolved_dst: Path,
     prod_toml: Mapping[str, object],
@@ -894,8 +973,11 @@ def write_qa_task_toml(
         if isinstance(raw_artifacts, list)
         else []
     )
-    if qa_artifact not in artifacts:
-        artifacts.append(qa_artifact)
+    if not any(artifact_entry_matches(entry, qa_artifact) for entry in artifacts):
+        if any(isinstance(entry, Mapping) for entry in artifacts):
+            artifacts.append({"source": qa_artifact})
+        else:
+            artifacts.append(qa_artifact)
     qa_toml["artifacts"] = artifacts
     _ = (resolved_dst / "task.toml").write_text(dump_toml(qa_toml), encoding="utf-8")
 

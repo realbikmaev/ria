@@ -4,15 +4,18 @@ import math
 import os
 import pwd
 import shutil
+import socket
 import stat
 import sys
 import tempfile
+import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
 from ria.codegen import apply_harbor_overrides, resolve_task_class
+from ria.container import sidecar
 from ria.fs import (
     copy_dir_fd_checked,
     copy_regular_file,
@@ -26,7 +29,11 @@ from ria.fs import (
 )
 from ria.harbor import (
     ascii_digits_re,
+    default_submission_max_bytes,
+    default_submission_max_depth,
+    default_submission_max_files,
     harbor,
+    sidecar_artifact_root,
     submission,
     validate_agent_user,
     validate_stage_workdir,
@@ -35,6 +42,10 @@ from ria.task import phase, task
 
 default_marker_dir = Path("/ria")
 default_reward = Path("/logs/verifier/reward.json")
+default_sidecar_artifact_root = Path("/ria-sidecar")
+sidecar_probe_host = "127.0.0.1"
+sidecar_probe_connect_sec = 0.5
+sidecar_probe_poll_sec = 0.2
 reward_json_indent = 2
 max_misbehavior_chars = 512
 byte_escape_limit = 0x100
@@ -385,6 +396,191 @@ def stage_submissions(
         os.close(workdir_fd)
 
 
+def open_sidecar_artifact_parent_fd(
+    root_fd: int,
+    rel: PurePosixPath,
+    *,
+    service_name: str,
+    artifact_path: str,
+) -> tuple[int | None, str | None]:
+    cur_fd = root_fd
+    try:
+        for part in rel.parts[:-1]:
+            try:
+                st = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if cur_fd != root_fd:
+                    os.close(cur_fd)
+                return (
+                    None,
+                    f"missing required sidecar artifact for {service_name!r}: {artifact_path}",
+                )
+            if stat.S_ISLNK(st.st_mode):
+                if cur_fd != root_fd:
+                    os.close(cur_fd)
+                return None, f"symlink in sidecar artifact path: {artifact_path}"
+            if not stat.S_ISDIR(st.st_mode):
+                if cur_fd != root_fd:
+                    os.close(cur_fd)
+                return (
+                    None,
+                    f"non-directory parent in sidecar artifact path: {artifact_path}",
+                )
+            next_fd = open_dir_checked(
+                part,
+                label=artifact_path,
+                context=f"sidecar artifact {artifact_path}",
+                dir_fd=cur_fd,
+            )
+            if cur_fd != root_fd:
+                os.close(cur_fd)
+            cur_fd = next_fd
+    except (ValueError, OSError) as err:
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+        return None, str(err)
+    return cur_fd, None
+
+
+def stage_one_sidecar_artifact(
+    root_fd: int,
+    *,
+    service_name: str,
+    artifact_path: str,
+    staging_root: Path,
+) -> str | None:
+    rel = PurePosixPath(artifact_path).relative_to(sidecar_artifact_root)
+    parent_fd, parent_err = open_sidecar_artifact_parent_fd(
+        root_fd, rel, service_name=service_name, artifact_path=artifact_path
+    )
+    if parent_fd is None:
+        return parent_err
+
+    try:
+        leaf = rel.parts[-1]
+        try:
+            st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return f"missing required sidecar artifact for {service_name!r}: {artifact_path}"
+
+        dst = staging_root / "sidecar" / Path(*rel.parts)
+        context = f"sidecar artifact {artifact_path}"
+        match stat.S_IFMT(st.st_mode):
+            case stat.S_IFLNK:
+                return f"symlink refused for sidecar artifact: {artifact_path}"
+            case stat.S_IFREG:
+                try:
+                    _ = copy_regular_file(
+                        leaf,
+                        dst,
+                        remaining_bytes=default_submission_max_bytes,
+                        label=artifact_path,
+                        context=context,
+                        dir_fd=parent_fd,
+                    )
+                except (ValueError, OSError) as err:
+                    return str(err)
+                return None
+            case stat.S_IFDIR:
+                limits = tree_limits(
+                    max_depth=default_submission_max_depth,
+                    max_files=default_submission_max_files,
+                    max_bytes=default_submission_max_bytes,
+                    max_dirs=default_submission_max_files
+                    * default_submission_max_depth,
+                )
+                try:
+                    target_fd = open_dir_checked(
+                        leaf, label=artifact_path, context=context, dir_fd=parent_fd
+                    )
+                except (ValueError, OSError) as err:
+                    return str(err)
+                try:
+                    copy_dir_fd_checked(
+                        target_fd,
+                        dst,
+                        limits=limits,
+                        context=context,
+                        rel_root=rel,
+                    )
+                except (ValueError, OSError) as err:
+                    return str(err)
+                finally:
+                    os.close(target_fd)
+                return None
+            case _:
+                return f"special file refused for sidecar artifact: {artifact_path}"
+    finally:
+        if parent_fd != root_fd:
+            os.close(parent_fd)
+
+
+def stage_sidecar_artifacts(
+    sidecar_root: Path,
+    sidecars: Mapping[str, sidecar],
+    staging_root: Path,
+) -> str | None:
+    declared = [
+        (name, artifact_path)
+        for name, sc in sidecars.items()
+        for artifact_path in sc.artifacts
+    ]
+    if not declared:
+        return None
+    try:
+        assert_no_symlink_components(sidecar_root, label="sidecar artifact root")
+        root_fd = open_dir_checked(
+            sidecar_root, label=str(sidecar_root), context="sidecar artifact root"
+        )
+    except FileNotFoundError:
+        first_name, first_path = declared[0]
+        return f"missing required sidecar artifact for {first_name!r}: {first_path}"
+    except (RuntimeError, ValueError, OSError) as err:
+        return str(err)
+    try:
+        for service_name, artifact_path in declared:
+            err = stage_one_sidecar_artifact(
+                root_fd,
+                service_name=service_name,
+                artifact_path=artifact_path,
+                staging_root=staging_root,
+            )
+            if err is not None:
+                return err
+        return None
+    finally:
+        os.close(root_fd)
+
+
+def wait_for_sidecar_ports(
+    sidecars: Mapping[str, sidecar],
+    *,
+    run_phase: phase,
+    timeout_sec: float,
+) -> None:
+    targets = [(name, port) for name, sc in sidecars.items() for port in sc.ports]
+    if not targets:
+        return
+    deadline = time.monotonic() + timeout_sec
+    for name, port in targets:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"{run_phase} setup timed out waiting for sidecar {name!r} on {sidecar_probe_host}:{port} after {timeout_sec:g}s"
+                )
+            connect_timeout = min(sidecar_probe_connect_sec, remaining)
+            try:
+                with socket.create_connection(
+                    (sidecar_probe_host, port), timeout=connect_timeout
+                ):
+                    break
+            except OSError:
+                sleep_for = min(sidecar_probe_poll_sec, deadline - time.monotonic())
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+
+
 def sanitize_utf8_text(text: str) -> str:
     return text.encode("utf-8", errors="surrogateescape").decode(
         "utf-8", errors="replace"
@@ -509,6 +705,11 @@ def run_setup(
             workdir.mkdir(parents=True, exist_ok=True)
             qa_mirror = workdir / "task"
             preserve_qa_mirror = is_readonly_qa_mirror(qa_mirror)
+            wait_for_sidecar_ports(
+                spec.agent.sidecars,
+                run_phase=run_phase,
+                timeout_sec=spec.setup.timeout_sec,
+            )
             item.setup(run_phase, workdir)
             assert_safe_agent_workdir(workdir)
             skip_paths = (qa_mirror,) if preserve_qa_mirror else ()
@@ -522,6 +723,11 @@ def run_setup(
                 workdir.mkdir(parents=True, exist_ok=True)
                 assert_no_symlink_components(
                     workdir, label="verifier workdir", must_exist=True
+                )
+                wait_for_sidecar_ports(
+                    spec.verifier.sidecars,
+                    run_phase=run_phase,
+                    timeout_sec=spec.verifier.timeout_sec,
                 )
                 item.setup(run_phase, workdir)
             finally:
@@ -565,9 +771,13 @@ def run_grade(
     config_path: Path,
     *,
     reward_path: Path | None = None,
+    sidecar_root: Path | None = None,
 ) -> dict[str, float]:
     """Sanitize env, stage submissions under custody, grade, and write reward atomically."""
     reward_file = reward_path if reward_path is not None else default_reward
+    effective_sidecar_root = (
+        sidecar_root if sidecar_root is not None else default_sidecar_artifact_root
+    )
     misbehavior_file = reward_file.with_name("misbehavior.txt")
     remove_path_force(reward_file)
     remove_path_force(misbehavior_file)
@@ -583,16 +793,30 @@ def run_grade(
 
         agent_workdir = Path(spec.agent.workdir)
         verifier_workdir = Path(spec.verifier.workdir)
-        sanitize_env(blocked_roots=(agent_workdir, verifier_workdir))
+        sanitize_env(
+            blocked_roots=(agent_workdir, verifier_workdir, effective_sidecar_root)
+        )
 
-        if spec.submissions:
+        has_sidecar_artifacts = any(sc.artifacts for sc in spec.agent.sidecars.values())
+        if spec.submissions or has_sidecar_artifacts:
             subs = cast(tuple[submission, ...], spec.submissions)
             with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
                 staging_root = Path(tmp_dir)
                 os.chmod(staging_root, private_dir_mode)
-                violation = stage_submissions(agent_workdir, subs, staging_root)
-                if violation is not None:
-                    return record_misbehavior(reward_file, misbehavior_file, violation)
+                if subs:
+                    violation = stage_submissions(agent_workdir, subs, staging_root)
+                    if violation is not None:
+                        return record_misbehavior(
+                            reward_file, misbehavior_file, violation
+                        )
+                if has_sidecar_artifacts:
+                    sidecar_violation = stage_sidecar_artifacts(
+                        effective_sidecar_root, spec.agent.sidecars, staging_root
+                    )
+                    if sidecar_violation is not None:
+                        return record_misbehavior(
+                            reward_file, misbehavior_file, sidecar_violation
+                        )
                 raw_score = cast(object, item.grade(staging_root))
         else:
             try:

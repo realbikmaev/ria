@@ -27,7 +27,9 @@ pinned_digest = "a" * 64
 pinned_image = f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
 
 
-def write_fake_task(root: Path, task_id: str = "nvfp4") -> Path:
+def write_fake_task(
+    root: Path, task_id: str = "nvfp4", *, with_verifier_context: bool = False
+) -> Path:
     task_dir = root / "tasks" / task_id
     task_spec = "/ria/src/sdpa/task.py:sdpa"
     setup_cmd = render_agent_setup_command(
@@ -94,6 +96,21 @@ workdir = "/home/agent"
     test_sh_path = task_dir / "tests" / "test.sh"
     _ = test_sh_path.write_text(test_sh, encoding="utf-8")
     test_sh_path.chmod(0o700)
+    if with_verifier_context:
+        (task_dir / "tests" / "ria" / "runtime").mkdir(parents=True, exist_ok=True)
+        (task_dir / "tests" / "ria" / "src" / "sdpa").mkdir(parents=True, exist_ok=True)
+        _ = (task_dir / "tests" / "Dockerfile").write_text(
+            f"FROM {pinned_image}\n", encoding="utf-8"
+        )
+        _ = (task_dir / "tests" / "ria" / f"{task_id}.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        _ = (task_dir / "tests" / "ria" / "runtime" / "install.py").write_text(
+            "pass\n", encoding="utf-8"
+        )
+        _ = (task_dir / "tests" / "ria" / "src" / "sdpa" / "task.py").write_text(
+            "class sdpa:\n    pass\n", encoding="utf-8"
+        )
     _ = (task_dir / "solution" / "solve.sh").write_text(
         "#!/usr/bin/env bash\necho ok\n",
         encoding="utf-8",
@@ -142,7 +159,7 @@ def test_host_env_and_project_root_block_task_smuggling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project = init_project("sdpa", into=tmp_path)
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
 
     _ = (task_dir / "ria.toml").write_text(
         """[agent.oracle]
@@ -243,7 +260,7 @@ def test_compose_env_interpolation_blocks_unapproved_host_vars(
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
     compose_path = task_dir / "environment" / "docker-compose.yaml"
     compose_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -332,7 +349,7 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
         encoding="utf-8",
     )
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
 
     res = run_task(task_dir, agent="deepseek", dry_run=True)
     assert res.returncode == 0
@@ -380,7 +397,7 @@ def test_run_task_rejects_unknown_preset_and_missing_task_toml(tmp_path: Path) -
     with pytest.raises(FileNotFoundError, match="task.toml"):
         _ = run_task(project / "tasks" / "missing", dry_run=True)
 
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
     with pytest.raises(ValueError, match="unknown agent preset"):
         _ = run_task(task_dir, agent="bogus", dry_run=True)
 
@@ -390,7 +407,7 @@ def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project = init_project("sdpa", into=tmp_path)
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
     assert discover_tests_dir(project) == project / "sdpa" / "test"
 
     seen_scripts: list[str] = []
@@ -442,7 +459,7 @@ def test_run_tests_runs_cases_concurrently_and_preserves_order(
         "#!/usr/bin/env bash\necho fail3\n",
         encoding="utf-8",
     )
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
 
     lock = threading.Lock()
     active = 0
@@ -492,7 +509,7 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project = init_project("sdpa", into=tmp_path)
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
 
     def fake_run(
         cmd: list[str],
@@ -534,7 +551,7 @@ def test_cli_lifecycle_order_and_dry_run_command(
     assert positions == sorted(positions)
 
     project = init_project("sdpa", into=tmp_path)
-    task_dir = write_fake_task(project, "nvfp4")
+    task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
     with pytest.raises(SystemExit) as run_exc:
         ria(["run", str(task_dir), "--dry-run"])
     assert run_exc.value.code == 0
