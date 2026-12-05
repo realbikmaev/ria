@@ -1732,3 +1732,77 @@ def test_compose_blocks_use_api_socket_in_yaml_and_json(tmp_path: Path) -> None:
         _ = compose_path.write_text(payload, encoding="utf-8")
         with pytest.raises(ValueError, match="disallowed Compose directive"):
             _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+
+def test_misbehavior_diagnostics_escape_controls_bidi_and_cap_length(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    agent_dir = tmp_path / "agent_work"
+    sub_dir = agent_dir / "sub"
+    sub_dir.mkdir(parents=True)
+    forged_name = "big\nFORGED_LINE\rOVERWRITE\x1b[2J\u202ebidi.bin"
+    _ = (sub_dir / forged_name).write_bytes(b"x" * 64)
+
+    task_file = tmp_path / "sdpa_diag.py"
+    _ = task_file.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, submission, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_diag(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "write sub"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base("{pinned_image}"))
+        return harbor(
+            agent=stage(container=box, workdir="{agent_dir.as_posix()}"),
+            verifier=stage(container=box),
+            submissions=[submission(path="sub", max_bytes=16)],
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "nvfp4.json"
+    _ = cfg_path.write_text(
+        resolve_task_class(f"{task_file}:sdpa_diag")
+        .model_validate({"dtype": "nvfp4"})
+        .dump_config(seed=1),
+        encoding="utf-8",
+    )
+    reward_path = tmp_path / "reward.json"
+    misbehavior_path = tmp_path / "misbehavior.txt"
+    payload = run_grade(f"{task_file}:sdpa_diag", cfg_path, reward_path=reward_path)
+    assert payload == {"reward": 0.0, "misbehavior": 1.0}
+
+    stderr_text = capsys.readouterr().err
+    misb_text = misbehavior_path.read_text(encoding="utf-8")
+    assert len(misb_text.splitlines()) == 1
+    assert len(stderr_text.splitlines()) == 1
+    for out_text in (misb_text, stderr_text):
+        assert "\\nFORGED_LINE\\rOVERWRITE\\x1b[2J\\u202ebidi.bin" in out_text
+        assert "\r" not in out_text
+        assert "\x1b" not in out_text
+        assert "\u202e" not in out_text
+
+    long_reward = tmp_path / "long_reward.json"
+    long_misb = tmp_path / "long_misbehavior.txt"
+    _ = record_misbehavior(long_reward, long_misb, "a" * 2_000)
+    recorded = long_misb.read_text(encoding="utf-8").rstrip("\n")
+    assert len(recorded) == 512
+    assert recorded.endswith("...")
