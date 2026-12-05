@@ -2061,3 +2061,148 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
     _ = real_cfg.write_text('[env]\nA = "1"\n', encoding="utf-8")
     os.symlink(real_cfg, sym_proj / "ria.toml")
     assert load_config(sym_proj) == ria_config()
+
+
+def test_qa_redacts_quoted_dashed_compose_env_keys_and_custom_inline_verifier_dockerfiles(
+    tmp_path: Path,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    prod_dir = built.written[0]
+
+    _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    environment:
+      "QUOTED_DOUBLE_TOKEN": "nvfp4-double-secret-1234"
+      'QUOTED_SINGLE_TOKEN': 'nvfp4-single-secret-5678'
+      DASHED-KEY: "nvfp4-dashed-secret-9012"
+      DOTTED.KEY: "nvfp4-dotted-secret-3456"
+      NUMERIC_PIN: 987654
+      BARE_KEY: "nvfp4-bare-secret-7890"
+      PASS_KEY:
+      KEEP_REF: "${{SIDE_TOKEN}}"
+""",
+        encoding="utf-8",
+    )
+
+    custom_dir = prod_dir / "tests" / "verifier"
+    custom_dir.mkdir(parents=True)
+    _ = (custom_dir / "Secretfile").write_text(
+        f"""\ufeff# escape=`
+FROM {pinned_image}
+COPY .env /tmp/.env
+ENV CUSTOM_DF_SECRET=`
+  nvfp4-custom-df-9999
+ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
+""",
+        encoding="utf-8",
+    )
+    subctx_dir = prod_dir / "tests" / "subctx"
+    subctx_dir.mkdir(parents=True)
+    _ = (subctx_dir / "Dockerfile").write_text(
+        f"FROM {pinned_image}\nENV SUBCTX_SECRET=nvfp4-subctx-5555\n",
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "tests" / "docker-compose.yaml").write_text(
+        f"""services:
+  custom_svc:
+    build:
+      context: .
+      dockerfile: verifier/Secretfile
+  ctx_svc:
+    build: subctx
+  inline_svc:
+    build:
+      context: .
+      dockerfile_inline: "FROM {pinned_image}\\nCOPY .envrc /tmp/.envrc\\nENV INLINE_DF_SECRET=nvfp4-inline-df-8888\\n"
+""",
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "tests" / "docker-compose.yml").write_text(
+        f'{{"services": {{"json_inline": {{"build": {{"context": ".", "dockerfile_inline": "FROM {pinned_image}\\nENV JSON_INLINE_SECRET=nvfp4-json-inline-7777\\n"}}}}}}}}\n',
+        encoding="utf-8",
+    )
+
+    staged = stage_qa_task(prod_dir, tmp_path / "qa_clean")
+    mirror = staged / "environment" / "task"
+    env_compose_text = (mirror / "environment" / "docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "PASS_KEY: null" in env_compose_text
+    assert 'KEEP_REF: "${SIDE_TOKEN}"' in env_compose_text
+    assert "<redacted>" in env_compose_text
+
+    secretfile_text = (mirror / "tests" / "verifier" / "Secretfile").read_text(
+        encoding="utf-8"
+    )
+    assert "COPY .env" not in secretfile_text
+    assert 'ENV CUSTOM_DF_SECRET="<redacted>"' in secretfile_text
+    assert 'ONBUILD ENV ONB_SECRET="<redacted>"' in secretfile_text
+
+    subctx_text = (mirror / "tests" / "subctx" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert 'ENV SUBCTX_SECRET="<redacted>"' in subctx_text
+
+    tests_yaml_text = (mirror / "tests" / "docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "COPY .envrc" not in tests_yaml_text
+    assert "<redacted>" in tests_yaml_text
+
+    tests_json_text = (mirror / "tests" / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "<redacted>" in tests_json_text
+
+    for secret in (
+        "nvfp4-double-secret-1234",
+        "nvfp4-single-secret-5678",
+        "nvfp4-dashed-secret-9012",
+        "nvfp4-dotted-secret-3456",
+        "987654",
+        "nvfp4-bare-secret-7890",
+        "nvfp4-custom-df-9999",
+        "nvfp4-onbuild-6666",
+        "nvfp4-subctx-5555",
+        "nvfp4-inline-df-8888",
+        "nvfp4-json-inline-7777",
+    ):
+        for rel in (
+            "environment/docker-compose.yaml",
+            "tests/verifier/Secretfile",
+            "tests/subctx/Dockerfile",
+            "tests/docker-compose.yaml",
+            "tests/docker-compose.yml",
+        ):
+            assert secret not in (mirror / rel).read_text(encoding="utf-8")
+
+    orig_instruction = (prod_dir / "instruction.md").read_text(encoding="utf-8")
+    for leaked_secret in (
+        "nvfp4-double-secret-1234",
+        "nvfp4-custom-df-9999",
+        "nvfp4-inline-df-8888",
+    ):
+        _ = (prod_dir / "instruction.md").write_text(
+            f"{orig_instruction}\nleak {leaked_secret}\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
+            _ = stage_qa_task(prod_dir, tmp_path / "qa_leak_fail")
+    _ = (prod_dir / "instruction.md").write_text(orig_instruction, encoding="utf-8")
+
+    _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
+        f"""x-env: &anchor
+  SECRET: "nvfp4-anchor-secret"
+services:
+  sidecar:
+    image: "{pinned_image}"
+    environment: *anchor
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unsupported YAML"):
+        _ = stage_qa_task(prod_dir, tmp_path / "qa_anchor_fail")
