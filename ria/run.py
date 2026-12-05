@@ -117,6 +117,7 @@ blocked_compose_keys = frozenset(
         "secrets",
         "security_opt",
         "sysctls",
+        "use_api_socket",
         "volumes",
         "volumes_from",
     }
