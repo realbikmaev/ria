@@ -352,7 +352,10 @@ def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
 
     with pytest.warns(UserWarning, match="unpinned"):
         _ = build_tasks(
-            str(base_unpinned), into=out_base, lint=False, allow_unpinned=True
+            str(base_unpinned),
+            into=out_base,
+            lint=False,
+            dangerously_allow_unpinned_containers=True,
         )
 
     sidecar_unpinned = write_sdpa_project(
@@ -376,14 +379,14 @@ def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
         "FROM nvidia/cuda:12.8.0-devel-ubuntu24.04\n", encoding="utf-8"
     )
     raw_unpinned = write_sdpa_project(tmp_path / "case_raw", raw_dockerfile=raw_df)
-    with pytest.raises(ValueError, match="allow-raw-dockerfile"):
+    with pytest.raises(ValueError, match="dangerously-allow-raw-dockerfile"):
         _ = build_tasks(str(raw_unpinned), into=tmp_path / "out_raw", lint=False)
     with pytest.raises(ValueError, match="unpinned image ref"):
         _ = build_tasks(
             str(raw_unpinned),
             into=tmp_path / "out_raw",
             lint=False,
-            allow_raw_dockerfile=True,
+            dangerously_allow_raw_dockerfile=True,
         )
 
     with pytest.raises(SystemExit) as exc:
@@ -403,7 +406,7 @@ def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
     assert "nvfp4-8k" in captured
 
 
-def test_generated_test_sh_sanitizes_path_before_invoking_unqualified_ria(
+def test_generated_test_sh_uses_absolute_ria_bin_and_sanitizes_path(
     tmp_path: Path,
 ) -> None:
     agent_dir = tmp_path / "agent_home"
@@ -439,7 +442,7 @@ exit 0
     real_stub_ria = trusted_bin / "ria"
     _ = real_stub_ria.write_text(
         f"""#!/usr/bin/env bash
-printf '%s\\n' "$*" >> {str(trusted_log)!r}
+printf '%s|%s\\n' "$PATH" "$*" >> {str(trusted_log)!r}
 exit 0
 """,
         encoding="utf-8",
@@ -457,8 +460,25 @@ exit 0
         agent_workdir=str(agent_dir),
     )
     out = tmp_path / "out_raw_test"
-    built = build_tasks(str(task_py), into=out, lint=False, allow_raw_dockerfile=True)
+    built = build_tasks(
+        str(task_py), into=out, lint=False, dangerously_allow_raw_dockerfile=True
+    )
+    agent_df = (built.written[0] / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert f"COPY --from={uv_image} /uv /usr/local/bin/uv" in agent_df
+    assert "uv venv /opt/ria" in agent_df
+
     test_sh = built.written[0] / "tests" / "test.sh"
+    test_sh_text = test_sh.read_text(encoding="utf-8")
+    assert "\n/opt/ria/bin/ria setup --phase verifier " in test_sh_text
+    assert "\n/opt/ria/bin/ria grade --task " in test_sh_text
+
+    probed_sh = tmp_path / "probed_test.sh"
+    _ = probed_sh.write_text(
+        test_sh_text.replace("/opt/ria/bin/ria", "ria"), encoding="utf-8"
+    )
+    probed_sh.chmod(0o755)
 
     env = {
         "PATH": f".:{agent_dir}:{agent_bin}:{world_bin}:{trusted_bin}:/usr/bin:/bin",
@@ -466,7 +486,7 @@ exit 0
         "PYTHONPATH": str(agent_dir),
     }
     proc = subprocess.run(
-        ["/bin/bash", str(test_sh)],
+        ["/bin/bash", str(probed_sh)],
         env=env,
         capture_output=True,
         text=True,
@@ -476,8 +496,10 @@ exit 0
     assert not pwn_marker.exists()
     calls = trusted_log.read_text(encoding="utf-8").splitlines()
     assert len(calls) == 2
-    assert calls[0].startswith("setup --phase verifier ")
-    assert calls[1].startswith("grade --task ")
+    assert calls[0].split("|", 1)[1].startswith("setup --phase verifier ")
+    assert calls[1].split("|", 1)[1].startswith("grade --task ")
+    assert str(agent_bin) not in calls[0].split("|", 1)[0]
+    assert str(world_bin) not in calls[0].split("|", 1)[0]
 
 
 def test_agent_builders_emit_verified_multistage_dockerfile_and_airgapped_setup(
