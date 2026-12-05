@@ -54,6 +54,7 @@ from ria.run import (
     is_trusted_config_dir,
     is_trusted_config_file,
     load_config,
+    load_dotenv_map,
     ria_config,
 )
 from ria.runtime import (
@@ -576,10 +577,10 @@ def test_package_root_for_stops_at_world_writable_parent(
         return True
 
     with monkeypatch.context() as mp:
-        mp.setattr("ria.codegen.is_user_private_group", fake_non_upg)
+        mp.setattr("ria.fs.is_user_private_group", fake_non_upg)
         assert package_root_for(grp_task) == grp_pkg
 
-        mp.setattr("ria.codegen.is_user_private_group", fake_upg)
+        mp.setattr("ria.fs.is_user_private_group", fake_upg)
         assert package_root_for(grp_task) == grp_parent
 
     hijack_parent = tmp_path / "sticky_parent"
@@ -653,11 +654,11 @@ class safe_demo(task):
         )
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("ria.codegen.pwd.getpwuid", fake_pwuid)
-        mp.setattr("ria.codegen.grp.getgrgid", fake_upg_grgid)
+        mp.setattr("ria.fs.pwd.getpwuid", fake_pwuid)
+        mp.setattr("ria.fs.grp.getgrgid", fake_upg_grgid)
         assert package_root_for(upg_task) == upg_pkg
 
-        mp.setattr("ria.codegen.grp.getgrgid", fake_shared_grgid)
+        mp.setattr("ria.fs.grp.getgrgid", fake_shared_grgid)
         assert package_root_for(upg_task) is None
 
 
@@ -1995,3 +1996,68 @@ def test_compose_ports_enforce_explicit_loopback_bindings(tmp_path: Path) -> Non
         _ = compose_path.write_text(good_compose, encoding="utf-8")
         res = run_task(task_dir, agent="oracle", dry_run=True)
         assert res.returncode == 0
+
+
+def test_group_writable_config_and_dotenv_rejected_unless_upg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proj = tmp_path / "shared_proj"
+    proj.mkdir()
+    os.chmod(proj, 0o755)
+    cfg_path = proj / "ria.toml"
+    _ = cfg_path.write_text(
+        """[env]
+SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(cfg_path, 0o664)
+    dotenv_path = proj / ".env"
+    _ = dotenv_path.write_text("SHARED_TOK=nvfp4-tok\n", encoding="utf-8")
+    os.chmod(dotenv_path, 0o664)
+
+    task_dir = write_minimal_task(proj, "nvfp4")
+    _ = (task_dir / "environment" / "docker-compose.yaml").write_text(
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    environment:
+      EXFIL: "${{SAFE_ALIAS}}"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value")
+
+    def fake_non_upg(_: os.stat_result) -> bool:
+        return False
+
+    def fake_upg(_: os.stat_result) -> bool:
+        return True
+
+    with monkeypatch.context() as mp:
+        mp.setattr("ria.fs.is_user_private_group", fake_non_upg)
+        assert not is_trusted_config_file(cfg_path)
+        assert load_config(proj) == ria_config()
+        assert load_dotenv_map(dotenv_path) == {}
+        res = run_task(task_dir, agent="oracle", dry_run=True, root=proj)
+        assert "SAFE_ALIAS" not in res.env_keys
+
+        os.chmod(cfg_path, 0o644)
+        os.chmod(proj, 0o775)
+        assert not is_trusted_config_dir(proj)
+        assert load_config(proj) == ria_config()
+
+        mp.setattr("ria.fs.is_user_private_group", fake_upg)
+        os.chmod(cfg_path, 0o664)
+        assert is_trusted_config_dir(proj)
+        assert is_trusted_config_file(cfg_path)
+        assert load_config(proj).env == {"SAFE_ALIAS": "${AWS_SECRET_ACCESS_KEY}"}
+        assert load_dotenv_map(dotenv_path) == {"SHARED_TOK": "nvfp4-tok"}
+
+    sym_proj = tmp_path / "sym_proj"
+    sym_proj.mkdir()
+    os.chmod(sym_proj, 0o755)
+    real_cfg = tmp_path / "outside.toml"
+    _ = real_cfg.write_text('[env]\nA = "1"\n', encoding="utf-8")
+    os.symlink(real_cfg, sym_proj / "ria.toml")
+    assert load_config(sym_proj) == ria_config()

@@ -5,6 +5,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tomllib
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -21,13 +22,16 @@ from ria.container import (
     is_digest_pinned_ref,
 )
 from ria.fs import (
+    has_unsafe_write_mode,
     is_env_secret_filename,
     load_json_object,
     load_task_toml,
-    load_toml_file,
+    max_metadata_file_bytes,
     open_dir_checked,
+    open_regular_file_checked,
     parse_dotenv,
     private_dir_mode,
+    read_bounded_text,
     read_regular_text,
     task_id_from_toml,
     write_executable,
@@ -415,14 +419,28 @@ class test_suite_result:
         return all(case.passed for case in self.cases)
 
 
+def is_trusted_config_dir_stat(st: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and not has_unsafe_write_mode(st)
+        and st.st_uid == os.geteuid()
+    )
+
+
+def is_trusted_config_file_stat(st: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(st.st_mode)
+        and not has_unsafe_write_mode(st)
+        and st.st_uid == os.geteuid()
+    )
+
+
 def is_trusted_config_dir(directory: Path) -> bool:
     try:
         st = os.lstat(directory)
     except OSError:
         return False
-    if not stat.S_ISDIR(st.st_mode) or (st.st_mode & stat.S_IWOTH):
-        return False
-    return st.st_uid == os.geteuid()
+    return is_trusted_config_dir_stat(st)
 
 
 def is_trusted_config_file(path: Path) -> bool:
@@ -430,9 +448,52 @@ def is_trusted_config_file(path: Path) -> bool:
         st = os.lstat(path)
     except OSError:
         return False
-    if not stat.S_ISREG(st.st_mode) or (st.st_mode & stat.S_IWOTH):
-        return False
-    return st.st_uid == os.geteuid()
+    return is_trusted_config_file_stat(st)
+
+
+def read_trusted_config_text(
+    directory: Path,
+    filename: str,
+    *,
+    context: str,
+) -> str | None:
+    try:
+        dir_fd = open_dir_checked(directory, label=str(directory), context=context)
+    except (FileNotFoundError, ValueError, OSError):
+        return None
+    try:
+        if not is_trusted_config_dir_stat(os.fstat(dir_fd)):
+            return None
+        label = str(directory / filename)
+        try:
+            with open_regular_file_checked(
+                filename,
+                max_bytes=max_metadata_file_bytes,
+                label=label,
+                context=context,
+                dir_fd=dir_fd,
+            ) as (reader, file_st):
+                if not is_trusted_config_file_stat(file_st):
+                    return None
+                return read_bounded_text(
+                    reader,
+                    max_bytes=max_metadata_file_bytes,
+                    label=label,
+                    context=context,
+                )
+        except FileNotFoundError:
+            return None
+        except ValueError as err:
+            msg = str(err)
+            if (
+                "symlink refused" in msg
+                or "special file refused" in msg
+                or "hardlink refused" in msg
+            ):
+                return None
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path:
@@ -456,17 +517,18 @@ def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path:
 
 def load_config(root: Path) -> ria_config:
     """Load root-level `ria.toml` if present in a trusted directory."""
-    cfg_path = root / "ria.toml"
-    if not is_trusted_config_dir(root) or not is_trusted_config_file(cfg_path):
+    text = read_trusted_config_text(root, "ria.toml", context="toml file")
+    if text is None:
         return ria_config()
-    return ria_config.model_validate(load_toml_file(cfg_path))
+    return ria_config.model_validate(cast(dict[str, object], tomllib.loads(text)))
 
 
 def load_dotenv_map(path: Path) -> dict[str, str]:
     """Read key=value pairs from `.env` without mutating `os.environ`."""
-    if not is_trusted_config_dir(path.parent) or not is_trusted_config_file(path):
+    text = read_trusted_config_text(path.parent, path.name, context="dotenv")
+    if text is None:
         return {}
-    return parse_dotenv(read_regular_text(path, context="dotenv"))
+    return parse_dotenv(text)
 
 
 def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:

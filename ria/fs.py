@@ -1,6 +1,8 @@
 import errno
+import grp
 import json
 import os
+import pwd
 import re
 import stat
 import tomllib
@@ -63,6 +65,27 @@ class dir_walk_frame:
 def is_env_secret_filename(name: str) -> bool:
     lower = name.lower()
     return lower.startswith(".env") or lower.endswith(".env")
+
+
+def is_user_private_group(st: os.stat_result) -> bool:
+    try:
+        pw = pwd.getpwuid(st.st_uid)
+        gr = grp.getgrgid(st.st_gid)
+    except KeyError:
+        return False
+    return (
+        gr.gr_gid == pw.pw_gid
+        and gr.gr_name == pw.pw_name
+        and set(gr.gr_mem) <= {pw.pw_name}
+    )
+
+
+def has_unsafe_write_mode(st: os.stat_result) -> bool:
+    if st.st_mode & stat.S_IWOTH:
+        return True
+    if st.st_mode & stat.S_IWGRP:
+        return not is_user_private_group(st)
+    return False
 
 
 def validate_task_id(task_id: str) -> str:
@@ -128,6 +151,23 @@ def open_regular_file_checked(
             os.close(fd)
 
 
+def read_bounded_text(
+    reader: BinaryIO,
+    *,
+    max_bytes: int,
+    label: str,
+    context: str,
+) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := reader.read(copy_chunk_bytes):
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{context} exceeds max_bytes limit at: {label}")
+        chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8")
+
+
 def read_regular_text(
     path: str | Path,
     *,
@@ -137,17 +177,12 @@ def read_regular_text(
     dir_fd: int | None = None,
 ) -> str:
     display = label if label is not None else str(path)
-    chunks: list[bytes] = []
-    total = 0
     with open_regular_file_checked(
         path, max_bytes=max_bytes, label=display, context=context, dir_fd=dir_fd
     ) as (reader, _):
-        while chunk := reader.read(copy_chunk_bytes):
-            total += len(chunk)
-            if total > max_bytes:
-                raise ValueError(f"{context} exceeds max_bytes limit at: {display}")
-            chunks.append(chunk)
-    return b"".join(chunks).decode("utf-8")
+        return read_bounded_text(
+            reader, max_bytes=max_bytes, label=display, context=context
+        )
 
 
 def choose_copy_mode(st: os.stat_result, *, preserve_exec: bool) -> int:
