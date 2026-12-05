@@ -32,8 +32,10 @@ def cmd_build(
     prune: bool = True,
     dry_run: bool = False,
     with_hints: bool = False,
-    allow_unpinned: bool = False,
-    allow_raw_dockerfile: bool = False,
+    dangerously_allow_unpinned_containers: Annotated[
+        bool, Parameter(negative="")
+    ] = False,
+    dangerously_allow_raw_dockerfile: Annotated[bool, Parameter(negative="")] = False,
     into: Path | None = None,
     overrides: Annotated[
         tuple[str, ...],
@@ -48,8 +50,8 @@ def cmd_build(
         prune=prune,
         dry_run=dry_run,
         with_hints=with_hints,
-        allow_unpinned=allow_unpinned,
-        allow_raw_dockerfile=allow_raw_dockerfile,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
         overrides=overrides,
     )
     print(result.gen.stats())
@@ -72,7 +74,10 @@ def cmd_run(
     into: Path | None = None,
     qa: bool = False,
     dry_run: bool = False,
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: Annotated[
+        bool, Parameter(negative="")
+    ] = False,
+    dangerously_allow_vanilla_tasks: Annotated[bool, Parameter(negative="")] = False,
 ) -> None:
     """Run a built Harbor task using a `ria.toml` preset into `./job/<id>-<date>/`."""
     res = run_task(
@@ -84,7 +89,8 @@ def cmd_run(
         into=into,
         qa=qa,
         dry_run=dry_run,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
     )
     if dry_run:
         print(shlex.join(res.command))
@@ -103,7 +109,10 @@ def cmd_test(
     env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
     jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: Annotated[
+        bool, Parameter(negative="")
+    ] = False,
+    dangerously_allow_vanilla_tasks: Annotated[bool, Parameter(negative="")] = False,
 ) -> None:
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
     suite = run_tests(
@@ -111,7 +120,8 @@ def cmd_test(
         tests=tests,
         env=env,
         into=into,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
         jobs=jobs,
     )
     for case in suite.cases:

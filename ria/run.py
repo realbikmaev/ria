@@ -23,7 +23,6 @@ from ria.compose import (
     validate_compose_local_path,
 )
 from ria.container import (
-    dockerfile_unpinned_refs,
     dockerfile_unpinned_refs_text,
     is_digest_pinned_ref,
 )
@@ -43,14 +42,15 @@ from ria.fs import (
     write_executable,
 )
 from ria.harbor import (
-    default_agent_workdir,
     has_control_chars,
-    validate_agent_user,
     validate_allowed_hosts,
-    validate_stage_user,
-    validate_stage_workdir,
 )
 from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
+from ria.validate import (
+    collect_strict_task_violations,
+    emit_vanilla_warning_banner,
+    validate_task_hard_invariants,
+)
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 env_ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -676,7 +676,7 @@ def inspect_compose_build_value(
     val: object,
     *,
     filename: str,
-    allow_unpinned: bool,
+    dangerously_allow_unpinned_containers: bool,
     custom_dockerfiles: list[tuple[str, str]],
 ) -> None:
     if isinstance(val, str):
@@ -705,7 +705,7 @@ def inspect_compose_build_value(
     if raw_inline is not None:
         if not isinstance(raw_inline, str):
             raise TypeError(f"{filename} build.dockerfile_inline must be a string")
-        if not allow_unpinned:
+        if not dangerously_allow_unpinned_containers:
             unpinned = dockerfile_unpinned_refs_text(raw_inline)
             if unpinned:
                 refs = ", ".join(repr(ref) for ref in unpinned)
@@ -745,7 +745,7 @@ def walk_compose_ast(
     filename: str,
     referenced: set[str],
     custom_dockerfiles: list[tuple[str, str]],
-    allow_unpinned: bool,
+    dangerously_allow_unpinned_containers: bool,
     path: tuple[str, ...] = (),
     in_passthrough: bool = False,
 ) -> None:
@@ -794,10 +794,10 @@ def walk_compose_ast(
                     inspect_compose_build_value(
                         val,
                         filename=filename,
-                        allow_unpinned=allow_unpinned,
+                        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                         custom_dockerfiles=custom_dockerfiles,
                     )
-                if lower_key == "image" and not allow_unpinned:
+                if lower_key == "image" and not dangerously_allow_unpinned_containers:
                     if not isinstance(val, str) or not val.strip():
                         raise ValueError(
                             f"{filename} image must be a pinned string ref"
@@ -815,7 +815,7 @@ def walk_compose_ast(
                     filename=filename,
                     referenced=referenced,
                     custom_dockerfiles=custom_dockerfiles,
-                    allow_unpinned=allow_unpinned,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                     path=child_path,
                     in_passthrough=lower_key in {"environment", "args"},
                 )
@@ -833,7 +833,7 @@ def walk_compose_ast(
                     filename=filename,
                     referenced=referenced,
                     custom_dockerfiles=custom_dockerfiles,
-                    allow_unpinned=allow_unpinned,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                     path=path,
                     in_passthrough=in_passthrough,
                 )
@@ -849,7 +849,7 @@ def inspect_compose_manifest(
     filename: str,
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: bool = False,
 ) -> list[tuple[str, str]]:
     referenced = extract_compose_interpolated_vars(compose_text)
     parsed = parse_compose_manifest(compose_text, filename=filename)
@@ -859,7 +859,7 @@ def inspect_compose_manifest(
         filename=filename,
         referenced=referenced,
         custom_dockerfiles=custom_dockerfiles,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
     )
     exposed = sorted(
         name for name in referenced if name in child_env and name not in allowed_vars
@@ -958,7 +958,7 @@ def reject_compose_env_exposure(
     *,
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: bool = False,
 ) -> None:
     for subdir_label, sub_dir in discover_compose_dirs(task_dir):
         dir_fd = open_dir_checked(
@@ -986,9 +986,9 @@ def reject_compose_env_exposure(
                     filename=f"{subdir_label}/{filename}",
                     child_env=child_env,
                     allowed_vars=allowed_vars,
-                    allow_unpinned=allow_unpinned,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                 )
-                if not allow_unpinned:
+                if not dangerously_allow_unpinned_containers:
                     for ctx_rel, df_rel in custom_dfs:
                         check_custom_compose_dockerfile_pinned(
                             dir_fd,
@@ -1019,121 +1019,16 @@ def collect_task_toml_env_vars(node: object, *, in_env_map: bool = False) -> set
     return found
 
 
-def validate_stage_network_policy(
-    table: Mapping[str, object],
-    *,
-    label: str,
-    forbid_public: bool,
-) -> None:
-    network_mode = table.get("network_mode")
-    if network_mode is not None:
-        if not isinstance(network_mode, str):
-            raise ValueError(f"task.toml {label}.network_mode must be a string")
-        if forbid_public and network_mode.strip().lower() == "public":
-            raise ValueError(f"task.toml {label}.network_mode cannot be 'public'")
-    allowed_hosts = table.get("allowed_hosts")
-    if allowed_hosts is not None:
-        if not isinstance(allowed_hosts, list) or not all(
-            isinstance(item, str) for item in cast(list[object], allowed_hosts)
-        ):
-            raise ValueError(
-                f"task.toml {label}.allowed_hosts must be a list of host strings"
-            )
-        _ = validate_allowed_hosts(cast(list[str], allowed_hosts))
-
-
-def validate_docker_image_field(
-    table: Mapping[str, object],
-    *,
-    label: str,
-    allow_unpinned: bool,
-) -> None:
-    docker_img = table.get("docker_image")
-    if (
-        isinstance(docker_img, str)
-        and docker_img.strip()
-        and not allow_unpinned
-        and not is_digest_pinned_ref(docker_img.strip())
-    ):
-        raise ValueError(
-            f"task.toml {label}.docker_image {docker_img!r} is unpinned; pin an @sha256:<digest>"
-        )
-
-
-def validate_task_artifacts(
-    task_toml: Mapping[str, object],
-    *,
-    agent_workdir: PurePosixPath,
-) -> None:
-    raw_artifacts = task_toml.get("artifacts")
-    if raw_artifacts is None:
-        return
-    if not isinstance(raw_artifacts, list):
-        raise TypeError("task.toml artifacts must be a list")
-    for entry in cast(list[object], raw_artifacts):
-        if isinstance(entry, str):
-            raw_source = entry
-        elif isinstance(entry, Mapping):
-            source_obj = cast(Mapping[str, object], entry).get("source")
-            if not isinstance(source_obj, str):
-                raise TypeError(
-                    "task.toml artifact mapping entry must specify string 'source'"
-                )
-            raw_source = source_obj
-        else:
-            raise TypeError(
-                f"task.toml artifact entry must be string or mapping, got {type(entry).__name__}"
-            )
-        clean_source = validate_stage_workdir(raw_source, allow_system=True)
-        parsed = PurePosixPath(clean_source)
-        if parsed != agent_workdir and not parsed.is_relative_to(agent_workdir):
-            raise ValueError(
-                f"task.toml artifact {raw_source!r} must stay under agent workdir {agent_workdir.as_posix()!r}"
-            )
-
-
-def validate_verifier_table(
-    verifier_map: Mapping[str, object],
-    *,
-    label: str,
-    allow_unpinned: bool,
-) -> None:
-    env_mode = verifier_map.get("environment_mode")
-    if env_mode is not None and env_mode != "separate":
-        raise ValueError(
-            f"task.toml {label}.environment_mode must be 'separate', got {env_mode!r}"
-        )
-    verifier_user = verifier_map.get("user")
-    if verifier_user is not None:
-        if not isinstance(verifier_user, (str, int)):
-            raise ValueError(f"task.toml {label}.user must be a string or int")
-        _ = validate_stage_user(verifier_user, allow_root=True)
-    validate_stage_network_policy(verifier_map, label=label, forbid_public=True)
-    verifier_env_table = verifier_map.get("environment")
-    if isinstance(verifier_env_table, Mapping):
-        v_env_map = cast(Mapping[str, object], verifier_env_table)
-        v_workdir = v_env_map.get("workdir")
-        if v_workdir is not None:
-            if not isinstance(v_workdir, str):
-                raise ValueError(
-                    f"task.toml {label}.environment.workdir must be a string"
-                )
-            _ = validate_stage_workdir(v_workdir.strip(), allow_system=True)
-        validate_stage_network_policy(
-            v_env_map, label=f"{label}.environment", forbid_public=True
-        )
-        validate_docker_image_field(
-            v_env_map, label=f"{label}.environment", allow_unpinned=allow_unpinned
-        )
-
-
 def validate_task_toml_and_dockerfiles(
     task_dir: Path,
     *,
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
-    allow_unpinned: bool = False,
-) -> None:
+    dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_vanilla_tasks: bool = False,
+    warn_vanilla: bool = True,
+    display_task_dir: Path | None = None,
+) -> dict[str, object]:
     task_toml = load_task_toml(task_dir)
     referenced = collect_task_toml_env_vars(task_toml)
     exposed = sorted(
@@ -1145,101 +1040,25 @@ def validate_task_toml_and_dockerfiles(
             f"task.toml interpolates unapproved host env var(s): {joined}; declare shared vars under [env] in ria.toml"
         )
 
-    agent_workdir = PurePosixPath(default_agent_workdir)
-
-    agent_table = task_toml.get("agent")
-    if isinstance(agent_table, Mapping):
-        agent_map = cast(Mapping[str, object], agent_table)
-        agent_user = agent_map.get("user")
-        if isinstance(agent_user, (str, int)):
-            _ = validate_agent_user(agent_user)
-        validate_stage_network_policy(agent_map, label="agent", forbid_public=True)
-
-    env_table = task_toml.get("environment")
-    if isinstance(env_table, Mapping):
-        env_map = cast(Mapping[str, object], env_table)
-        workdir = env_map.get("workdir")
-        if isinstance(workdir, str) and workdir.strip():
-            agent_workdir = PurePosixPath(
-                validate_stage_workdir(workdir.strip(), allow_system=False)
+    stage_dirs = discover_compose_dirs(task_dir)
+    validate_task_hard_invariants(
+        task_toml,
+        stage_dirs=stage_dirs,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+    )
+    strict_violations = collect_strict_task_violations(task_dir, task_toml)
+    if strict_violations:
+        if not dangerously_allow_vanilla_tasks:
+            joined = "; ".join(strict_violations)
+            raise ValueError(
+                f"task failed strict ria validation ({len(strict_violations)} violation(s)): {joined}; pass --dangerously-allow-vanilla-tasks for external Harbor tasks"
             )
-        validate_stage_network_policy(env_map, label="environment", forbid_public=False)
-        validate_docker_image_field(
-            env_map, label="environment", allow_unpinned=allow_unpinned
-        )
-
-    validate_task_artifacts(task_toml, agent_workdir=agent_workdir)
-
-    verifier_table = task_toml.get("verifier")
-    if isinstance(verifier_table, Mapping):
-        validate_verifier_table(
-            cast(Mapping[str, object], verifier_table),
-            label="verifier",
-            allow_unpinned=allow_unpinned,
-        )
-
-    raw_steps = task_toml.get("steps")
-    if isinstance(raw_steps, list):
-        for idx, step_obj in enumerate(cast(list[object], raw_steps)):
-            if not isinstance(step_obj, Mapping):
-                continue
-            step_map = cast(Mapping[str, object], step_obj)
-            step_workdir = agent_workdir
-            step_agent = step_map.get("agent")
-            if isinstance(step_agent, Mapping):
-                step_agent_map = cast(Mapping[str, object], step_agent)
-                step_agent_user = step_agent_map.get("user")
-                if step_agent_user is not None:
-                    if not isinstance(step_agent_user, (str, int)):
-                        raise TypeError(
-                            f"task.toml steps[{idx}].agent.user must be a string or int"
-                        )
-                    _ = validate_agent_user(step_agent_user)
-                validate_stage_network_policy(
-                    step_agent_map,
-                    label=f"steps[{idx}].agent",
-                    forbid_public=True,
-                )
-            step_env = step_map.get("environment")
-            if isinstance(step_env, Mapping):
-                step_env_map = cast(Mapping[str, object], step_env)
-                step_wd = step_env_map.get("workdir")
-                if isinstance(step_wd, str) and step_wd.strip():
-                    step_workdir = PurePosixPath(
-                        validate_stage_workdir(step_wd.strip(), allow_system=False)
-                    )
-                validate_stage_network_policy(
-                    step_env_map,
-                    label=f"steps[{idx}].environment",
-                    forbid_public=False,
-                )
-                validate_docker_image_field(
-                    step_env_map,
-                    label=f"steps[{idx}].environment",
-                    allow_unpinned=allow_unpinned,
-                )
-            validate_task_artifacts(step_map, agent_workdir=step_workdir)
-            step_verifier = step_map.get("verifier")
-            if isinstance(step_verifier, Mapping):
-                validate_verifier_table(
-                    cast(Mapping[str, object], step_verifier),
-                    label=f"steps[{idx}].verifier",
-                    allow_unpinned=allow_unpinned,
-                )
-
-    if not allow_unpinned:
-        for subdir_label, sub_dir in discover_compose_dirs(task_dir):
-            df_path = sub_dir / "Dockerfile"
-            try:
-                _ = os.lstat(df_path)
-            except FileNotFoundError:
-                continue
-            unpinned = dockerfile_unpinned_refs(df_path)
-            if unpinned:
-                refs = ", ".join(repr(ref) for ref in unpinned)
-                raise ValueError(
-                    f"{subdir_label}/Dockerfile has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
-                )
+        if warn_vanilla:
+            emit_vanilla_warning_banner(
+                display_task_dir if display_task_dir is not None else task_dir,
+                strict_violations,
+            )
+    return task_toml
 
 
 def expand_env_value(key: str, template: str, base_env: Mapping[str, str]) -> str:
@@ -1427,6 +1246,7 @@ def validate_agent_preset_against_task(
     task_toml: Mapping[str, object],
     *,
     preset: agent_preset,
+    dangerously_allow_vanilla_tasks: bool = False,
 ) -> None:
     env_table = task_toml.get("environment")
     env_net = (
@@ -1444,7 +1264,7 @@ def validate_agent_preset_against_task(
             "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network'"
         )
 
-    if preset.agent in builtin_agents:
+    if dangerously_allow_vanilla_tasks or preset.agent in builtin_agents:
         return
     meta = task_toml.get("metadata")
     if not isinstance(meta, Mapping):
@@ -1480,22 +1300,32 @@ def validate_task_before_harbor(
     *,
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_vanilla_tasks: bool = False,
     preset: agent_preset | None = None,
+    warn_vanilla: bool = True,
+    display_task_dir: Path | None = None,
 ) -> None:
-    validate_task_toml_and_dockerfiles(
+    task_toml = validate_task_toml_and_dockerfiles(
         target,
         child_env=child_env,
         allowed_vars=allowed_vars,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        warn_vanilla=warn_vanilla,
+        display_task_dir=display_task_dir,
     )
     if preset is not None:
-        validate_agent_preset_against_task(load_task_toml(target), preset=preset)
+        validate_agent_preset_against_task(
+            task_toml,
+            preset=preset,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        )
     reject_compose_env_exposure(
         target,
         child_env=child_env,
         allowed_vars=allowed_vars,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
     )
 
 
@@ -1509,10 +1339,15 @@ def run_task(
     into: Path | None = None,
     qa: bool = False,
     dry_run: bool = False,
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_vanilla_tasks: bool = False,
     root: Path | None = None,
 ) -> run_result:
     """Run a built Harbor task via `harbor run` using a `ria.toml` preset."""
+    if qa and dangerously_allow_vanilla_tasks:
+        raise ValueError(
+            "--qa cannot be combined with --dangerously-allow-vanilla-tasks"
+        )
     _ = validate_backend_identifier(env)
     resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
     cfg = load_config(project_root)
@@ -1538,8 +1373,10 @@ def run_task(
                 staged_check,
                 child_env=child_env,
                 allowed_vars=allowed_compose_vars,
-                allow_unpinned=allow_unpinned,
+                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                 preset=preset,
+                display_task_dir=resolved_task,
             )
         return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
 
@@ -1561,8 +1398,10 @@ def run_task(
             target,
             child_env=child_env,
             allowed_vars=allowed_compose_vars,
-            allow_unpinned=allow_unpinned,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
             preset=preset,
+            display_task_dir=resolved_task,
         )
         proc = subprocess.run(cmd, env=child_env, cwd=harbor_cwd, check=False)
 
@@ -1757,7 +1596,8 @@ def run_one_test_case(
     env: str,
     child_env: Mapping[str, str],
     allowed_compose_vars: frozenset[str],
-    allow_unpinned: bool,
+    dangerously_allow_unpinned_containers: bool,
+    dangerously_allow_vanilla_tasks: bool,
     capture_log: bool,
 ) -> test_case_result:
     staged_task = tmp_base / f"{idx:02d}-{script.kind}-{script.path.stem}"
@@ -1768,7 +1608,10 @@ def run_one_test_case(
         staged_task,
         child_env=child_env,
         allowed_vars=allowed_compose_vars,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        warn_vanilla=idx == 0,
+        display_task_dir=resolved_task,
     )
     case_job_dir = suite_job_dir / f"{script.kind}-{script.path.stem}"
     cmd = base_harbor_command(
@@ -1791,7 +1634,8 @@ def execute_test_cases(
     env: str,
     child_env: Mapping[str, str],
     allowed_compose_vars: frozenset[str],
-    allow_unpinned: bool,
+    dangerously_allow_unpinned_containers: bool,
+    dangerously_allow_vanilla_tasks: bool,
     workers: int,
 ) -> tuple[test_case_result, ...]:
     capture_log = workers > 1
@@ -1809,7 +1653,8 @@ def execute_test_cases(
                     env=env,
                     child_env=child_env,
                     allowed_compose_vars=allowed_compose_vars,
-                    allow_unpinned=allow_unpinned,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                     capture_log=capture_log,
                 )
                 for idx, script in indexed
@@ -1826,7 +1671,8 @@ def execute_test_cases(
                     env=env,
                     child_env=child_env,
                     allowed_compose_vars=allowed_compose_vars,
-                    allow_unpinned=allow_unpinned,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                     capture_log=capture_log,
                 )
                 for idx, script in indexed
@@ -1840,7 +1686,8 @@ def run_tests(
     tests: Path | None = None,
     env: str = "docker",
     into: Path | None = None,
-    allow_unpinned: bool = False,
+    dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_vanilla_tasks: bool = False,
     root: Path | None = None,
     jobs: int = default_test_jobs,
 ) -> test_suite_result:
@@ -1868,7 +1715,8 @@ def run_tests(
         env=env,
         child_env=child_env,
         allowed_compose_vars=allowed_compose_vars,
-        allow_unpinned=allow_unpinned,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
         workers=min(jobs, len(scripts)),
     )
     return test_suite_result(task_id=task_id, job_dir=suite_job_dir, cases=cases)

@@ -1,4 +1,6 @@
+import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -32,7 +34,9 @@ from ria import (
 from ria.codegen import (
     apply_harbor_overrides,
     package_root_for,
+    render_agent_setup_command,
     render_compose,
+    render_verifier_test_sh,
     resolve_task_class,
     stage_image_steps,
 )
@@ -76,19 +80,53 @@ def fake_which(_: str) -> str:
 
 def write_minimal_task(root: Path, task_id: str = "nvfp4") -> Path:
     task_dir = root / "tasks" / task_id
+    task_spec = "/ria/src/sdpa/task.py:sdpa"
+    setup_cmd = render_agent_setup_command(
+        ria_bin="/opt/ria/bin/ria", task_spec=task_spec, task_id=task_id
+    )
+    test_sh = render_verifier_test_sh(
+        ria_bin="/opt/ria/bin/ria",
+        task_spec=task_spec,
+        task_id=task_id,
+        agent_workdir="/home/agent",
+        verifier_workdir="/home/agent",
+    )
     (task_dir / "solution").mkdir(parents=True, exist_ok=True)
-    (task_dir / "environment").mkdir(parents=True, exist_ok=True)
+    (task_dir / "environment" / "ria" / "runtime").mkdir(parents=True, exist_ok=True)
+    (task_dir / "environment" / "ria" / "src" / "sdpa").mkdir(
+        parents=True, exist_ok=True
+    )
+    (task_dir / "tests").mkdir(parents=True, exist_ok=True)
+    _ = (task_dir / "instruction.md").write_text("implement nvfp4\n", encoding="utf-8")
     _ = (task_dir / "task.toml").write_text(
         f"""schema_version = "1.4"
 
 [metadata]
 task_id = "{task_id}"
 
+[environment]
+network_mode = "no-network"
+workdir = "/home/agent"
+
+[environment.healthcheck]
+command = {json.dumps(setup_cmd)}
+timeout_sec = 60.0
+retries = 1
+
 [agent]
 user = "agent"
+timeout_sec = 600.0
+network_mode = "no-network"
 
 [verifier]
 environment_mode = "separate"
+user = "root"
+timeout_sec = 120.0
+network_mode = "no-network"
+
+[verifier.environment]
+network_mode = "no-network"
+workdir = "/home/agent"
 """,
         encoding="utf-8",
     )
@@ -96,6 +134,18 @@ environment_mode = "separate"
         f"FROM {pinned_image}\n",
         encoding="utf-8",
     )
+    _ = (task_dir / "environment" / "ria" / f"{task_id}.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    _ = (task_dir / "environment" / "ria" / "runtime" / "install.py").write_text(
+        "pass\n", encoding="utf-8"
+    )
+    _ = (task_dir / "environment" / "ria" / "src" / "sdpa" / "task.py").write_text(
+        "class sdpa:\n    pass\n", encoding="utf-8"
+    )
+    test_sh_path = task_dir / "tests" / "test.sh"
+    _ = test_sh_path.write_text(test_sh, encoding="utf-8")
+    test_sh_path.chmod(0o700)
     _ = (task_dir / "solution" / "solve.sh").write_text(
         "#!/usr/bin/env bash\necho ok\n",
         encoding="utf-8",
@@ -490,13 +540,13 @@ class raw_demo(task):
 """,
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="allow-raw-dockerfile"):
+    with pytest.raises(ValueError, match="dangerously-allow-raw-dockerfile"):
         _ = build_tasks(str(raw_task_file), into=tmp_path / "raw_denied", lint=False)
     raw_built = build_tasks(
         str(raw_task_file),
         into=tmp_path / "raw_allowed",
         lint=False,
-        allow_raw_dockerfile=True,
+        dangerously_allow_raw_dockerfile=True,
     )
     raw_task_dir = raw_built.written[0]
     raw_agent_df = (raw_task_dir / "environment" / "Dockerfile").read_text(
@@ -1520,16 +1570,28 @@ services:
     _ = (step_tests_dir / ".env").write_text(
         "ALIAS=${OPENAI_API_KEY}\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="unexpected dotenv file"):
+    with pytest.raises(ValueError, match="steps/ directory is forbidden"):
         _ = run_task(task_dir, agent="deepseek", dry_run=True)
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = run_task(
+            task_dir,
+            agent="deepseek",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
     (step_tests_dir / ".env").unlink()
 
     _ = (step_tests_dir / "Dockerfile").write_text(
         "FROM python:3.12-slim\n", encoding="utf-8"
     )
     with pytest.raises(ValueError, match="unpinned"):
-        _ = run_task(task_dir, agent="oracle", dry_run=True)
-    (step_tests_dir / "Dockerfile").unlink()
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+    shutil.rmtree(task_dir / "steps")
 
     _ = (task_dir / "environment" / ".env").write_text(
         "ALIAS=${OPENAI_API_KEY}\n", encoding="utf-8"
@@ -2207,3 +2269,213 @@ services:
     )
     with pytest.raises(ValueError, match="unsupported YAML"):
         _ = stage_qa_task(prod_dir, tmp_path / "qa_anchor_fail")
+
+
+def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from cyclopts import UnknownOptionError
+
+    from ria.ria import ria
+
+    monkeypatch.setenv("COLUMNS", "200")
+    for subcmd, expected_flags in (
+        (
+            "build",
+            (
+                "--dangerously-allow-unpinned-containers",
+                "--dangerously-allow-raw-dockerfile",
+            ),
+        ),
+        (
+            "run",
+            (
+                "--dangerously-allow-unpinned-containers",
+                "--dangerously-allow-vanilla-tasks",
+            ),
+        ),
+        (
+            "test",
+            (
+                "--dangerously-allow-unpinned-containers",
+                "--dangerously-allow-vanilla-tasks",
+            ),
+        ),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            ria([subcmd, "--help"])
+        assert exc.value.code == 0
+        help_out = capsys.readouterr().out
+        for flag in expected_flags:
+            assert flag in help_out
+        assert "--no-dangerously-" not in help_out
+        assert "--allow-unpinned" not in help_out
+        assert "--allow-raw-dockerfile" not in help_out
+
+    for bad_argv in (
+        ["build", "x.py", "--allow-unpinned"],
+        ["build", "x.py", "--allow-raw-dockerfile"],
+        ["build", "x.py", "--no-dangerously-allow-unpinned-containers"],
+        ["build", "x.py", "--no-dangerously-allow-raw-dockerfile"],
+        ["run", "t", "--allow-unpinned"],
+        ["run", "t", "--no-dangerously-allow-vanilla-tasks"],
+        ["test", "t", "--no-dangerously-allow-vanilla-tasks"],
+    ):
+        with pytest.raises(UnknownOptionError):
+            _ = ria.parse_args(bad_argv, exit_on_error=False)
+
+    task_dir = write_minimal_task(tmp_path / "strict_proj", "nvfp4")
+    assert run_task(task_dir, agent="oracle", dry_run=True).returncode == 0
+
+    orig_toml = (task_dir / "task.toml").read_text(encoding="utf-8")
+    for mutated_toml in (
+        orig_toml.replace(
+            'network_mode = "no-network"\nworkdir = "/home/agent"',
+            'network_mode = "public"\nworkdir = "/home/agent"',
+        ),
+        orig_toml.replace('environment_mode = "separate"\n', ""),
+        orig_toml.replace("retries = 1", "retries = 2"),
+        orig_toml.replace("/opt/ria/bin/ria setup", "ria setup"),
+        orig_toml.replace("timeout_sec = 600.0\n", ""),
+        orig_toml + '\n[environment]\ndocker_image = "ubuntu:latest"\n',
+        orig_toml + '\n[verifier]\ncollect = ["/ria"]\n',
+        orig_toml
+        + '\n[[artifacts]]\nsource = "/ria-sidecar/ghost/out.json"\nservice = "ghost"\n',
+    ):
+        if mutated_toml == orig_toml:
+            continue
+        _ = (task_dir / "task.toml").write_text(mutated_toml, encoding="utf-8")
+        with pytest.raises(ValueError):
+            _ = run_task(task_dir, agent="oracle", dry_run=True)
+    _ = (task_dir / "task.toml").write_text(orig_toml, encoding="utf-8")
+
+    orig_test_sh = (task_dir / "tests" / "test.sh").read_text(encoding="utf-8")
+    _ = (task_dir / "tests" / "test.sh").write_text(
+        orig_test_sh + "echo tampered\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="canonical ria verifier script"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+    _ = (task_dir / "tests" / "test.sh").write_text(orig_test_sh, encoding="utf-8")
+
+    _ = (task_dir / "environment" / "compose.yaml").write_text(
+        f'services:\n  s:\n    image: "{pinned_image}"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-canonical Compose"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+    (task_dir / "environment" / "compose.yaml").unlink()
+
+    vanilla_proj = tmp_path / "vanilla_proj"
+    vanilla_dir = vanilla_proj / "tasks" / "ext"
+    (vanilla_dir / "environment").mkdir(parents=True)
+    (vanilla_dir / "tests").mkdir(parents=True)
+    _ = (vanilla_dir / "instruction.md").write_text(
+        "solve external\n", encoding="utf-8"
+    )
+    _ = (vanilla_dir / "environment" / "Dockerfile").write_text(
+        f"FROM {pinned_image}\n", encoding="utf-8"
+    )
+    _ = (vanilla_dir / "tests" / "test.sh").write_text(
+        "#!/bin/sh\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8"
+    )
+    (vanilla_dir / "tests" / "test.sh").chmod(0o755)
+    _ = (vanilla_dir / "task.toml").write_text(
+        """schema_version = "1.4"
+[metadata]
+task_id = "ext"
+[environment]
+network_mode = "public"
+workdir = "/app"
+[agent]
+user = "root"
+network_mode = "public"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="--qa cannot be combined"):
+        _ = run_task(
+            vanilla_dir,
+            agent="oracle",
+            qa=True,
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+
+    with pytest.raises(ValueError, match="strict ria validation"):
+        _ = run_task(vanilla_dir, agent="oracle", dry_run=True)
+
+    _ = capsys.readouterr()
+    res = run_task(
+        vanilla_dir,
+        agent="oracle",
+        dry_run=True,
+        dangerously_allow_vanilla_tasks=True,
+    )
+    assert res.returncode == 0
+    banner = capsys.readouterr().err
+    assert "WARNING: --dangerously-allow-vanilla-tasks enabled" in banner
+    assert "healthcheck" in banner
+    assert "verifier" in banner
+
+    _ = (vanilla_dir / "task.toml").write_text(
+        """schema_version = "1.4"
+[metadata]
+task_id = "ext"
+[verifier.env]
+JUDGE_SECRET = "super-secret-value-do-not-print"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="environment_mode is not 'separate'"):
+        _ = run_task(
+            vanilla_dir,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+
+    _ = (vanilla_dir / "task.toml").write_text(
+        """schema_version = "1.4"
+[metadata]
+task_id = "ext"
+""",
+        encoding="utf-8",
+    )
+    _ = (vanilla_dir / "environment" / "Dockerfile").write_text(
+        "FROM ubuntu:latest\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="unpinned"):
+        _ = run_task(
+            vanilla_dir,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+    ok_both = run_task(
+        vanilla_dir,
+        agent="oracle",
+        dry_run=True,
+        dangerously_allow_vanilla_tasks=True,
+        dangerously_allow_unpinned_containers=True,
+    )
+    assert ok_both.returncode == 0
+
+    _ = (vanilla_dir / "task.toml").write_text(
+        """schema_version = "1.4"
+[metadata]
+task_id = "ext"
+[agent]
+allowed_hosts = ["169.254.169.254"]
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-global/private/metadata"):
+        _ = run_task(
+            vanilla_dir,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+            dangerously_allow_unpinned_containers=True,
+        )

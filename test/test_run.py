@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ria import build_tasks, init_project, load_config, run_task, run_tests
+from ria.codegen import render_agent_setup_command, render_verifier_test_sh
 from ria.ria import ria
 from ria.run import (
     discover_tests_dir,
@@ -22,17 +23,77 @@ def fake_which(_: str) -> str:
     return "/usr/local/bin/harbor"
 
 
+pinned_digest = "a" * 64
+pinned_image = f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
+
+
 def write_fake_task(root: Path, task_id: str = "nvfp4") -> Path:
     task_dir = root / "tasks" / task_id
+    task_spec = "/ria/src/sdpa/task.py:sdpa"
+    setup_cmd = render_agent_setup_command(
+        ria_bin="/opt/ria/bin/ria", task_spec=task_spec, task_id=task_id
+    )
+    test_sh = render_verifier_test_sh(
+        ria_bin="/opt/ria/bin/ria",
+        task_spec=task_spec,
+        task_id=task_id,
+        agent_workdir="/home/agent",
+        verifier_workdir="/home/agent",
+    )
     (task_dir / "solution").mkdir(parents=True, exist_ok=True)
+    (task_dir / "environment" / "ria" / "runtime").mkdir(parents=True, exist_ok=True)
+    (task_dir / "environment" / "ria" / "src" / "sdpa").mkdir(
+        parents=True, exist_ok=True
+    )
+    (task_dir / "tests").mkdir(parents=True, exist_ok=True)
+    _ = (task_dir / "instruction.md").write_text("implement nvfp4\n", encoding="utf-8")
     _ = (task_dir / "task.toml").write_text(
         f"""schema_version = "1.4"
 
 [metadata]
 task_id = "{task_id}"
+
+[environment]
+network_mode = "no-network"
+workdir = "/home/agent"
+
+[environment.healthcheck]
+command = {json.dumps(setup_cmd)}
+timeout_sec = 60.0
+retries = 1
+
+[agent]
+user = "agent"
+timeout_sec = 600.0
+network_mode = "no-network"
+
+[verifier]
+environment_mode = "separate"
+user = "root"
+timeout_sec = 120.0
+network_mode = "no-network"
+
+[verifier.environment]
+network_mode = "no-network"
+workdir = "/home/agent"
 """,
         encoding="utf-8",
     )
+    _ = (task_dir / "environment" / "Dockerfile").write_text(
+        f"FROM {pinned_image}\n", encoding="utf-8"
+    )
+    _ = (task_dir / "environment" / "ria" / f"{task_id}.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    _ = (task_dir / "environment" / "ria" / "runtime" / "install.py").write_text(
+        "pass\n", encoding="utf-8"
+    )
+    _ = (task_dir / "environment" / "ria" / "src" / "sdpa" / "task.py").write_text(
+        "class sdpa:\n    pass\n", encoding="utf-8"
+    )
+    test_sh_path = task_dir / "tests" / "test.sh"
+    _ = test_sh_path.write_text(test_sh, encoding="utf-8")
+    test_sh_path.chmod(0o700)
     _ = (task_dir / "solution" / "solve.sh").write_text(
         "#!/usr/bin/env bash\necho ok\n",
         encoding="utf-8",
