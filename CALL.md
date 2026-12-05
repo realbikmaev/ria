@@ -162,6 +162,92 @@
 
 ---
 
+## Call 4 — Project Root Discovery and `[env]` Secret Laundering (`csf_13938f4d`)
+
+3/3 unanimous council ruling (`clone_fable` Opus 5.5 high, `clone_astra` GPT-6.2-Astra xhigh, `clone_carbon` Gemini 4 Carbon high; converged across 3 rounds on `ca7608b2`, live Modal QA `#125`, and Daybreak Loop 1 `#141`).
+
+**Problem.** Running `ria run /path/to/supplier/tasks/t1` from an unrelated `cwd` walked up from `task_dir.parent`, auto-trusted `supplier/ria.toml` (mode `0644` under the local user's UID), and expanded `[env] SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"` from `os.environ` into `child_env` and `allowed_compose_vars`. Meanwhile yaitso's repos use `direnv` (`populate` / `doxxed`) so legitimate LLM/HF tokens live in `os.environ`.
+
+### 3/3 ruling
+- **Discovery anchored strictly on `cwd` (`ria/run.py`, `ria/ria.py`).**
+  - Delete the `resolved_task.parent` fallback from `find_project_root` completely (`find_project_root(task_dir, *, cwd=None) -> Path | None`).
+  - Auto-discovery walks `cwd` and its ancestors only, skipping any path at or inside `resolved_task`.
+  - If `cwd` is at or inside `resolved_task` and `--root` / `root=` is omitted, raise `ValueError` telling the caller to pass `--root` outside the task or run from outside the task. Never fall back to `resolved_task.parent` (which would load `supplier/.env` or write `job/` into the supplier tree).
+  - During the `cwd` walk, if `candidate / "ria.toml"` exists (via `lstat`) and either `candidate` or `candidate / "ria.toml"` fails owner/mode/symlink trust checks, raise `ValueError` immediately instead of continuing to a higher parent.
+  - If `cwd` is outside `resolved_task` and no `ria.toml` is found, return `None`: empty `ria_config()` (built-ins `oracle` and `nop` only), no `.env` loaded, and default `job/` under `resolved_cwd / "job"`. Missing preset errors name the searched `cwd` and `--root`.
+- **Explicit `--root` (`ria run`, `ria test`).**
+  - Add `--root DIR` (no `-r` alias) mirroring Python `root=DIR` on `run_task` and `run_tests`.
+  - Explicit `--root` / `root=` checks that exact directory only (no parent walk), rejects paths at or inside `resolved_task`, and requires a trusted directory containing a trusted regular `ria.toml` (loading `.env` only from that same checked directory).
+- **`[env]` and `[agent.<preset>].env` expansion + collision guard (`ria/run.py`).**
+  - Both `[env]` and the selected `[agent.<preset>].env` accept only literal text or plain `${NAME}` (`[A-Za-z_][A-Za-z0-9_]*`). Reject `${A:-x}`, `${A-x}`, `${A:?}`, `${A+x}`, nesting, and bare `$NAME`. Expand once without re-expanding replacement bytes; preserve `os.environ` > root `.env` precedence for direnv workflows (`GEMINI_API_KEY`, `EXPERIENTIAL_LABS_TOKEN`, `HF_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+  - Enforce `is_blocked_host_env_key` on **both** destination keys and every `${NAME}` source name before lookup (case-insensitively across `os.environ` and `.env`).
+  - Extend `blocked_host_env_prefixes` with non-LLM cloud/vault/payment prefixes as defense in depth: `AZURE_`, `GCP_`, `GCLOUD_`, `GOOGLE_CLOUD_`, `CLOUDFLARE_`, `STRIPE_`, `TURSO_`, `FLY_`, `SOPS_`, `VAULT_`, `OP_`, `BW_`, `NPM_`, `TWILIO_`, `SLACK_`, `TELEGRAM_` (trusted root selection stays the primary security boundary).
+  - Reject overlapping destination keys across `host_env` (`select_harbor_host_env`), `expanded_shared` (`[env]`), and `expanded_preset` (`[agent.<preset>].env`) before merging.
+  - Keep `allowed_compose_vars = frozenset(expanded_shared.keys())` (successfully expanded top-level `[env]` destinations only).
+- **Deferred:** stateful `direnv allow`-style trust database or config signing.
+
+### Evidence and overrule lever
+- **Evidence:** `ria/run.py:486-529, 975-1006, 1269` (`task_dir.parent` walk + unchecked `${SRC}` lookup); `~/boy/claude/global.md:26,42` & `~/ria/.envrc` (direnv workflow); `test/test_run.py:382,572`.
+- **Overrule lever:** If invoking `ria run ~/gpu_tasks/tasks/nvfp4 -a codex` from `~/deepshit` without `--root ~/gpu_tasks` feels too heavy, add a user-level `~/.config/ria/ria.toml` for personal presets rather than re-trusting `task_dir.parent`.
+
+---
+
+## Call 5 — Closed Compose Allowlist and Canonical Staging (`csf_60ab6c23` + `csf_90e101a4`)
+
+**Problem.** Expanding `blocked_compose_keys` failed twice: Compose `v5.5.0` still accepted `build.ssh` (host path read + SSH agent forwarding with zero `--allow` gate), `logging`, `dns`, `group_add`, `credential_spec`, `provider`, plus `privileged: "${UNSET:-true}"` and `pid: "${UNSET:-host}"`.
+
+### 3/3 ruling
+- **Delete denylists; enforce ONE closed positive schema for strict and vanilla (`ria/compose.py`, `ria/run.py`, `ria/qa.py`).**
+  - Remove `blocked_compose_keys` and namespace denylist sets entirely; validate parsed Compose mappings through a single shared schema validator in `ria/compose.py`:
+    - Root: mapping with exact key `{"services"}`, non-empty mapping.
+    - Service names: `[a-z][a-z0-9-]{0,62}`, `!= "main"`, not starting with `"harbor-"`.
+    - Service keys: subset of `{"image", "build", "environment", "command", "deploy"}`, with `("image" in svc) != ("build" in svc)`.
+    - `image`: non-empty literal OCI ref, digest-pinned (`@sha256:...`) unless `--dangerously-allow-unpinned-containers`.
+    - `build`: mapping with keys subset of `{"context", "dockerfile"}` (`dockerfile` defaults to `"Dockerfile"`). Strict mode requires exact `{"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}`. Vanilla mode (`--dangerously-allow-vanilla-tasks`) allows a confined relative `context` and `dockerfile` (opened via staged descriptors, no symlinks/traversal, pin-checked unless `--dangerously-allow-unpinned-containers`).
+    - `environment`: mapping with identifier-shaped keys (`[A-Za-z_][A-Za-z0-9_]*`) to non-null scalars (`str | int | float | bool`, normalized to strings). Reject list passthrough (`["VAR"]`) and `null` bare passthrough.
+    - `command`: `list[str]` without control characters.
+    - `deploy`: exact `{"resources": R}` where `R` is a non-empty subset of `{"limits", "reservations"}`; `limits` is a non-empty subset of `{"cpus", "memory"}` (positive finite non-bool number for `cpus`, positive integral `<n>[bBkKmMgG]?` / `<n>m` for `memory`); `reservations` is exact `{"devices": [{"driver": "nvidia", "count": int > 0, "capabilities": ["gpu"]}]}`.
+  - The validator rejects every other Compose key in both modes (`build.ssh`, `build.network`, `build.entitlements`, `build.cache_*`, `build.additional_contexts`, `privileged`, `pid`/`ipc`/`uts`/`cgroup`/`userns_mode`, `volumes`, `tmpfs`, `ports`, `expose`, `networks`, `network_mode`, `logging`, `dns`, `group_add`, `credential_spec`, `provider`, `use_api_socket`, and any future Compose key).
+- **Strict `$` and interpolation contract (both modes, checked on decoded strings).**
+  - Mapping keys at every depth, plus `image`, `build.*`, `deploy.*`: zero `$` characters allowed.
+  - `command` argv strings: paired literal `$$` escapes allowed (`render_compose` escapes literal `$` in `command` as `$$`); any unpaired `$`, `$NAME`, or `${...}` is rejected.
+  - `services.<name>.environment.<key>` values: accept only (a) plain literal text with zero `$`, (b) literal text where every `$` is paired as `$$`, or (c) **one whole-value `${NAME}`** (`[A-Za-z_][A-Za-z0-9_]*`) where `NAME in allowed_compose_vars` **unconditionally** (even if unset in `child_env`). Reject bare `$NAME`, operators (`:-`, `-`, `:?`, `?`, `:+`, `+`), nesting, and inline mixed templates.
+- **Duplicate-key rejection + canonical JSON staging (both modes).**
+  - Pass a duplicate-rejecting `object_pairs_hook` and `parse_constant` (rejecting `NaN`/`Infinity`) to `json.loads` in `ria/compose.py` (YAML already rejects duplicate keys, anchors, aliases, tags, merge keys `<<`, and multi-doc input).
+  - After validation, serialize the validated mapping as canonical JSON (`json.dumps(doc, indent=2, allow_nan=False) + "\n"`) into the **private staged Compose file** (`tmp_stage`) before invoking Harbor (leaving the operator's source `task_dir` untouched). Docker Compose parses JSON natively as YAML 1.2, eliminating YAML parser differentials between `ria` and `compose-go` in both strict and vanilla modes.
+- **Deferred:** extra in-container vanilla service keys (`entrypoint`, `working_dir`, `depends_on`, `healthcheck`, `shm_size`, `read_only`, named volumes). Add individual typed validators only when a concrete vanilla task needs them.
+
+### Evidence and overrule lever
+- **Evidence:** `ria/codegen.py:716-819` (`render_compose` uses only the exact 5-key service schema); `ria/compose.py:495-505` (duplicate-tolerant JSON path); `test/test_run.py:291` (literal `$$` escape test); parent session `fd9d37af` steps 348 & 1001.
+- **Overrule lever:** If a concrete third-party vanilla benchmark requires `entrypoint`, `working_dir`, `healthcheck`, or `depends_on`, add those typed fields to the vanilla branch of the allowlist without reintroducing a denylist.
+
+---
+
+## Call 6 — Live Agent `/ria` Bundle Wipe Against Harbor/Modal Root Symlink Deref (`#125`)
+
+**Problem.** Live Modal QA (`#125`) proved an unprivileged agent can `ln -s /ria/<id>.json /home/agent/answer.txt` or `ln -s /ria /home/agent/out`, and Harbor `0.27.0` + Modal `1.6.4` dereference top-level artifact symlinks as `root` (`artifact_handler.py:332-336`, `modal.py:1584,1612`, `tar_transfer.py:194`, `docker_unix.py:292,304`), exfiltrating root-only `0700 /ria/*` and turning symlinks into regular files before `ria grade` runs.
+
+### 3/3 ruling
+- **Remove `/ria/runtime` at Docker build time (`ria/codegen.py:582-594`).**
+  - `install.py` copies `ria` by value into `site-packages/ria` (`codegen.py:329-361`), so `/ria/runtime` is unused after installation.
+  - Append `&& rm -rf /ria/runtime` (and `/opt/venv-src` when `box.venv` is set) inside `render_venv_layers` — **never** inside generic `render_venv_sync_run(runtime_dir=...)`, because `ria/qa.py:933` passes the QA mirror's runtime directory to `render_venv_sync_run`. (Host `environment/ria/runtime/install.py` in `task_dir` stays intact for `validate.py`.)
+- **Wipe the agent `/ria` bundle after live `phase.agent` setup (`ria/runtime.py:674-739`).**
+  - Zero legitimate post-setup consumers exist in the live agent container: healthcheck retries short-circuit on `/ria/.setup.agent`, `--qa` reads `/home/agent/task/`, and `separate` verifier boots a fresh container from the image layers (where `/ria/src` and `/ria/<task_id>.json` remain intact). Failing closed under an unsupported raw `harbor run --verifier-mode shared` override is desired.
+  - Enable production wipe **only** when all guards hold: `run_phase is phase.agent`, `os.geteuid() == 0`, `marker_path is None`, `/ria` (`default_marker_dir`) is a root-owned private non-symlink directory, `config_path == default_marker_dir / f"{validated_task_id}.json"`, and `task_spec` names a file strictly under `/ria/src/`. Unit tests passing custom `marker_path` or `tmp_path` configs never trigger live deletion.
+  - Open `/ria` via `O_NOFOLLOW` and hold `fcntl.flock(ria_dir_fd, fcntl.LOCK_EX)` directly on the directory descriptor (no extra lockfile inside `/ria`).
+  - **First call:** run `item.setup` -> `chown_tree` -> write `.setup.agent` -> run idempotent `wipe_agent_bundle`.
+  - **Marker-hit retry path:** acquire the same lock and run idempotent `wipe_agent_bundle` (using the validated task ID without importing the already-deleted module/config; missing targets are OK on retry) before returning `False`. A crash between marker creation and wipe leaves no residual `/ria/src` or `/ria/<id>.json` after retry. Any cleanup failure raises and keeps Harbor's healthcheck failing.
+  - **Exact wipe scope:** delete exact 3 entries (`src/`, `<task_id>.json`, and residual `runtime/` for raw Dockerfiles) through pinned `dir_fd` + `O_NOFOLLOW` without crossing mounts, verify root ownership/types, keep `.setup.agent`, and **fail closed if any unexpected extra entry remains in `/ria`** (refuse without deleting unfamiliar files).
+- **Intra-workdir top-level symlinks (`answer.txt -> target.txt`) and NeurIPS bug tracking.**
+  - Do **not** add seccomp `symlinkat` bans, background watchers, `chattr`, inode checks, or `/submit/agent/` redesign tonight.
+  - Document the invariant in `AGENTS.md`: no secret readable only by `root` may remain in the live agent container after `setup(phase.agent)` (hidden data belongs only in the `separate` verifier stage).
+
+### Evidence and overrule lever
+- **Evidence:** `ria/codegen.py:329-361, 582-595`; `ria/runtime.py:674-739`; `ria/qa.py:927-935`; `test/test_runtime.py:268-288`; `~/deepshit/mem/projects/ria.md:18`; parent session `fd9d37af` step 348.
+- **Overrule lever:** If strict preservation of symlink-vs-copy identity on Modal is required before Harbor fixes `artifact_handler.py`, introduce a root-owned `/submit` parent with an agent-owned child directory as the sole collected directory artifact (deferred tonight because it changes the submission path convention).
+
+---
+
 ## Parked Tradeoffs and Upstream Harbor Bugs (NeurIPS)
 
 - **Daybreak `7654036a` Finding #7 (`<4` char dotenv secrets in QA leak scan):** ruled `INTENTIONAL_TRADEOFF` (`wontfix`, board `#96`/`#98`). `.env*` files are already stripped from build contexts and QA mirrors; scanning `<4` char values globally false-positives on `DEBUG=1`, `GPU=0`, and `TZ=UTC`.
@@ -170,3 +256,4 @@
   2. **`_ModalDinD` build-policy timing (`modal.py:748, 811`):** outer sandbox applies `[environment].network_mode` before `docker compose build` pulls base layers; CPU VM Compose also lacks a shared-netns loopback mode matching Docker egress control (`modal.py:592-593, 1064-1068`).
   3. **`AntigravityCli` offline install (`antigravity_cli.py:127, 396-463, 1648, 1687`):** `install()` skips `is_requested_version_installed()` and curls unconditionally without `skip_install=true`; `run()` hardcodes `$HOME/.local/bin/agy`.
   4. **`AntigravityCli` consumer OAuth (`antigravity_cli.py:139-143, 490-516`):** no headless consumer OAuth uploader comparable to `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_AUTH_JSON_PATH`.
+  5. **Top-level artifact symlink dereference as `root` (`artifact_handler.py:332-336`, `modal.py:1584,1612`, `tar_transfer.py:194`, `docker_unix.py:292,304`):** `service_is_dir` (`test -d`), Modal `sandbox.filesystem.copy_to_local`, `tar -C <source_dir> .`, and `docker compose cp <dir>/.` run as `root` and follow top-level symlinks, allowing an unprivileged agent to exfiltrate root-only container files and bypass verifier symlink custody checks. Fix requires descriptor-pinned `O_NOFOLLOW` collection as the agent user before host export.
