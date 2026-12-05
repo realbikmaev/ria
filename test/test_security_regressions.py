@@ -1711,3 +1711,24 @@ def test_copy_task_tree_safe_preserves_private_mode(tmp_path: Path) -> None:
     dst = tmp_path / "dst"
     copy_task_tree_safe(src, dst)
     assert (os.stat(dst / ".env").st_mode & 0o777) == 0o600
+
+
+def test_compose_blocks_use_api_socket_in_yaml_and_json(tmp_path: Path) -> None:
+    task_dir = write_minimal_task(tmp_path, "nvfp4")
+    compose_path = task_dir / "environment" / "docker-compose.yaml"
+    for payload in (
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    use_api_socket: true
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    Use_Api_Socket: true
+""",
+        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "use_api_socket": true}}}}}}\n',
+    ):
+        _ = compose_path.write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError, match="disallowed Compose directive"):
+            _ = run_task(task_dir, agent="oracle", dry_run=True)
