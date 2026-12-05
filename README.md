@@ -86,16 +86,18 @@ class sdpa(task):
 
     @override
     def build(self) -> harbor:
-        box = container(
-            image=image.from_base(
-                "nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            ).apt("ninja-build"),
+        base = image.from_base(
+            "nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        ).apt("ninja-build")
+        agent_box = container(
+            image=base.claude_code().codex().antigravity().terminus_2(),
             gpus=1,
             gpu_types=["B200"],
         )
+        verifier_box = container(image=base, gpus=1, gpu_types=["B200"])
         return harbor(
-            agent=stage(container=box, timeout_sec=1800),
-            verifier=stage(container=box, timeout_sec=600),
+            agent=stage(container=agent_box, timeout_sec=1800),
+            verifier=stage(container=verifier_box, timeout_sec=600),
             setup=setup_config(hosts=["huggingface.co"]),
             submissions=["kernel.py"],
         )
@@ -132,8 +134,8 @@ ria run tasks/nvfp4-mha-1k -a codex       # run a task using a ria.toml preset
 ria run tasks/nvfp4-mha-1k -a codex --qa  # audit the built task for reward hacks
 ```
 
-Generated tasks are hardened by default. Base, verifier, sidecar, and raw-Dockerfile images must be pinned by `@sha256:` digest (unless `--allow-unpinned` is passed). Agents run as non-root (`agent`) with no network access beyond allowed API hosts, verifiers run in a separate container, and task code and configs stay root-only under `/ria/` without baking credentials into build contexts or image layers (verifier runtime secrets are passed through `verifier=stage(env=...)` and `[env]` in `ria.toml`). Before `grade(out)` runs, `ria` strips untrusted loader and Python env vars, sanitizes `PATH`, copies declared `submissions` through pinned directory descriptors into an isolated root-owned directory (scoring `0.0` on symlinks, hardlinks, FIFOs, device files, or size violations), and writes the reward file last by atomic rename.
+Generated tasks are hardened and fail closed by default. Setup (`[environment]`), agent, and verifier stages all default to `no-network`; bake agent CLIs at image build time with `.claude_code()`, `.codex()`, `.antigravity()`, and `.terminus_2()` (verified by pinned SHA-256 digests in a multi-stage fetch layer) instead of installing at runtime. Base, verifier, sidecar, and raw-Dockerfile images must be pinned by `@sha256:` digest, and `ria run` / `ria test` enforce the strict `ria` task contract unless explicitly opted out with `--dangerously-allow-unpinned-containers`, `--dangerously-allow-raw-dockerfile`, or `--dangerously-allow-vanilla-tasks`. Agents run as non-root (`agent`), verifiers run in a separate container, stage-scoped `sidecar(...)` services communicate over `127.0.0.1:<port>` with TCP readiness probing and tamper-proof `/ria-sidecar/<name>/` artifact handoff into `out/sidecar/<name>/...`, and task code and configs stay root-only under `/ria/` without baking credentials into build contexts or image layers (verifier runtime secrets are passed through `verifier=stage(env=...)` and `[env]` in `ria.toml`). Before `grade(out)` runs, `ria` strips untrusted loader and Python env vars, sanitizes `PATH`, copies declared `submissions` and sidecar artifacts through pinned directory descriptors into an isolated root-owned directory (failing closed with `reward = 0.0` and `misbehavior = 1.0` on missing sidecar artifacts, symlinks, hardlinks, FIFOs, device files, or cap violations), and writes the reward file last by atomic rename.
 
 `dataset(repo=..., revision=...)` requires a 40-character Hugging Face commit SHA and rejects branches and tags. Heavy files stay out of Docker layers and download during `setup()` using `setup_config(hosts=[...])`.
 
-`ria run --qa` gives an agent a read-only, secret-stripped copy of the built task alongside `task.qa()` so it can probe the task and grader for reward hacks.
+`ria run --qa` gives an agent a read-only, secret-stripped copy of the built task alongside `task.qa()` so it can probe the task and grader for reward hacks. See [CALL.md](CALL.md) for recorded architectural decisions.
