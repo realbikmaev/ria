@@ -1,11 +1,9 @@
-import grp
 import importlib
 import importlib.metadata
 import importlib.util
 import inspect
 import json
 import os
-import pwd
 import shlex
 import shutil
 import stat
@@ -25,6 +23,7 @@ from ria.container import container, dockerfile_unpinned_refs, image
 from ria.fs import (
     copy_regular_file,
     copy_tree_checked,
+    has_unsafe_write_mode,
     is_env_secret_filename,
     private_exec_mode,
     read_regular_text,
@@ -150,27 +149,6 @@ def deep_merge(
         else:
             merged[key] = value
     return merged
-
-
-def is_user_private_group(st: os.stat_result) -> bool:
-    try:
-        pw = pwd.getpwuid(st.st_uid)
-        gr = grp.getgrgid(st.st_gid)
-    except KeyError:
-        return False
-    return (
-        gr.gr_gid == pw.pw_gid
-        and gr.gr_name == pw.pw_name
-        and set(gr.gr_mem) <= {pw.pw_name}
-    )
-
-
-def has_unsafe_write_mode(st: os.stat_result) -> bool:
-    if st.st_mode & stat.S_IWOTH:
-        return True
-    if st.st_mode & stat.S_IWGRP:
-        return not is_user_private_group(st)
-    return False
 
 
 def is_safe_package_dir(directory: Path, *, expected_uid: int | None = None) -> bool:
