@@ -30,6 +30,7 @@ safe_dir_open_flags = (
 )
 task_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 dotenv_export_re = re.compile(r"^export\s+")
+dotenv_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class dir_scanner(Protocol):
@@ -61,7 +62,7 @@ class dir_walk_frame:
 
 def is_env_secret_filename(name: str) -> bool:
     lower = name.lower()
-    return lower == ".env" or lower.startswith(".env.") or lower.endswith(".env")
+    return lower.startswith(".env") or lower.endswith(".env")
 
 
 def validate_task_id(task_id: str) -> str:
@@ -437,7 +438,7 @@ def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
             continue
         raw_key, raw_value = line.split("=", 1)
         key = dotenv_export_re.sub("", raw_key.strip()).strip()
-        if not key:
+        if not key or not dotenv_key_re.fullmatch(key):
             continue
         entries.append((key, parse_dotenv_value(raw_value)))
     return entries
