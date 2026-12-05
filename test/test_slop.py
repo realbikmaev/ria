@@ -1,6 +1,9 @@
+import os
 from pathlib import Path
 
-from ria.slop import check_repo, check_source
+import pytest
+
+from ria.slop import check_repo, check_source, max_py_file_bytes
 
 
 def rules(source: str) -> list[str]:
@@ -88,3 +91,47 @@ dependencies = ["harbor>=0.27.0", "modal>=1.0"]
     assert found.count("forbidden-file") == 1
     assert found.count("forbidden-dep") == 2
     assert found.count("non-sdpa-example") == 1
+
+
+def test_check_repo_refuses_symlinks_fifos_and_oversized_python_files(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside_secret.conf"
+    _ = outside.write_text(
+        'API_KEY = "nvfp4-outside-secret" !@@bad\n', encoding="utf-8"
+    )
+
+    sym_repo = tmp_path / "sym_repo"
+    (sym_repo / "test").mkdir(parents=True)
+    os.symlink(outside, sym_repo / "test" / "leak.py")
+    with pytest.raises(ValueError, match="symlink refused") as exc_info:
+        _ = check_repo(sym_repo)
+    assert "nvfp4-outside-secret" not in str(exc_info.value)
+
+    dir_sym_repo = tmp_path / "dir_sym_repo"
+    (dir_sym_repo / "ria").mkdir(parents=True)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    os.symlink(outside_dir, dir_sym_repo / "ria" / "linked")
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = check_repo(dir_sym_repo)
+
+    pyproj_sym_repo = tmp_path / "pyproj_sym_repo"
+    pyproj_sym_repo.mkdir()
+    os.symlink(outside, pyproj_sym_repo / "pyproject.toml")
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = check_repo(pyproj_sym_repo)
+
+    fifo_repo = tmp_path / "fifo_repo"
+    (fifo_repo / "test").mkdir(parents=True)
+    os.mkfifo(fifo_repo / "test" / "pipe.py")
+    with pytest.raises(ValueError, match="special file refused"):
+        _ = check_repo(fifo_repo)
+
+    big_repo = tmp_path / "big_repo"
+    (big_repo / "test").mkdir(parents=True)
+    _ = (big_repo / "test" / "huge.py").write_bytes(
+        b"x = 1\n" * (max_py_file_bytes // 5)
+    )
+    with pytest.raises(ValueError, match="max_bytes"):
+        _ = check_repo(big_repo)

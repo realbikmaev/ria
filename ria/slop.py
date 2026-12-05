@@ -1,14 +1,17 @@
 import ast
 import io
 import itertools
+import os
 import re
+import stat
 import sys
 import tokenize
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from ria.fs import load_toml_file
+from ria.fs import max_metadata_file_bytes, open_dir_checked, read_regular_text
 
 suppression_re = re.compile(
     r"(?:type|pyright|ty)\s*:\s*ignore|\bnoqa\b",
@@ -18,6 +21,12 @@ sp_re = re.compile(r"\bsp\b|systematic_prompting", re.IGNORECASE)
 dep_name_re = re.compile(r"[A-Za-z0-9._-]+")
 forbidden_deps = frozenset({"harbor", "modal"})
 min_dunder_len = 5
+max_py_file_bytes = 1024 * 1024
+max_repo_py_files = 2_000
+max_repo_py_bytes = 32 * 1024 * 1024
+max_repo_dirs = 500
+max_repo_depth = 16
+max_repo_entries = 20_000
 skip_tokens = frozenset(
     {
         tokenize.ENCODING,
@@ -248,10 +257,24 @@ def extract_pyproject_deps(project: dict[str, object]) -> list[str]:
     return deps
 
 
-def check_pyproject(path: Path) -> list[violation]:
-    if not path.is_file():
+def check_pyproject(path: Path, *, dir_fd: int | None = None) -> list[violation]:
+    target = path.name if dir_fd is not None else path
+    try:
+        st = os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
         return []
-    data = load_toml_file(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink refused in slop check: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"special file refused in slop check: {path}")
+    text = read_regular_text(
+        target,
+        max_bytes=max_metadata_file_bytes,
+        label=str(path),
+        context="pyproject.toml",
+        dir_fd=dir_fd,
+    )
+    data = cast(dict[str, object], tomllib.loads(text))
     project = cast(dict[str, object], data.get("project", {}))
     found: list[violation] = []
     for dep in extract_pyproject_deps(project):
@@ -281,30 +304,143 @@ def check_test_sp_examples(source: str, path: Path) -> list[violation]:
     ]
 
 
-def check_repo(root: Path) -> list[violation]:
+@dataclass(slots=True)
+class repo_scan_budget:
+    files: int = 0
+    bytes_read: int = 0
+    dirs: int = 0
+    entries: int = 0
+
+
+def read_sorted_dir_names(dir_fd: int, budget: repo_scan_budget) -> list[str]:
+    names: list[str] = []
+    with os.scandir(dir_fd) as scanner:
+        for entry in scanner:
+            budget.entries += 1
+            if budget.entries > max_repo_entries:
+                raise ValueError(
+                    f"slop check exceeds directory entry cap ({max_repo_entries})"
+                )
+            names.append(entry.name)
+    names.sort()
+    return names
+
+
+def scan_python_folder(
+    root_fd: int,
+    root: Path,
+    dirname: str,
+    budget: repo_scan_budget,
+) -> list[violation]:
+    folder = root / dirname
+    try:
+        folder_st = os.stat(dirname, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return []
+    if stat.S_ISLNK(folder_st.st_mode):
+        raise ValueError(f"symlink refused in slop check: {folder}")
+    if not stat.S_ISDIR(folder_st.st_mode):
+        return []
+
     found: list[violation] = []
-    todo_md = root / "TODO.md"
-    if todo_md.exists():
-        found.append(
-            violation(
-                todo_md, 1, "forbidden-file", "use gitignored PLAN.md, not TODO.md"
-            )
-        )
-    found.extend(check_pyproject(root / "pyproject.toml"))
-
-    for dirname in ("ria", "test"):
-        folder = root / dirname
-        if not folder.is_dir():
-            continue
-        for py_file in sorted(folder.rglob("*.py")):
-            source = py_file.read_text(encoding="utf-8")
-            found.extend(check_source(source, py_file))
-            if dirname == "test":
-                found.extend(check_test_sp_examples(source, py_file))
-
-    return sorted(
-        found, key=lambda item: (str(item.path), item.line, item.rule, item.detail)
+    start_fd = open_dir_checked(
+        dirname, label=str(folder), context="slop check", dir_fd=root_fd
     )
+    stack: list[tuple[int, Path, int]] = [(start_fd, folder, 0)]
+    try:
+        while stack:
+            cur_fd, cur_path, depth = stack.pop()
+            subdirs: list[tuple[int, Path, int]] = []
+            try:
+                names = read_sorted_dir_names(cur_fd, budget)
+                for name in names:
+                    child_path = cur_path / name
+                    entry_st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                    match stat.S_IFMT(entry_st.st_mode):
+                        case stat.S_IFLNK:
+                            raise ValueError(
+                                f"symlink refused in slop check: {child_path}"
+                            )
+                        case stat.S_IFDIR:
+                            next_depth = depth + 1
+                            if next_depth > max_repo_depth:
+                                raise ValueError(
+                                    f"slop check exceeds max_depth ({max_repo_depth})"
+                                )
+                            budget.dirs += 1
+                            if budget.dirs > max_repo_dirs:
+                                raise ValueError(
+                                    f"slop check exceeds max_dirs ({max_repo_dirs})"
+                                )
+                            child_fd = open_dir_checked(
+                                name,
+                                label=str(child_path),
+                                context="slop check",
+                                dir_fd=cur_fd,
+                            )
+                            subdirs.append((child_fd, child_path, next_depth))
+                        case stat.S_IFREG:
+                            if not name.endswith(".py"):
+                                continue
+                            budget.files += 1
+                            if budget.files > max_repo_py_files:
+                                raise ValueError(
+                                    f"slop check exceeds max_files ({max_repo_py_files})"
+                                )
+                            remaining = max_repo_py_bytes - budget.bytes_read
+                            file_cap = min(max_py_file_bytes, remaining)
+                            source = read_regular_text(
+                                name,
+                                max_bytes=file_cap,
+                                label=str(child_path),
+                                context="python source",
+                                dir_fd=cur_fd,
+                            )
+                            budget.bytes_read += len(source.encode("utf-8"))
+                            found.extend(check_source(source, child_path))
+                            if dirname == "test":
+                                found.extend(check_test_sp_examples(source, child_path))
+                        case _:
+                            raise ValueError(
+                                f"special file refused in slop check: {child_path}"
+                            )
+                stack.extend(reversed(subdirs))
+                subdirs.clear()
+            finally:
+                for sub_fd, _, _ in subdirs:
+                    os.close(sub_fd)
+                os.close(cur_fd)
+    finally:
+        for leftover_fd, _, _ in stack:
+            os.close(leftover_fd)
+    return found
+
+
+def check_repo(root: Path) -> list[violation]:
+    root_fd = open_dir_checked(root, label=str(root), context="slop root")
+    try:
+        found: list[violation] = []
+        todo_md = root / "TODO.md"
+        try:
+            _ = os.stat("TODO.md", dir_fd=root_fd, follow_symlinks=False)
+            found.append(
+                violation(
+                    todo_md, 1, "forbidden-file", "use gitignored PLAN.md, not TODO.md"
+                )
+            )
+        except FileNotFoundError:
+            pass
+        found.extend(check_pyproject(root / "pyproject.toml", dir_fd=root_fd))
+
+        budget = repo_scan_budget()
+        for dirname in ("ria", "test"):
+            found.extend(scan_python_folder(root_fd, root, dirname, budget))
+
+        return sorted(
+            found, key=lambda item: (str(item.path), item.line, item.rule, item.detail)
+        )
+    finally:
+        os.close(root_fd)
 
 
 def main(argv: list[str] | None = None) -> int:
