@@ -7,7 +7,7 @@ from typing import ClassVar, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ria.container import container, validate_env_key
+from ria.container import container, sidecar, validate_env_key
 
 default_agent_user = "agent"
 default_verifier_user = "root"
@@ -23,6 +23,8 @@ ascii_digits_re = re.compile(r"[0-9]+")
 posix_account_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 hostname_label_re = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 tld_label_re = re.compile(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")
+sidecar_name_re = re.compile(r"[a-z][a-z0-9-]{0,62}")
+sidecar_artifact_root = PurePosixPath("/ria-sidecar")
 
 restricted_ipv4_networks: tuple[ipaddress.IPv4Network, ...] = tuple(
     ipaddress.IPv4Network(cidr)
@@ -378,6 +380,48 @@ class setup_config(BaseModel):
         return self
 
 
+def paths_overlap(left: PurePosixPath, right: PurePosixPath) -> bool:
+    return left == right or left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def validate_sidecar_name(name: str) -> str:
+    if (
+        not sidecar_name_re.fullmatch(name)
+        or name == "main"
+        or name.startswith("harbor-")
+    ):
+        raise ValueError(
+            f"invalid sidecar service name {name!r}: must match {sidecar_name_re.pattern}, not 'main' or 'harbor-*'"
+        )
+    return name
+
+
+def validate_stage_sidecars(sidecars: Mapping[str, sidecar]) -> None:
+    used_ports: dict[int, str] = {}
+    seen_artifacts: list[PurePosixPath] = []
+    for name, sc in sidecars.items():
+        _ = validate_sidecar_name(name)
+        for port in sc.ports:
+            if port in used_ports:
+                raise ValueError(
+                    f"sidecar port {port} collides between {used_ports[port]!r} and {name!r}"
+                )
+            used_ports[port] = name
+        expected_root = sidecar_artifact_root / name
+        for raw_artifact in sc.artifacts:
+            clean = validate_stage_workdir(raw_artifact, allow_system=True)
+            parsed = PurePosixPath(clean)
+            if parsed == expected_root or not parsed.is_relative_to(expected_root):
+                raise ValueError(
+                    f"sidecar {name!r} artifact {raw_artifact!r} must stay strictly under {expected_root.as_posix()!r}"
+                )
+            if any(paths_overlap(parsed, prev) for prev in seen_artifacts):
+                raise ValueError(
+                    f"sidecar {name!r} artifact {raw_artifact!r} overlaps another sidecar artifact"
+                )
+            seen_artifacts.append(parsed)
+
+
 class stage(BaseModel):
     """Per-stage Harbor runtime config for agent or verifier."""
 
@@ -389,6 +433,7 @@ class stage(BaseModel):
     workdir: str | None = None
     env: dict[str, str] = Field(default_factory=dict)
     hosts: list[str] = Field(default_factory=list)
+    sidecars: dict[str, sidecar] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def check_stage(self) -> Self:
@@ -405,6 +450,7 @@ class stage(BaseModel):
         for key in self.env:
             _ = validate_env_key(key, label="stage env var")
         _ = validate_allowed_hosts(self.hosts)
+        validate_stage_sidecars(self.sidecars)
         return self
 
 
@@ -465,7 +511,6 @@ class harbor(BaseModel):
 
     agent: stage
     verifier: stage
-    sidecar: container | None = None
     solve: Path | None = None
     setup: setup_config = Field(default_factory=setup_config)
     submissions: Sequence[str | submission] = ()
@@ -490,6 +535,38 @@ class harbor(BaseModel):
             self.verifier.workdir or agent_workdir, allow_system=True
         )
         validate_extra_toml(self.extra_toml)
+        normalized_subs = normalize_submissions(self.submissions)
+
+        for name, sc in self.verifier.sidecars.items():
+            if sc.artifacts and self.agent.sidecars.get(name) != sc:
+                raise ValueError(
+                    f"verifier-only sidecar {name!r} cannot declare artifacts; declare artifacts on agent.sidecars"
+                )
+
+        agent_wd_path = PurePosixPath(agent_workdir)
+        verifier_wd_path = PurePosixPath(verifier_workdir)
+        sub_targets = [agent_wd_path / sub.path for sub in normalized_subs]
+        has_sidecar_artifacts = any(sc.artifacts for sc in self.agent.sidecars.values())
+        if has_sidecar_artifacts:
+            for sub in normalized_subs:
+                if PurePosixPath(sub.path).parts[0] == "sidecar":
+                    raise ValueError(
+                        f"submission {sub.path!r} collides with reserved out/sidecar/ namespace when sidecar artifacts are declared"
+                    )
+        for name, sc in self.agent.sidecars.items():
+            for raw_artifact in sc.artifacts:
+                parsed = PurePosixPath(raw_artifact)
+                if paths_overlap(parsed, agent_wd_path) or paths_overlap(
+                    parsed, verifier_wd_path
+                ):
+                    raise ValueError(
+                        f"sidecar {name!r} artifact {raw_artifact!r} overlaps stage workdir"
+                    )
+                if any(paths_overlap(parsed, sub_p) for sub_p in sub_targets):
+                    raise ValueError(
+                        f"sidecar {name!r} artifact {raw_artifact!r} overlaps declared submission"
+                    )
+
         object.__setattr__(
             self,
             "agent",
@@ -504,5 +581,5 @@ class harbor(BaseModel):
                 update={"user": verifier_user, "workdir": verifier_workdir}
             ),
         )
-        object.__setattr__(self, "submissions", normalize_submissions(self.submissions))
+        object.__setattr__(self, "submissions", normalized_subs)
         return self

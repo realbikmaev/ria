@@ -25,7 +25,7 @@ from ria.agent import (
     render_agent_post_user_layers,
     render_agent_runtime_layers,
 )
-from ria.container import container, dockerfile_unpinned_refs, image
+from ria.container import container, dockerfile_unpinned_refs, image, sidecar
 from ria.fs import (
     copy_regular_file,
     copy_tree_checked,
@@ -521,10 +521,10 @@ def is_env_secret_dir(rel: PurePosixPath) -> bool:
     return any(is_env_secret_filename(part) for part in rel.parts)
 
 
-def stage_image_steps(box: container, context_dir: Path) -> list[str]:
+def stage_image_steps(img: image, context_dir: Path) -> list[str]:
     lines: list[str] = []
     copy_index = 0
-    for step in box.image.steps:
+    for step in img.steps:
         match step.kind:
             case "apt":
                 pkgs = " ".join(shlex.quote(pkg) for pkg in step.args)
@@ -691,7 +691,7 @@ def prepare_context_and_dockerfile(
         f"FROM {box.image.base}",
         f"COPY --from={uv_image} /uv /usr/local/bin/uv",
         *render_agent_runtime_layers(box.image.agents),
-        *stage_image_steps(box, context_dir),
+        *stage_image_steps(box.image, context_dir),
         *render_venv_layers(box, context_dir),
         *render_non_root_user_layer(user),
         *render_agent_post_user_layers(box.image.agents, user),
@@ -713,40 +713,109 @@ def prepare_context_and_dockerfile(
     )
 
 
-def render_compose(
-    sidecar: container,
+def build_sidecar_service_entry(
+    name: str,
+    sc: sidecar,
     *,
+    stage_dir: Path,
     dangerously_allow_unpinned_containers: bool = False,
-) -> str:
-    if sidecar.image.base is None:
-        raise ValueError("sidecar container requires image.from_base(...)")
-    ensure_image_pinned(
-        sidecar.image,
-        label="sidecar image",
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-    )
-    service: dict[str, object] = {"image": sidecar.image.base}
-    if sidecar.env:
-        service["environment"] = dict(sidecar.env)
-    if sidecar.ports:
-        service["ports"] = [f"127.0.0.1:{port}:{port}" for port in sidecar.ports]
-    if sidecar.command:
-        service["command"] = list(sidecar.command)
-    if sidecar.gpus is not None and sidecar.gpus > 0:
-        service["deploy"] = {
-            "resources": {
-                "reservations": {
-                    "devices": [
-                        {
-                            "driver": "nvidia",
-                            "count": sidecar.gpus,
-                            "capabilities": ["gpu"],
-                        }
-                    ]
+    dangerously_allow_raw_dockerfile: bool = False,
+) -> dict[str, object]:
+    label = f"sidecar {name!r} image"
+    service: dict[str, object] = {}
+    if sc.image.dockerfile is not None:
+        if not dangerously_allow_raw_dockerfile:
+            raise ValueError(
+                f"{label} uses raw Dockerfile {sc.image.dockerfile}; use image.from_base(...) or pass --dangerously-allow-raw-dockerfile"
+            )
+        ensure_image_pinned(
+            sc.image,
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
+        sidecar_ctx = stage_dir / "sidecar" / name
+        sidecar_ctx.mkdir(parents=True, exist_ok=True)
+        raw_text = read_regular_text(
+            sc.image.dockerfile,
+            max_bytes=source_copy_limits.max_bytes,
+            context="Dockerfile",
+        ).rstrip()
+        _ = (sidecar_ctx / "Dockerfile").write_text(raw_text + "\n", encoding="utf-8")
+        service["build"] = {"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}
+    elif sc.image.steps:
+        ensure_image_pinned(
+            sc.image,
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
+        assert sc.image.base is not None
+        sidecar_ctx = stage_dir / "sidecar" / name
+        sidecar_ctx.mkdir(parents=True, exist_ok=True)
+        df_lines = [
+            f"FROM {sc.image.base}",
+            *stage_image_steps(sc.image, sidecar_ctx),
+        ]
+        _ = (sidecar_ctx / "Dockerfile").write_text(
+            "\n".join(df_lines) + "\n", encoding="utf-8"
+        )
+        service["build"] = {"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}
+    else:
+        ensure_image_pinned(
+            sc.image,
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
+        assert sc.image.base is not None
+        service["image"] = sc.image.base
+
+    if sc.env:
+        service["environment"] = dict(sc.env)
+    if sc.command:
+        service["command"] = list(sc.command)
+    resources: dict[str, object] = {}
+    limits: dict[str, object] = {}
+    if sc.cpus is not None:
+        limits["cpus"] = str(sc.cpus)
+    if sc.memory_mb is not None:
+        limits["memory"] = f"{sc.memory_mb}M"
+    if limits:
+        resources["limits"] = limits
+    if sc.gpus is not None and sc.gpus > 0:
+        resources["reservations"] = {
+            "devices": [
+                {
+                    "driver": "nvidia",
+                    "count": sc.gpus,
+                    "capabilities": ["gpu"],
                 }
-            }
+            ]
         }
-    return dump_yaml({"services": {"sidecar": service}})
+    if resources:
+        service["deploy"] = {"resources": resources}
+    return service
+
+
+def render_compose(
+    sidecars: Mapping[str, sidecar],
+    *,
+    stage_dir: Path | None = None,
+    dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_raw_dockerfile: bool = False,
+) -> str:
+    services: dict[str, object] = {}
+    for name, sc in sidecars.items():
+        if stage_dir is None and (sc.image.steps or sc.image.dockerfile is not None):
+            raise ValueError(
+                f"buildable sidecar {name!r} requires stage_dir to write Dockerfile context"
+            )
+        services[name] = build_sidecar_service_entry(
+            name,
+            sc,
+            stage_dir=stage_dir if stage_dir is not None else Path("."),
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+        )
+    return dump_yaml({"services": services})
 
 
 def network_fields(
@@ -845,7 +914,21 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
         "schema_version": harbor_schema_version,
         "metadata": metadata,
     }
-    if spec.submissions:
+    sidecar_artifacts = [
+        {"source": artifact_path, "service": name}
+        for name, sc in spec.agent.sidecars.items()
+        for artifact_path in sc.artifacts
+    ]
+    if sidecar_artifacts:
+        subs = cast(tuple[submission, ...], spec.submissions)
+        root["artifacts"] = [
+            *(
+                {"source": PurePosixPath(spec.agent.workdir, sub.path).as_posix()}
+                for sub in subs
+            ),
+            *sidecar_artifacts,
+        ]
+    elif spec.submissions:
         subs = cast(tuple[submission, ...], spec.submissions)
         root["artifacts"] = [
             PurePosixPath(spec.agent.workdir, sub.path).as_posix() for sub in subs
@@ -1028,11 +1111,13 @@ def build_task(
         dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
     )
     write_optional_qa_notes(task_dir, item)
-    if spec.sidecar is not None:
+    if spec.agent.sidecars:
         _ = (env_dir / "docker-compose.yaml").write_text(
             render_compose(
-                spec.sidecar,
+                spec.agent.sidecars,
+                stage_dir=env_dir,
                 dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
             ),
             encoding="utf-8",
         )
@@ -1044,7 +1129,11 @@ def build_task(
         render_test_sh(item, spec, task_spec=source.container_spec),
         mode=private_exec_mode,
     )
-    if spec.verifier.container != spec.agent.container:
+    if (
+        spec.verifier.container != spec.agent.container
+        or spec.agent.sidecars
+        or spec.verifier.sidecars
+    ):
         prepare_context_and_dockerfile(
             spec.verifier.container,
             context_dir=tests_dir,
@@ -1057,6 +1146,16 @@ def build_task(
             label="verifier base image",
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+        )
+    if spec.verifier.sidecars:
+        _ = (tests_dir / "docker-compose.yaml").write_text(
+            render_compose(
+                spec.verifier.sidecars,
+                stage_dir=tests_dir,
+                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+            ),
+            encoding="utf-8",
         )
     return task_dir
 

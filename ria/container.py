@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from ria.agent import agent_name
 from ria.fs import read_regular_text
@@ -20,6 +20,7 @@ heredoc_stop_chars = frozenset(" \t\r\n'\"&|;<>()")
 heredoc_run_pre_chars = frozenset(" \t;&|(")
 min_port = 1
 max_port = 65_535
+harbor_gost_port = 12_345
 ascii_space = 32
 ascii_del = 127
 copy_from_flag_prefix = "--from="
@@ -500,8 +501,34 @@ class image:
         return not dockerfile_unpinned_refs(self.dockerfile)
 
 
+def check_container_resources(
+    *,
+    cpus: float | None,
+    gpus: int | None,
+    memory_mb: int | None,
+    storage_mb: int | None,
+    gpu_types: list[str],
+    env: dict[str, str],
+    env_label: str,
+) -> None:
+    if isinstance(cpus, bool) or (
+        cpus is not None and (not math.isfinite(cpus) or cpus <= 0)
+    ):
+        raise ValueError(f"cpus must be > 0 and finite, got {cpus}")
+    if isinstance(gpus, bool) or (gpus is not None and gpus < 0):
+        raise ValueError(f"gpus must be >= 0, got {gpus}")
+    if isinstance(memory_mb, bool) or (memory_mb is not None and memory_mb <= 0):
+        raise ValueError(f"memory_mb must be > 0, got {memory_mb}")
+    if isinstance(storage_mb, bool) or (storage_mb is not None and storage_mb <= 0):
+        raise ValueError(f"storage_mb must be > 0, got {storage_mb}")
+    if gpu_types and (gpus is None or gpus <= 0):
+        raise ValueError("gpu_types requires gpus > 0")
+    for key in env:
+        _ = validate_env_key(key, label=env_label)
+
+
 class container(BaseModel):
-    """Container image, uv venv directory, resources, and sidecar runtime config."""
+    """Container image, uv venv directory, and hardware resource config."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
 
@@ -513,30 +540,82 @@ class container(BaseModel):
     storage_mb: int | None = None
     gpu_types: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
-    ports: list[int] = Field(default_factory=list)
-    command: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_resources(self) -> Self:
-        if isinstance(self.cpus, bool) or (
-            self.cpus is not None and (not math.isfinite(self.cpus) or self.cpus <= 0)
-        ):
-            raise ValueError(f"cpus must be > 0 and finite, got {self.cpus}")
-        if isinstance(self.gpus, bool) or (self.gpus is not None and self.gpus < 0):
-            raise ValueError(f"gpus must be >= 0, got {self.gpus}")
-        if isinstance(self.memory_mb, bool) or (
-            self.memory_mb is not None and self.memory_mb <= 0
-        ):
-            raise ValueError(f"memory_mb must be > 0, got {self.memory_mb}")
-        if isinstance(self.storage_mb, bool) or (
-            self.storage_mb is not None and self.storage_mb <= 0
-        ):
-            raise ValueError(f"storage_mb must be > 0, got {self.storage_mb}")
-        if self.gpu_types and (self.gpus is None or self.gpus <= 0):
-            raise ValueError("gpu_types requires gpus > 0")
-        for key in self.env:
-            _ = validate_env_key(key, label="container env var")
+        check_container_resources(
+            cpus=self.cpus,
+            gpus=self.gpus,
+            memory_mb=self.memory_mb,
+            storage_mb=self.storage_mb,
+            gpu_types=self.gpu_types,
+            env=self.env,
+            env_label="container env var",
+        )
+        return self
+
+
+class sidecar(BaseModel):
+    """Compose sidecar service attached to a stage."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+    image: image
+    cpus: int | float | None = None
+    gpus: int | None = None
+    memory_mb: int | None = None
+    gpu_types: list[str] = Field(default_factory=list)
+    ports: list[StrictInt] = Field(default_factory=list)
+    command: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    artifacts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_sidecar(self) -> Self:
+        if self.image.agents:
+            raise ValueError("sidecar image cannot use agent CLI builders")
+        check_container_resources(
+            cpus=self.cpus,
+            gpus=self.gpus,
+            memory_mb=self.memory_mb,
+            storage_mb=None,
+            gpu_types=self.gpu_types,
+            env=self.env,
+            env_label="sidecar env var",
+        )
+        seen_ports: set[int] = set()
         for port in self.ports:
             if isinstance(port, bool) or not min_port <= port <= max_port:
                 raise ValueError(f"port must be in {min_port}..{max_port}, got {port}")
+            if port == harbor_gost_port:
+                raise ValueError(
+                    f"port {harbor_gost_port} is reserved by Harbor's egress proxy"
+                )
+            if port in seen_ports:
+                raise ValueError(f"duplicate sidecar port: {port}")
+            seen_ports.add(port)
+        for token in self.command:
+            if not token or has_control_chars(token):
+                raise ValueError(
+                    f"sidecar command items must be non-empty without control chars, got {token!r}"
+                )
+        for artifact in self.artifacts:
+            if (
+                not artifact
+                or artifact != artifact.strip()
+                or has_control_chars(artifact)
+                or any(ch.isspace() for ch in artifact)
+                or "\\" in artifact
+                or "$" in artifact
+                or "//" in artifact
+                or not artifact.startswith("/ria-sidecar/")
+            ):
+                raise ValueError(
+                    f"sidecar artifact must be a clean absolute path under /ria-sidecar/<name>/: {artifact!r}"
+                )
+            parts = [part for part in artifact.split("/") if part]
+            if "." in parts or ".." in parts:
+                raise ValueError(
+                    f"sidecar artifact must not contain '.' or '..': {artifact!r}"
+                )
         return self

@@ -88,15 +88,17 @@ dependencies = []
         else f"vllm/vllm-openai:v0.8.5@sha256:{pinned_digest}"
     )
     sidecar_expr = (
-        f"""container(
-            image=image.from_base({sidecar_ref!r}),
-            gpus=1,
-            env={{"HF_TOKEN": "${{HF_TOKEN}}"}},
-            ports=[8000],
-            command=["vllm", "serve", "org/judge"],
-        )"""
+        f"""{{
+                "judge": sidecar(
+                    image=image.from_base({sidecar_ref!r}),
+                    gpus=1,
+                    env={{"HF_TOKEN": "${{HF_TOKEN}}"}},
+                    ports=[8000],
+                    command=["vllm", "serve", "org/judge"],
+                )
+            }}"""
         if with_sidecar
-        else "None"
+        else "{}"
     )
     if raw_dockerfile is not None:
         base_expr = f"image.from_dockerfile(Path({str(raw_dockerfile)!r}))"
@@ -123,7 +125,7 @@ from typing import Self, override
 
 from pydantic import model_validator
 
-from ria import axis, container, harbor, image, setup_config, stage, task
+from ria import axis, container, harbor, image, setup_config, sidecar, stage, task
 from sdpa.helper import scale
 
 
@@ -181,14 +183,18 @@ class sdpa(task):
             memory_mb=32768,
         )
         return harbor(
-            agent=stage(container=agent_box, timeout_sec=1800, workdir={agent_workdir!r}),
+            agent=stage(
+                container=agent_box,
+                timeout_sec=1800,
+                workdir={agent_workdir!r},
+                sidecars={sidecar_expr},
+            ),
             verifier=stage(
                 container=verifier_box,
                 timeout_sec=600,
                 workdir={agent_workdir!r},
                 env={{"HF_TOKEN": "${{HF_TOKEN}}"}},
             ),
-            sidecar={sidecar_expr},
             solve=Path({str(solve_path)!r}),
             setup=setup_config(
                 timeout_sec=900,
@@ -333,8 +339,11 @@ def test_build_split_verifier_and_sidecar_and_dry_run(tmp_path: Path) -> None:
     compose = (task_dir / "environment" / "docker-compose.yaml").read_text(
         encoding="utf-8"
     )
-    assert "sidecar:" in compose
+    assert "judge:" in compose
     assert "nvidia" in compose
+    assert "ports:" not in compose
+    assert "expose:" not in compose
+    assert not (task_dir / "tests" / "docker-compose.yaml").exists()
 
     verifier_df = (task_dir / "tests" / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY test.sh /tests/test.sh" in verifier_df
@@ -361,7 +370,7 @@ def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
     sidecar_unpinned = write_sdpa_project(
         tmp_path / "case_sidecar", with_sidecar=True, unpinned_sidecar=True
     )
-    with pytest.raises(ValueError, match="sidecar image.*unpinned"):
+    with pytest.raises(ValueError, match="sidecar 'judge' image.*unpinned"):
         _ = build_tasks(
             str(sidecar_unpinned), into=tmp_path / "out_sidecar", lint=False
         )
@@ -578,3 +587,131 @@ class baked_sdpa(task):
     ]
     assert dockerfile_unpinned_refs(task_dir / "environment" / "Dockerfile") == ()
     assert dockerfile_unpinned_refs(task_dir / "tests" / "Dockerfile") == ()
+
+
+def test_build_sidecars_lifecycle_buildable_and_artifacts(tmp_path: Path) -> None:
+    helper = tmp_path / "serve.py"
+    _ = helper.write_text("print('ready')\n", encoding="utf-8")
+    raw_sc_df = tmp_path / "Dockerfile.sidecar"
+    _ = raw_sc_df.write_text(
+        f"FROM python:3.12-slim@sha256:{pinned_digest}\n", encoding="utf-8"
+    )
+
+    task_py = tmp_path / "sidecar_sdpa.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, sidecar, stage, task
+
+
+class mode(axis):
+    agent_only = ...
+    verifier_only = ...
+    symmetric = ...
+    raw_df = ...
+
+
+class sidecar_sdpa(task):
+    mode: mode
+
+    @override
+    def instruction(self) -> str:
+        return "implement nvfp4 sdpa with sidecars"
+
+    @override
+    def build(self) -> harbor:
+        base = image.from_base("python:3.12-slim@sha256:{pinned_digest}")
+        box = container(image=base)
+        buildable_sc = sidecar(
+            image=base.run("echo ready").copy({str(helper)!r}, "/opt/serve.py"),
+            cpus=2,
+            memory_mb=1024,
+            ports=[8080],
+            command=["python", "/opt/serve.py"],
+            artifacts=["/ria-sidecar/svc/result.json"],
+        )
+        plain_sc = sidecar(
+            image=base,
+            ports=[8081],
+            command=["python", "-m", "http.server", "8081"],
+        )
+        if self.mode is mode.agent_only:
+            return harbor(
+                agent=stage(container=box, sidecars={{"svc": buildable_sc}}),
+                verifier=stage(container=box),
+                submissions=["kernel.py"],
+            )
+        if self.mode is mode.verifier_only:
+            return harbor(
+                agent=stage(container=box),
+                verifier=stage(container=box, sidecars={{"judge": plain_sc}}),
+            )
+        if self.mode is mode.symmetric:
+            return harbor(
+                agent=stage(container=box, sidecars={{"svc": buildable_sc}}),
+                verifier=stage(container=box, sidecars={{"svc": buildable_sc}}),
+            )
+        raw_sc = sidecar(image=image.from_dockerfile(Path({str(raw_sc_df)!r})))
+        return harbor(
+            agent=stage(container=box, sidecars={{"raw": raw_sc}}),
+            verifier=stage(container=box),
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="dangerously-allow-raw-dockerfile"):
+        _ = build_tasks(str(task_py), into=tmp_path / "out_denied", lint=False)
+
+    built = build_tasks(
+        str(task_py),
+        into=tmp_path / "out_ok",
+        lint=False,
+        dangerously_allow_raw_dockerfile=True,
+    )
+    by_id = {path.name: path for path in built.written}
+
+    agent_dir = by_id["agent-only"]
+    env_compose = (agent_dir / "environment" / "docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert 'context: "sidecar/svc"' in env_compose
+    assert 'dockerfile: "Dockerfile"' in env_compose
+    assert "ports:" not in env_compose
+    assert "expose:" not in env_compose
+    assert (agent_dir / "environment" / "sidecar" / "svc" / "Dockerfile").is_file()
+    assert not (agent_dir / "environment" / "sidecar" / "svc" / "ria").exists()
+    assert (agent_dir / "tests" / "Dockerfile").is_file()
+    assert not (agent_dir / "tests" / "docker-compose.yaml").exists()
+    agent_toml = tomllib.loads((agent_dir / "task.toml").read_text(encoding="utf-8"))
+    assert agent_toml["artifacts"] == [
+        {"source": "/home/agent/kernel.py"},
+        {"source": "/ria-sidecar/svc/result.json", "service": "svc"},
+    ]
+
+    verifier_dir = by_id["verifier-only"]
+    assert not (verifier_dir / "environment" / "docker-compose.yaml").exists()
+    assert (verifier_dir / "tests" / "Dockerfile").is_file()
+    v_compose = (verifier_dir / "tests" / "docker-compose.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "judge:" in v_compose
+    assert "ports:" not in v_compose
+    assert "expose:" not in v_compose
+
+    sym_dir = by_id["symmetric"]
+    assert (sym_dir / "environment" / "docker-compose.yaml").is_file()
+    assert (sym_dir / "tests" / "docker-compose.yaml").is_file()
+    assert (sym_dir / "tests" / "Dockerfile").is_file()
+    sym_toml = tomllib.loads((sym_dir / "task.toml").read_text(encoding="utf-8"))
+    assert sym_toml["artifacts"] == [
+        {"source": "/ria-sidecar/svc/result.json", "service": "svc"}
+    ]
+
+    raw_dir = by_id["raw-df"]
+    assert (raw_dir / "environment" / "sidecar" / "raw" / "Dockerfile").is_file()

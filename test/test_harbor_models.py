@@ -10,6 +10,7 @@ from ria import (
     image,
     image_step,
     setup_config,
+    sidecar,
     stage,
     submission,
 )
@@ -146,8 +147,6 @@ def test_container_validates_resources_and_venv() -> None:
         storage_mb=20480,
         gpu_types=["B200"],
         env={"TORCH_COMPILE_CACHE_DIR": "/tmp/cache"},
-        ports=[8000],
-        command=["vllm", "serve", "model"],
     )
     assert box.venv == Path("sdpa/venv/agent")
     assert box.gpu_types == ["B200"]
@@ -158,27 +157,38 @@ def test_container_validates_resources_and_venv() -> None:
     with pytest.raises(ValidationError, match="cpus must be > 0"):
         _ = container(image=img, cpus=0)
 
-    with pytest.raises(ValidationError, match="port must be in 1..65535"):
-        _ = container(image=img, ports=[70000])
+    with pytest.raises(ValidationError):
+        _ = container.model_validate({"image": img, "ports": [8000]})
+
+    with pytest.raises(ValidationError):
+        _ = container.model_validate({"image": img, "command": ["echo", "hi"]})
 
 
 def test_harbor_defaults_submissions_and_root_guard() -> None:
     base = image.from_base(f"nvidia/cuda@sha256:{valid_digest}").apt("ninja-build")
     agent_box = container(image=base, venv=Path("sdpa/venv/agent"), gpus=1)
     verifier_box = container(image=base, venv=Path("sdpa/venv/verifier"), gpus=1)
-    sidecar_box = container(
+    judge_sc = sidecar(
         image=image.from_base(f"vllm/vllm-openai@sha256:{valid_digest}"),
         gpus=1,
         gpu_types=["B200"],
         env={"HF_TOKEN": "${HF_TOKEN}"},
         ports=[8000],
         command=["vllm", "serve", "org/judge"],
+        artifacts=["/ria-sidecar/judge/trace.json"],
     )
 
     spec = harbor(
-        agent=stage(container=agent_box, timeout_sec=1800),
-        verifier=stage(container=verifier_box, timeout_sec=600),
-        sidecar=sidecar_box,
+        agent=stage(
+            container=agent_box,
+            timeout_sec=1800,
+            sidecars={"judge": judge_sc},
+        ),
+        verifier=stage(
+            container=verifier_box,
+            timeout_sec=600,
+            sidecars={"judge": judge_sc},
+        ),
         setup=setup_config(timeout_sec=1200, hosts=["huggingface.co"]),
         submissions=["kernel.py", submission(path="out/", max_bytes=1024)],
         metadata={"difficulty": "hard"},
@@ -188,10 +198,21 @@ def test_harbor_defaults_submissions_and_root_guard() -> None:
     assert spec.agent.workdir == "/home/agent"
     assert spec.verifier.user == "root"
     assert spec.verifier.workdir == "/home/agent"
+    assert spec.agent.sidecars == {"judge": judge_sc}
+    assert spec.verifier.sidecars == {"judge": judge_sc}
     assert spec.submissions == (
         submission(path="kernel.py"),
         submission(path="out/", max_bytes=1024),
     )
+
+    with pytest.raises(ValidationError):
+        _ = harbor.model_validate(
+            {
+                "agent": stage(container=agent_box),
+                "verifier": stage(container=verifier_box),
+                "sidecar": judge_sc,
+            }
+        )
 
     for bad_user in (
         "root",
@@ -264,4 +285,93 @@ def test_submission_path_custody_validation() -> None:
             agent=stage(container=box),
             verifier=stage(container=box),
             submissions=["kernel.py", "./kernel.py"],
+        )
+
+
+def test_sidecar_and_stage_validation() -> None:
+    base = image.from_base(f"python:3.12-slim@sha256:{valid_digest}")
+    box = container(image=base)
+
+    with pytest.raises(ValidationError, match="agent CLI builders"):
+        _ = sidecar(image=base.claude_code())
+    with pytest.raises(ValidationError, match="gpu_types requires gpus > 0"):
+        _ = sidecar(image=base, gpu_types=["B200"])
+    with pytest.raises(ValidationError, match="port must be in 1..65535"):
+        _ = sidecar(image=base, ports=[70000])
+    with pytest.raises(ValidationError, match="valid integer"):
+        _ = sidecar.model_validate({"image": base, "ports": [True]})
+    with pytest.raises(ValidationError, match="valid integer"):
+        _ = sidecar.model_validate({"image": base, "ports": ["8000"]})
+    with pytest.raises(ValidationError, match="reserved by Harbor"):
+        _ = sidecar(image=base, ports=[12345])
+    with pytest.raises(ValidationError, match="duplicate sidecar port"):
+        _ = sidecar(image=base, ports=[8000, 8000])
+    with pytest.raises(ValidationError, match="command items"):
+        _ = sidecar(image=base, command=[""])
+    with pytest.raises(ValidationError, match="command items"):
+        _ = sidecar(image=base, command=["echo", "bad\nline"])
+    with pytest.raises(ValidationError, match="invalid sidecar env var"):
+        _ = sidecar(image=base, env={"BAD KEY": "1"})
+
+    for bad_name in ("main", "harbor-proxy", "Judge", "1svc", "bad_name", ""):
+        with pytest.raises(ValidationError, match="sidecar service name"):
+            _ = stage(container=box, sidecars={bad_name: sidecar(image=base)})
+
+    with pytest.raises(ValidationError, match="sidecar port 8080 collides"):
+        _ = stage(
+            container=box,
+            sidecars={
+                "svc-a": sidecar(image=base, ports=[8080]),
+                "svc-b": sidecar(image=base, ports=[8080]),
+            },
+        )
+
+    for bad_artifact in (
+        "relative/path.json",
+        "/ria-sidecar/svc",
+        "/ria-sidecar/other/out.json",
+        "/ria-sidecar/svc/../other/out.json",
+        "/ria-sidecar/svc//out.json",
+        "/ria-sidecar/svc/has space.json",
+        "/ria-sidecar/svc/$VAR.json",
+        "/tmp/out.json",
+    ):
+        with pytest.raises(ValidationError):
+            _ = stage(
+                container=box,
+                sidecars={"svc": sidecar(image=base, artifacts=[bad_artifact])},
+            )
+
+    with pytest.raises(ValidationError, match="overlaps"):
+        _ = stage(
+            container=box,
+            sidecars={
+                "svc": sidecar(
+                    image=base,
+                    artifacts=["/ria-sidecar/svc/out", "/ria-sidecar/svc/out/a.json"],
+                )
+            },
+        )
+
+    verifier_only_art = sidecar(
+        image=base, artifacts=["/ria-sidecar/judge/report.json"]
+    )
+    with pytest.raises(ValidationError, match="verifier-only sidecar"):
+        _ = harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box, sidecars={"judge": verifier_only_art}),
+        )
+
+    with pytest.raises(ValidationError, match="out/sidecar"):
+        _ = harbor(
+            agent=stage(
+                container=box,
+                sidecars={
+                    "judge": sidecar(
+                        image=base, artifacts=["/ria-sidecar/judge/report.json"]
+                    )
+                },
+            ),
+            verifier=stage(container=box),
+            submissions=["sidecar/report.json"],
         )

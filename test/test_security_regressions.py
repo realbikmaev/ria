@@ -27,6 +27,7 @@ from ria import (
     run_task,
     run_tests,
     setup_config,
+    sidecar,
     stage,
     stage_qa_task,
     task,
@@ -78,7 +79,9 @@ def fake_which(_: str) -> str:
     return "/usr/local/bin/harbor"
 
 
-def write_minimal_task(root: Path, task_id: str = "nvfp4") -> Path:
+def write_minimal_task(
+    root: Path, task_id: str = "nvfp4", *, with_verifier_context: bool = False
+) -> Path:
     task_dir = root / "tasks" / task_id
     task_spec = "/ria/src/sdpa/task.py:sdpa"
     setup_cmd = render_agent_setup_command(
@@ -146,6 +149,21 @@ workdir = "/home/agent"
     test_sh_path = task_dir / "tests" / "test.sh"
     _ = test_sh_path.write_text(test_sh, encoding="utf-8")
     test_sh_path.chmod(0o700)
+    if with_verifier_context:
+        (task_dir / "tests" / "ria" / "runtime").mkdir(parents=True, exist_ok=True)
+        (task_dir / "tests" / "ria" / "src" / "sdpa").mkdir(parents=True, exist_ok=True)
+        _ = (task_dir / "tests" / "Dockerfile").write_text(
+            f"FROM {pinned_image}\n", encoding="utf-8"
+        )
+        _ = (task_dir / "tests" / "ria" / f"{task_id}.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        _ = (task_dir / "tests" / "ria" / "runtime" / "install.py").write_text(
+            "pass\n", encoding="utf-8"
+        )
+        _ = (task_dir / "tests" / "ria" / "src" / "sdpa" / "task.py").write_text(
+            "class sdpa:\n    pass\n", encoding="utf-8"
+        )
     _ = (task_dir / "solution" / "solve.sh").write_text(
         "#!/usr/bin/env bash\necho ok\n",
         encoding="utf-8",
@@ -487,21 +505,15 @@ def test_build_persists_overrides_isolates_verifier_network_and_excludes_secrets
     _ = (starter_dir / ".env").write_text("SECRET=do-not-copy\n", encoding="utf-8")
     staged_ctx = tmp_path / "staged_ctx"
     _ = stage_image_steps(
-        container(
-            image=image.from_base(pinned_image).copy(
-                str(starter_dir), "/home/agent/starter"
-            )
-        ),
+        image.from_base(pinned_image).copy(str(starter_dir), "/home/agent/starter"),
         staged_ctx,
     )
     assert (staged_ctx / "files" / "0_starter" / "code.py").is_file()
     assert not (staged_ctx / "files" / "0_starter" / ".env").exists()
     with pytest.raises(ValueError, match="secret dotenv file refused"):
         _ = stage_image_steps(
-            container(
-                image=image.from_base(pinned_image).copy(
-                    str(starter_dir / ".env"), "/home/agent/.env"
-                )
+            image.from_base(pinned_image).copy(
+                str(starter_dir / ".env"), "/home/agent/.env"
             ),
             tmp_path / "staged_ctx_single",
         )
@@ -578,9 +590,11 @@ class raw_demo(task):
     ] == ["kernel.py"]
 
     sidecar_yaml = render_compose(
-        container(image=image.from_base(pinned_image), ports=[8000])
+        {"judge": sidecar(image=image.from_base(pinned_image), ports=[8000])}
     )
-    assert '"127.0.0.1:8000:8000"' in sidecar_yaml
+    assert "judge:" in sidecar_yaml
+    assert "ports:" not in sidecar_yaml
+    assert "expose:" not in sidecar_yaml
 
     host_secret = tmp_path / "secret.txt"
     _ = host_secret.write_text("host-secret", encoding="utf-8")
@@ -1311,7 +1325,7 @@ HIJACK = "1"
             _ = expand_env({bad_env: "x"}, {})
 
     project = init_project("sdpa", into=tmp_path / "proj")
-    task_dir = write_minimal_task(project, "nvfp4")
+    task_dir = write_minimal_task(project, "nvfp4", with_verifier_context=True)
     with pytest.raises(ValueError, match="invalid Harbor environment backend"):
         _ = run_task(task_dir, env="evil.mod:Env", dry_run=True)
 
@@ -1352,7 +1366,7 @@ def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
 
-    task_dir = write_minimal_task(project, "nvfp4")
+    task_dir = write_minimal_task(project, "nvfp4", with_verifier_context=True)
     compose_path = task_dir / "environment" / "docker-compose.yaml"
 
     _ = compose_path.write_text(
@@ -1552,12 +1566,14 @@ services:
 
     _ = compose_path.write_text(
         render_compose(
-            container(
-                image=image.from_base(pinned_image),
-                gpus=1,
-                ports=[8000],
-                command=["vllm", "serve", "org/judge"],
-            )
+            {
+                "judge": sidecar(
+                    image=image.from_base(pinned_image),
+                    gpus=1,
+                    ports=[8000],
+                    command=["vllm", "serve", "org/judge"],
+                )
+            }
         ),
         encoding="utf-8",
     )
@@ -1784,7 +1800,7 @@ def test_copy_task_tree_safe_preserves_private_mode(tmp_path: Path) -> None:
 
 
 def test_compose_blocks_use_api_socket_in_yaml_and_json(tmp_path: Path) -> None:
-    task_dir = write_minimal_task(tmp_path, "nvfp4")
+    task_dir = write_minimal_task(tmp_path, "nvfp4", with_verifier_context=True)
     compose_path = task_dir / "environment" / "docker-compose.yaml"
     for payload in (
         f"""services:
@@ -1925,9 +1941,7 @@ fi
     _ = (copy_src / ".env_prod").write_text("K=secret\n", encoding="utf-8")
     staged_ctx = tmp_path / "img_ctx"
     _ = stage_image_steps(
-        container(
-            image=image.from_base(pinned_image).copy(copy_src, "/opt/src"),
-        ),
+        image.from_base(pinned_image).copy(copy_src, "/opt/src"),
         staged_ctx,
     )
     assert (staged_ctx / "files" / "0_copy_src" / "kernel.py").is_file()
@@ -1935,11 +1949,7 @@ fi
     assert not (staged_ctx / "files" / "0_copy_src" / ".env_prod").exists()
     with pytest.raises(ValueError, match="secret dotenv file refused"):
         _ = stage_image_steps(
-            container(
-                image=image.from_base(pinned_image).copy(
-                    copy_src / ".envrc", "/opt/.envrc"
-                ),
-            ),
+            image.from_base(pinned_image).copy(copy_src / ".envrc", "/opt/.envrc"),
             tmp_path / "img_ctx_direct",
         )
 
@@ -1965,100 +1975,102 @@ fi
         _ = stage_qa_task(prod_dir, tmp_path / "qa_envrc_leak")
 
 
-def test_compose_ports_enforce_explicit_loopback_bindings(tmp_path: Path) -> None:
-    task_dir = write_minimal_task(tmp_path, "nvfp4")
+def test_compose_blocks_ports_expose_modal_and_enforces_trap_a(tmp_path: Path) -> None:
+    single_task = write_minimal_task(tmp_path / "single", "nvfp4")
+    assert (
+        run_task(single_task, agent="oracle", env="modal", dry_run=True).returncode == 0
+    )
+
+    task_dir = write_minimal_task(
+        tmp_path / "compose", "nvfp4", with_verifier_context=True
+    )
     compose_path = task_dir / "environment" / "docker-compose.yaml"
 
-    for bad_compose in (
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - "8000:8000"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - "0.0.0.0:8001:8001"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - "[::]:8001:8001"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - 8000
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - "127.0.0.1:8000-8002:8000-8002"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - "127.0.0.1:8000:8000/sctp"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - "127.0.0.1:70000:8000"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - target: 8002
-        published: "8002"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - target: 8003
-        published: "8003"
-        host_ip: "0.0.0.0"
-""",
-        f"""services:
-  sidecar:
-    image: "{pinned_image}"
-    ports:
-      - target: 8003
-        published: "8003"
-        host_ip: "127.0.0.1"
-        mode: ingress
-""",
-        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "ports": [{{"target": 8002, "published": "8002", "host_ip": "::"}}]}}}}}}\n',
-    ):
-        _ = compose_path.write_text(bad_compose, encoding="utf-8")
-        with pytest.raises(ValueError, match="ports"):
-            _ = run_task(task_dir, agent="oracle", dry_run=True)
-
-    for good_compose in (
-        f"""services:
-  sidecar:
+    for bad_compose, expected_key in (
+        (
+            f"""services:
+  judge:
     image: "{pinned_image}"
     ports:
       - "127.0.0.1:8000:8000"
-      - "[::1]:8001:8001/tcp"
-      - host_ip: "127.0.0.1"
-        published: "8002"
-        target: 8002
-        protocol: udp
 """,
-        render_compose(container(image=image.from_base(pinned_image), ports=[8004])),
+            "ports",
+        ),
+        (
+            f'{{"services": {{"judge": {{"image": "{pinned_image}", "ports": [{{"target": 8002, "published": "8002", "host_ip": "127.0.0.1"}}]}}}}}}\n',
+            "ports",
+        ),
+        (
+            f"""services:
+  judge:
+    image: "{pinned_image}"
+    expose:
+      - "8000"
+""",
+            "expose",
+        ),
     ):
-        _ = compose_path.write_text(good_compose, encoding="utf-8")
-        res = run_task(task_dir, agent="oracle", dry_run=True)
-        assert res.returncode == 0
+        _ = compose_path.write_text(bad_compose, encoding="utf-8")
+        with pytest.raises(ValueError, match=expected_key):
+            _ = run_task(task_dir, agent="oracle", dry_run=True)
+        with pytest.raises(ValueError, match=expected_key):
+            _ = run_task(
+                task_dir,
+                agent="oracle",
+                dry_run=True,
+                dangerously_allow_vanilla_tasks=True,
+            )
+
+    clean_compose = render_compose(
+        {"judge": sidecar(image=image.from_base(pinned_image), ports=[8004])}
+    )
+    _ = compose_path.write_text(clean_compose, encoding="utf-8")
+    assert (
+        run_task(task_dir, agent="oracle", env="docker", dry_run=True).returncode == 0
+    )
+    with pytest.raises(ValueError, match="not supported on -e modal"):
+        _ = run_task(task_dir, agent="oracle", env="modal", dry_run=True)
+    with pytest.raises(ValueError, match="not supported on -e modal"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            env="modal",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+
+    (task_dir / "tests" / "Dockerfile").unlink()
+    with pytest.raises(ValueError, match="tests/Dockerfile"):
+        _ = run_task(task_dir, agent="oracle", env="docker", dry_run=True)
+
+    compose_path.unlink()
+    _ = (task_dir / "tests" / "Dockerfile").write_text(
+        f"FROM {pinned_image}\n", encoding="utf-8"
+    )
+    _ = (task_dir / "tests" / "docker-compose.yaml").write_text(
+        clean_compose, encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="not supported on -e modal"):
+        _ = run_task(task_dir, agent="oracle", env="modal", dry_run=True)
+
+    qa_task_dir = write_minimal_task(
+        tmp_path / "qa_sidecar_art", "nvfp4", with_verifier_context=True
+    )
+    _ = (qa_task_dir / "environment" / "docker-compose.yaml").write_text(
+        clean_compose, encoding="utf-8"
+    )
+    _ = (qa_task_dir / "task.toml").write_text(
+        (qa_task_dir / "task.toml").read_text(encoding="utf-8")
+        + '\n[[artifacts]]\nsource = "/ria-sidecar/judge/out.json"\nservice = "judge"\n',
+        encoding="utf-8",
+    )
+    qa_staged = stage_qa_task(qa_task_dir, tmp_path / "qa_sidecar_staged")
+    qa_toml = tomllib.loads((qa_staged / "task.toml").read_text(encoding="utf-8"))
+    assert qa_toml["artifacts"] == [
+        {"source": "/ria-sidecar/judge/out.json", "service": "judge"},
+        {"source": "/home/agent/qa"},
+    ]
+    assert run_task(qa_staged, agent="oracle", dry_run=True).returncode == 0
 
 
 def test_group_writable_config_and_dotenv_rejected_unless_upg(
@@ -2079,7 +2091,7 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
     _ = dotenv_path.write_text("SHARED_TOK=nvfp4-tok\n", encoding="utf-8")
     os.chmod(dotenv_path, 0o664)
 
-    task_dir = write_minimal_task(proj, "nvfp4")
+    task_dir = write_minimal_task(proj, "nvfp4", with_verifier_context=True)
     _ = (task_dir / "environment" / "docker-compose.yaml").write_text(
         f"""services:
   sidecar:
@@ -2170,6 +2182,12 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
         f"FROM {pinned_image}\nENV SUBCTX_SECRET=nvfp4-subctx-5555\n",
         encoding="utf-8",
     )
+    sidecar_df_dir = prod_dir / "tests" / "sidecar" / "judge"
+    sidecar_df_dir.mkdir(parents=True)
+    _ = (sidecar_df_dir / "Dockerfile").write_text(
+        f"FROM {pinned_image}\nCOPY .env /tmp/.env\nENV SIDECAR_SECRET=nvfp4-sidecar-4444\n",
+        encoding="utf-8",
+    )
     _ = (prod_dir / "tests" / "docker-compose.yaml").write_text(
         f"""services:
   custom_svc:
@@ -2210,6 +2228,13 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
         encoding="utf-8"
     )
     assert 'ENV SUBCTX_SECRET="<redacted>"' in subctx_text
+
+    sidecar_df_text = (mirror / "tests" / "sidecar" / "judge" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "COPY .env" not in sidecar_df_text
+    assert 'ENV SIDECAR_SECRET="<redacted>"' in sidecar_df_text
+    assert "nvfp4-sidecar-4444" not in sidecar_df_text
 
     tests_yaml_text = (mirror / "tests" / "docker-compose.yaml").read_text(
         encoding="utf-8"
