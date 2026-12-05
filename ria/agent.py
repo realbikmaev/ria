@@ -142,7 +142,7 @@ def has_native_agent_binaries(agents: Sequence[agent_name]) -> bool:
 
 
 def render_claude_code_fetch_run() -> str:
-    cases = "; ".join(
+    cases = " ".join(
         f'{arch}:{libc}) plat="{plat}"; sha="{sha}" ;;'
         for (arch, libc), (plat, sha) in claude_code_sha256.items()
     )
@@ -160,7 +160,7 @@ def render_claude_code_fetch_run() -> str:
 
 
 def render_codex_fetch_run() -> str:
-    cases = "; ".join(f'{arch}) sha="{sha}" ;;' for arch, sha in codex_sha256.items())
+    cases = " ".join(f'{arch}) sha="{sha}" ;;' for arch, sha in codex_sha256.items())
     member = "codex-${arch}-unknown-linux-musl"
     url = f"https://github.com/openai/codex/releases/download/rust-v{codex_version}/{member}.tar.gz"
     steps = [
@@ -177,7 +177,7 @@ def render_codex_fetch_run() -> str:
 
 
 def render_antigravity_fetch_run() -> str:
-    cases = "; ".join(
+    cases = " ".join(
         f'{arch}:{libc}) target="{target}"; sha="{sha}" ;;'
         for (arch, libc), (target, sha) in antigravity_sha256.items()
     )

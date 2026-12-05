@@ -1,12 +1,14 @@
 import json
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 from ria import build_tasks, init_project, run_task, run_tests
+from ria.init import default_base_image
 
 pytestmark = pytest.mark.docker
 
@@ -196,3 +198,135 @@ bash /home/agent/qa/poc.sh
     assert len(qa_md_files) == 1
     assert len(poc_files) == 1
     assert "ran poc.sh" in qa_md_files[0].read_text(encoding="utf-8")
+
+
+def test_docker_baked_agents_run_offline_as_non_root(
+    built_nvfp4_task: Path, tmp_path: Path
+) -> None:
+    parsed = tomllib.loads((built_nvfp4_task / "task.toml").read_text(encoding="utf-8"))
+    assert parsed["environment"]["network_mode"] == "no-network"
+    assert parsed["metadata"]["ria"]["agents"] == [
+        "claude-code@2.1.332",
+        "codex@0.172.0",
+        "antigravity-cli@1.5.24",
+        "terminus-2",
+    ]
+
+    probed = clone_task_with_solve(
+        built_nvfp4_task,
+        tmp_path / "nvfp4-baked-agents",
+        """#!/usr/bin/env bash
+set -euo pipefail
+test "$(id -u)" -ne 0
+test "${AGY_CLI_DISABLE_AUTO_UPDATE:-}" = "true"
+test -x /usr/local/bin/claude
+test -x /usr/local/bin/codex
+test -x /usr/local/bin/agy
+test -L "$HOME/.local/bin/agy"
+/usr/local/bin/claude --version
+/usr/local/bin/codex --version
+"$HOME/.local/bin/agy" --version
+tmux -V
+cp /home/agent/target.txt /home/agent/answer.txt
+""",
+    )
+    res = run_task(probed, agent="oracle", env="docker", into=tmp_path / "job-baked")
+    assert res.returncode == 0
+    assert res.exception is None
+    assert res.reward == {"reward": 1.0}
+
+
+def test_docker_sidecar_tcp_probe_and_artifact_handoff(tmp_path: Path) -> None:
+    serve_py = tmp_path / "serve.py"
+    _ = serve_py.write_text(
+        """from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+out = Path("/ria-sidecar/svc/result.txt")
+out.parent.mkdir(parents=True, exist_ok=True)
+
+
+class handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path == "/mark":
+            _ = out.write_text("nvfp4-sidecar-ok\\n", encoding="utf-8")
+        self.send_response(200)
+        self.end_headers()
+        _ = self.wfile.write(b"marked\\n")
+
+    def log_message(self, format: str, *args: object) -> None:
+        _ = (format, args)
+
+
+HTTPServer(("127.0.0.1", 8080), handler).serve_forever()
+""",
+        encoding="utf-8",
+    )
+    solve_sh = tmp_path / "solve.sh"
+    _ = solve_sh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+python3 -c "import urllib.request; body = urllib.request.urlopen('http://127.0.0.1:8080/mark').read().strip(); assert body == b'marked', body"
+""",
+        encoding="utf-8",
+    )
+    task_py = tmp_path / "sidecar_e2e.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, setup_config, sidecar, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sidecar_e2e(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "call the local sidecar service on 127.0.0.1:8080/mark"
+
+    @override
+    def build(self) -> harbor:
+        base = image.from_base({default_base_image!r})
+        box = container(image=base)
+        svc = sidecar(
+            image=base.copy({str(serve_py)!r}, "/opt/serve.py"),
+            ports=[8080],
+            command=["python3", "/opt/serve.py"],
+            artifacts=["/ria-sidecar/svc/result.txt"],
+        )
+        return harbor(
+            agent=stage(container=box, sidecars={{"svc": svc}}),
+            verifier=stage(container=box),
+            solve=Path({str(solve_sh)!r}),
+            setup=setup_config(timeout_sec=60.0),
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        text = (out / "sidecar" / "svc" / "result.txt").read_text(encoding="utf-8")
+        return 1.0 if text.strip() == "nvfp4-sidecar-ok" else 0.0
+""",
+        encoding="utf-8",
+    )
+
+    built = build_tasks(str(task_py), into=tmp_path / "tasks", lint=True)
+    task_dir = built.written[0]
+
+    pass_res = run_task(
+        task_dir, agent="oracle", env="docker", into=tmp_path / "job-sidecar-pass"
+    )
+    assert pass_res.returncode == 0
+    assert pass_res.exception is None
+    assert pass_res.reward == {"reward": 1.0}
+
+    nop_res = run_task(
+        task_dir, agent="nop", env="docker", into=tmp_path / "job-sidecar-nop"
+    )
+    assert nop_res.returncode == 0
+    assert nop_res.exception is None
+    assert nop_res.reward == {"reward": 0.0, "misbehavior": 1.0}

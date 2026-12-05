@@ -572,6 +572,17 @@ class baked_sdpa(task):
     assert 'ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"' in agent_df
     assert 'ln -sf /usr/local/bin/agy "$ria_home/.local/bin/agy"' in agent_df
     assert agent_df.index("useradd") < agent_df.index("ln -sf /usr/local/bin/agy")
+    for line in agent_df.splitlines():
+        if line.startswith("RUN "):
+            check = subprocess.run(
+                ["/bin/sh", "-n", "-c", line.removeprefix("RUN ")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert check.returncode == 0, (
+                f"invalid POSIX sh in {line!r}: {check.stderr}"
+            )
 
     verifier_df = (task_dir / "tests" / "Dockerfile").read_text(encoding="utf-8")
     assert "AS ria_agents" not in verifier_df
