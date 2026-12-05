@@ -587,8 +587,14 @@ def redact_compose_environment_value(
         case list():
             env_list = cast(list[object], value)
             for idx, item in enumerate(env_list):
-                if not isinstance(item, str) or "=" not in item:
-                    continue
+                match item:
+                    case str():
+                        if "=" not in item:
+                            continue
+                    case _:
+                        raise ValueError(
+                            f"{rel_label} has unsupported non-string Compose environment entry"
+                        )
                 env_k, env_v = item.split("=", 1)
                 if env_v and not placeholder_env_re.fullmatch(env_v.strip()):
                     if len(env_v) >= min_secret_scan_len:
@@ -642,6 +648,11 @@ def redact_compose_build_value(
         custom_dockerfiles.append((stage_dir, ctx, "Dockerfile", is_verifier))
 
     changed = False
+    raw_args = build_map.get("args")
+    if raw_args is not None and redact_compose_environment_value(
+        raw_args, rel_label=f"{rel_label}.build.args", redacted=redacted
+    ):
+        changed = True
     if raw_inline is not None:
         if not isinstance(raw_inline, str):
             raise TypeError(f"{rel_label} build.dockerfile_inline must be a string")
@@ -679,15 +690,17 @@ def redact_compose_ast_node(
                     ):
                         changed = True
                     continue
-                if lower_key == "build" and redact_compose_build_value(
-                    value,
-                    stage_dir=stage_dir,
-                    rel_label=rel_label,
-                    is_verifier=is_verifier,
-                    redacted=redacted,
-                    custom_dockerfiles=custom_dockerfiles,
-                ):
-                    changed = True
+                if lower_key == "build":
+                    if redact_compose_build_value(
+                        value,
+                        stage_dir=stage_dir,
+                        rel_label=rel_label,
+                        is_verifier=is_verifier,
+                        redacted=redacted,
+                        custom_dockerfiles=custom_dockerfiles,
+                    ):
+                        changed = True
+                    continue
                 if redact_compose_ast_node(
                     value,
                     stage_dir=stage_dir,

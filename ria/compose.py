@@ -1,12 +1,15 @@
 import json
+import math
 import os
-from collections.abc import Generator, Sequence
+import re
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import PurePosixPath
 from typing import cast
 
+from ria.container import is_digest_pinned_ref
 from ria.fs import open_dir_checked, read_regular_text
-from ria.harbor import has_control_chars
+from ria.harbor import has_control_chars, validate_sidecar_name
 
 compose_filenames = (
     "docker-compose.yaml",
@@ -19,33 +22,99 @@ compose_filenames = (
     "compose.override.yml",
 )
 yaml_forbidden_leading_chars = frozenset("&*!%@`|>")
+yaml_space_chars = frozenset({" ", "\t"})
+yaml_quote_start_prev_chars = frozenset({"", ":", ",", "{", "["})
 max_yaml_flow_depth = 16
+compose_allowed_service_keys = frozenset(
+    {"image", "build", "environment", "command", "deploy"}
+)
+compose_allowed_build_keys = frozenset({"context", "dockerfile"})
+compose_allowed_deploy_resources_keys = frozenset({"limits", "reservations"})
+compose_allowed_limits_keys = frozenset({"cpus", "memory"})
+compose_allowed_gpu_device_keys = frozenset({"driver", "count", "capabilities"})
+compose_env_ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+compose_whole_env_var_re = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+compose_memory_re = re.compile(r"^[1-9][0-9]*[bBkKmMgG]?$")
+compose_remote_context_prefixes = ("github.com/", "gitlab.com/", "bitbucket.org/")
+
+
+def split_yaml_lines_strict(text: str) -> list[str]:
+    clean = text.removeprefix("\ufeff")
+    return clean.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+
+def strip_yaml_ascii(text: str) -> str:
+    return text.strip(" \t")
+
+
+def is_yaml_quote_start(text: str, idx: int) -> bool:
+    pos = idx - 1
+    while pos >= 0 and text[pos] in yaml_space_chars:
+        pos -= 1
+    if pos < 0:
+        return True
+    prev = text[pos]
+    if prev in yaml_quote_start_prev_chars:
+        return True
+    if prev == "-":
+        before_dash = pos - 1
+        while before_dash >= 0 and text[before_dash] in yaml_space_chars:
+            before_dash -= 1
+        return before_dash < 0
+    return False
 
 
 def strip_yaml_inline_comment(line: str, *, filename: str) -> str:
     in_single = False
     in_double = False
     escaped = False
-    for idx, ch in enumerate(line):
+    idx = 0
+    length = len(line)
+    while idx < length:
+        ch = line[idx]
         if escaped:
             escaped = False
+            idx += 1
             continue
         if in_double and ch == "\\":
             escaped = True
+            idx += 1
+            continue
+        if in_single:
+            if ch == "'":
+                if idx + 1 < length and line[idx + 1] == "'":
+                    idx += 2
+                    continue
+                in_single = False
+            idx += 1
             continue
         if ch == '"' and not in_single:
+            if not in_double and not is_yaml_quote_start(line, idx):
+                raise ValueError(
+                    f"{filename} has unexpected double quote inside plain YAML scalar"
+                )
             in_double = not in_double
+            idx += 1
             continue
         if ch == "'" and not in_double:
-            in_single = not in_single
+            if not is_yaml_quote_start(line, idx):
+                raise ValueError(
+                    f"{filename} has unexpected single quote inside plain YAML scalar"
+                )
+            in_single = True
+            idx += 1
             continue
         if (
             ch == "#"
-            and not in_single
             and not in_double
-            and (idx == 0 or line[idx - 1].isspace())
+            and (idx == 0 or line[idx - 1] in yaml_space_chars)
         ):
             return line[:idx]
+        if not in_double and ch.isspace() and ch not in yaml_space_chars:
+            raise ValueError(
+                f"{filename} contains unsupported non-ASCII whitespace outside quotes: {ch!r}"
+            )
+        idx += 1
     if in_single or in_double or escaped:
         raise ValueError(f"{filename} contains unterminated quoted string")
     return line
@@ -59,10 +128,14 @@ def split_yaml_flow_items(inner: str, *, filename: str) -> list[str]:
     escaped = False
     brace_depth = 0
     bracket_depth = 0
-    for ch in inner:
+    idx = 0
+    length = len(inner)
+    while idx < length:
+        ch = inner[idx]
         if escaped:
             buf.append(ch)
             escaped = False
+            idx += 1
             continue
         if in_double:
             buf.append(ch)
@@ -70,16 +143,30 @@ def split_yaml_flow_items(inner: str, *, filename: str) -> list[str]:
                 escaped = True
             elif ch == '"':
                 in_double = False
+            idx += 1
             continue
         if in_single:
+            if ch == "'" and idx + 1 < length and inner[idx + 1] == "'":
+                buf.append("''")
+                idx += 2
+                continue
             buf.append(ch)
             if ch == "'":
                 in_single = False
+            idx += 1
             continue
         if ch == '"':
+            if not is_yaml_quote_start(inner, idx):
+                raise ValueError(
+                    f"{filename} has unexpected double quote inside YAML flow scalar"
+                )
             in_double = True
             buf.append(ch)
         elif ch == "'":
+            if not is_yaml_quote_start(inner, idx):
+                raise ValueError(
+                    f"{filename} has unexpected single quote inside YAML flow scalar"
+                )
             in_single = True
             buf.append(ch)
         elif ch == "{":
@@ -100,17 +187,18 @@ def split_yaml_flow_items(inner: str, *, filename: str) -> list[str]:
             buf.append(ch)
         elif ch == "," and brace_depth == 0 and bracket_depth == 0:
             part = "".join(buf)
-            if not part.strip():
+            if not strip_yaml_ascii(part):
                 raise ValueError(f"{filename} has empty item in YAML flow collection")
             items.append(part)
             buf = []
         else:
             buf.append(ch)
+        idx += 1
     if in_single or in_double or escaped or brace_depth != 0 or bracket_depth != 0:
         raise ValueError(f"{filename} has unterminated YAML flow syntax")
     if buf:
         part = "".join(buf)
-        if not part.strip():
+        if not strip_yaml_ascii(part):
             raise ValueError(f"{filename} has trailing comma in YAML flow collection")
         items.append(part)
     return items
@@ -124,9 +212,12 @@ def find_yaml_mapping_colon(text: str, *, flow: bool = False) -> int | None:
     bracket_depth = 0
     last_nonspace = ""
     n = len(text)
-    for idx, ch in enumerate(text):
+    idx = 0
+    while idx < n:
+        ch = text[idx]
         if escaped:
             escaped = False
+            idx += 1
             continue
         if in_double:
             if ch == "\\":
@@ -134,15 +225,24 @@ def find_yaml_mapping_colon(text: str, *, flow: bool = False) -> int | None:
             elif ch == '"':
                 in_double = False
                 last_nonspace = ch
+            idx += 1
             continue
         if in_single:
+            if ch == "'" and idx + 1 < n and text[idx + 1] == "'":
+                idx += 2
+                continue
             if ch == "'":
                 in_single = False
                 last_nonspace = ch
+            idx += 1
             continue
         if ch == '"':
+            if not is_yaml_quote_start(text, idx):
+                raise ValueError("unexpected double quote inside plain YAML scalar")
             in_double = True
         elif ch == "'":
+            if not is_yaml_quote_start(text, idx):
+                raise ValueError("unexpected single quote inside plain YAML scalar")
             in_single = True
         elif ch == "{":
             brace_depth += 1
@@ -158,13 +258,14 @@ def find_yaml_mapping_colon(text: str, *, flow: bool = False) -> int | None:
             and bracket_depth == 0
             and (
                 idx + 1 == n
-                or text[idx + 1].isspace()
+                or text[idx + 1] in yaml_space_chars
                 or (flow and last_nonspace in {'"', "'"})
             )
         ):
             return idx
-        elif not ch.isspace():
+        elif ch not in yaml_space_chars:
             last_nonspace = ch
+        idx += 1
     return None
 
 
@@ -193,12 +294,12 @@ def parse_yaml_flow_mapping(
 ) -> dict[str, object]:
     if not cleaned.endswith("}"):
         raise ValueError(f"{filename} uses unsupported multiline YAML flow mapping")
-    inner = cleaned[1:-1].strip()
+    inner = strip_yaml_ascii(cleaned[1:-1])
     if not inner:
         return {}
     mapping: dict[str, object] = {}
     for raw_item in split_yaml_flow_items(inner, filename=filename):
-        item = raw_item.strip()
+        item = strip_yaml_ascii(raw_item)
         colon = find_yaml_mapping_colon(item, flow=True)
         if colon is None:
             raise ValueError(
@@ -207,7 +308,7 @@ def parse_yaml_flow_mapping(
         key = parse_yaml_key(item[:colon], filename=filename)
         if key in mapping:
             raise ValueError(f"{filename} has duplicate YAML key: {key!r}")
-        val_raw = item[colon + 1 :].strip()
+        val_raw = strip_yaml_ascii(item[colon + 1 :])
         mapping[key] = (
             parse_yaml_scalar(
                 val_raw,
@@ -226,7 +327,7 @@ def parse_yaml_flow_sequence(
 ) -> list[object]:
     if not cleaned.endswith("]"):
         raise ValueError(f"{filename} uses unsupported multiline YAML flow list")
-    inner = cleaned[1:-1].strip()
+    inner = strip_yaml_ascii(cleaned[1:-1])
     if not inner:
         return []
     return [
@@ -251,7 +352,7 @@ def parse_yaml_scalar(
         raise ValueError(
             f"{filename} exceeds YAML flow nesting cap ({max_yaml_flow_depth})"
         )
-    cleaned = raw.strip()
+    cleaned = strip_yaml_ascii(raw)
     if not cleaned:
         return None
     if cleaned.startswith('"'):
@@ -303,15 +404,18 @@ def parse_yaml_scalar(
 
 
 def preprocess_yaml_lines(text: str, *, filename: str) -> list[tuple[int, str]]:
-    clean_text = text.removeprefix("\ufeff")
-    raw_lines = clean_text.splitlines()
+    raw_lines = split_yaml_lines_strict(text)
     lines: list[tuple[int, str]] = []
     seen_content = False
     for raw_line in raw_lines:
+        if any(ch in {"\u0085", "\u2028", "\u2029", "\x0b", "\x0c"} for ch in raw_line):
+            raise ValueError(
+                f"{filename} contains unsupported non-ASCII line separator or control whitespace"
+            )
         stripped_no_comment = strip_yaml_inline_comment(
             raw_line, filename=filename
-        ).rstrip()
-        if not stripped_no_comment.strip():
+        ).rstrip(" \t")
+        if not strip_yaml_ascii(stripped_no_comment):
             continue
         lead_len = len(stripped_no_comment) - len(stripped_no_comment.lstrip(" "))
         if "\t" in stripped_no_comment[:lead_len] or stripped_no_comment[
@@ -358,7 +462,7 @@ def parse_yaml_sequence(
         if content != "-" and not content.startswith("- "):
             break
         rest = content[1:]
-        if not rest.strip():
+        if not strip_yaml_ascii(rest):
             idx += 1
             if idx < n and lines[idx][0] > seq_indent:
                 child, idx = parse_yaml_block(
@@ -374,7 +478,7 @@ def parse_yaml_sequence(
         colon = find_yaml_mapping_colon(item_text)
         if colon is not None:
             key = parse_yaml_key(item_text[:colon], filename=filename)
-            val_raw = item_text[colon + 1 :].strip()
+            val_raw = strip_yaml_ascii(item_text[colon + 1 :])
             idx += 1
             entry_map: dict[str, object] = {}
             if val_raw:
@@ -437,7 +541,7 @@ def parse_yaml_mapping(
         key = parse_yaml_key(content[:colon], filename=filename)
         if key in mapping:
             raise ValueError(f"{filename} has duplicate YAML key: {key!r}")
-        val_raw = content[colon + 1 :].strip()
+        val_raw = strip_yaml_ascii(content[colon + 1 :])
         idx += 1
         if val_raw:
             mapping[key] = parse_yaml_scalar(val_raw, filename=filename)
@@ -471,13 +575,27 @@ def parse_yaml_block(
     return parse_yaml_mapping(lines, idx, block_indent, filename=filename)
 
 
+def reject_duplicate_json_pairs(
+    pairs: Sequence[tuple[str, object]], *, filename: str
+) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"{filename} has duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
+def reject_json_constant(token: str, *, filename: str) -> object:
+    raise ValueError(f"{filename} uses unsupported JSON constant: {token!r}")
+
+
 def try_extract_json_compose_body(text: str) -> str | None:
-    clean_text = text.removeprefix("\ufeff")
-    raw_lines = clean_text.splitlines()
+    raw_lines = split_yaml_lines_strict(text)
     idx = 0
     seen_doc_marker = False
     while idx < len(raw_lines):
-        stripped = raw_lines[idx].strip()
+        stripped = strip_yaml_ascii(raw_lines[idx])
         if not stripped or stripped.startswith("#"):
             idx += 1
             continue
@@ -486,7 +604,7 @@ def try_extract_json_compose_body(text: str) -> str | None:
             idx += 1
             continue
         break
-    rest = "\n".join(raw_lines[idx:]).strip()
+    rest = "\n".join(raw_lines[idx:]).strip(" \t\n\r")
     if rest.startswith("{"):
         return rest
     return None
@@ -497,7 +615,18 @@ def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, obj
     json_body = try_extract_json_compose_body(compose_text)
     if json_body is not None:
         try:
-            parsed = cast(object, json.loads(json_body))
+            parsed = cast(
+                object,
+                json.loads(
+                    json_body,
+                    object_pairs_hook=lambda pairs: reject_duplicate_json_pairs(
+                        pairs, filename=filename
+                    ),
+                    parse_constant=lambda token: reject_json_constant(
+                        token, filename=filename
+                    ),
+                ),
+            )
         except json.JSONDecodeError as err:
             raise ValueError(f"{filename} is not valid JSON Compose manifest") from err
         if not isinstance(parsed, dict):
@@ -517,21 +646,431 @@ def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, obj
 
 
 def validate_compose_local_path(raw: str, *, filename: str, label: str) -> str:
-    cleaned = raw.strip()
+    cleaned = strip_yaml_ascii(raw)
+    lowered = cleaned.lower()
     if (
         not cleaned
         or cleaned != raw
         or has_control_chars(cleaned)
-        or cleaned.startswith(("/", "git@"))
-        or "\\" in cleaned
-        or "://" in cleaned
-        or "$" in cleaned
+        or any(ch.isspace() and ch != " " for ch in cleaned)
+        or cleaned.startswith(("/", "~", "-"))
+        or lowered.startswith(compose_remote_context_prefixes)
+        or lowered.endswith(".git")
+        or any(ch in cleaned for ch in ("\\", ":", "$", "@", "#"))
     ):
         raise ValueError(f"{filename} {label} must stay inside task directory: {raw!r}")
     parts = cleaned.split("/")
-    if ".." in parts:
+    if ".." in parts or "~" in parts:
         raise ValueError(f"{filename} {label} cannot escape task directory: {raw!r}")
     return cleaned
+
+
+def has_only_paired_dollars(text: str) -> bool:
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] == "$":
+            if idx + 1 >= length or text[idx + 1] != "$":
+                return False
+            idx += 2
+            continue
+        idx += 1
+    return True
+
+
+def validate_compose_service_build(
+    raw_build: object,
+    *,
+    service_name: str,
+    filename: str,
+    dangerously_allow_vanilla_tasks: bool,
+) -> tuple[dict[str, str], tuple[str, str]]:
+    match raw_build:
+        case Mapping():
+            build_map = cast(Mapping[object, object], raw_build)
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} build must be a mapping with keys {{context, dockerfile}}"
+            )
+    keys: set[str] = set()
+    for raw_key in build_map:
+        if not isinstance(raw_key, str) or "$" in raw_key:
+            raise ValueError(
+                f"{filename} service {service_name!r} build uses invalid key: {raw_key!r}"
+            )
+        if raw_key not in compose_allowed_build_keys:
+            raise ValueError(
+                f"{filename} service {service_name!r} build uses disallowed key: {raw_key!r}"
+            )
+        keys.add(raw_key)
+    if "context" not in keys:
+        raise ValueError(
+            f"{filename} service {service_name!r} build must specify 'context'"
+        )
+    match build_map["context"]:
+        case str() as raw_ctx:
+            ctx = validate_compose_local_path(
+                raw_ctx,
+                filename=filename,
+                label=f"service {service_name!r} build.context",
+            )
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} build.context must be a string"
+            )
+    match build_map.get("dockerfile", "Dockerfile"):
+        case str() as raw_df:
+            df_rel = validate_compose_local_path(
+                raw_df,
+                filename=filename,
+                label=f"service {service_name!r} build.dockerfile",
+            )
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} build.dockerfile must be a string"
+            )
+    if not dangerously_allow_vanilla_tasks:
+        expected_ctx = f"sidecar/{service_name}"
+        if ctx != expected_ctx or df_rel != "Dockerfile":
+            raise ValueError(
+                f"{filename} service {service_name!r} build must equal {{context: {expected_ctx!r}, dockerfile: 'Dockerfile'}} in strict mode"
+            )
+    return {"context": ctx, "dockerfile": df_rel}, (ctx, df_rel)
+
+
+def validate_compose_service_environment(
+    raw_env: object,
+    *,
+    service_name: str,
+    filename: str,
+    allowed_vars: frozenset[str],
+) -> dict[str, str]:
+    match raw_env:
+        case Mapping():
+            env_map = cast(Mapping[object, object], raw_env)
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} environment must be a key/value mapping"
+            )
+    normalized: dict[str, str] = {}
+    for raw_key, raw_val in env_map.items():
+        if not isinstance(raw_key, str) or not compose_env_ident_re.fullmatch(raw_key):
+            raise ValueError(
+                f"{filename} service {service_name!r} environment uses invalid key: {raw_key!r}"
+            )
+        match raw_val:
+            case bool():
+                val_str = "true" if raw_val else "false"
+            case int():
+                val_str = str(raw_val)
+            case float():
+                if not math.isfinite(raw_val):
+                    raise ValueError(
+                        f"{filename} service {service_name!r} environment.{raw_key} must be finite"
+                    )
+                val_str = str(raw_val)
+            case str():
+                val_str = raw_val
+            case _:
+                raise ValueError(
+                    f"{filename} service {service_name!r} environment.{raw_key} must be a non-null scalar"
+                )
+        if "$" in val_str:
+            whole_match = compose_whole_env_var_re.fullmatch(val_str)
+            if whole_match is not None:
+                var_name = whole_match.group(1)
+                if var_name not in allowed_vars:
+                    raise ValueError(
+                        f"{filename} service {service_name!r} environment.{raw_key} interpolates unapproved host env var: {var_name}; declare shared sidecar vars under [env] in ria.toml"
+                    )
+            elif not has_only_paired_dollars(val_str):
+                raise ValueError(
+                    f"{filename} service {service_name!r} environment.{raw_key} uses disallowed interpolation syntax: {val_str!r}"
+                )
+        normalized[raw_key] = val_str
+    return normalized
+
+
+def validate_compose_service_command(
+    raw_cmd: object, *, service_name: str, filename: str
+) -> list[str]:
+    match raw_cmd:
+        case list():
+            cmd_list = cast(list[object], raw_cmd)
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} command must be a list of strings"
+            )
+    normalized: list[str] = []
+    for token in cmd_list:
+        if not isinstance(token, str) or has_control_chars(token):
+            raise ValueError(
+                f"{filename} service {service_name!r} command items must be control-free strings"
+            )
+        if "$" in token and not has_only_paired_dollars(token):
+            raise ValueError(
+                f"{filename} service {service_name!r} command cannot interpolate variables: {token!r}"
+            )
+        normalized.append(token)
+    return normalized
+
+
+def validate_compose_deploy_limits(
+    raw_limits: object, *, service_name: str, filename: str
+) -> dict[str, str]:
+    match raw_limits:
+        case Mapping():
+            limits_map = cast(Mapping[object, object], raw_limits)
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} deploy.resources.limits must be a mapping"
+            )
+    if not limits_map:
+        raise ValueError(
+            f"{filename} service {service_name!r} deploy.resources.limits cannot be empty"
+        )
+    normalized: dict[str, str] = {}
+    for raw_key, raw_val in limits_map.items():
+        if not isinstance(raw_key, str) or raw_key not in compose_allowed_limits_keys:
+            raise ValueError(
+                f"{filename} service {service_name!r} deploy.resources.limits uses disallowed key: {raw_key!r}"
+            )
+        if raw_key == "cpus":
+            if isinstance(raw_val, bool):
+                raise ValueError(
+                    f"{filename} service {service_name!r} deploy.resources.limits.cpus must be a positive number"
+                )
+            if isinstance(raw_val, (int, float)):
+                if not math.isfinite(raw_val) or raw_val <= 0:
+                    raise ValueError(
+                        f"{filename} service {service_name!r} deploy.resources.limits.cpus must be finite and > 0"
+                    )
+                normalized["cpus"] = str(raw_val)
+            elif isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if not cleaned or cleaned != raw_val or "$" in cleaned:
+                    raise ValueError(
+                        f"{filename} service {service_name!r} deploy.resources.limits.cpus is invalid: {raw_val!r}"
+                    )
+                try:
+                    parsed_cpus = float(cleaned)
+                except ValueError as err:
+                    raise ValueError(
+                        f"{filename} service {service_name!r} deploy.resources.limits.cpus is invalid: {raw_val!r}"
+                    ) from err
+                if not math.isfinite(parsed_cpus) or parsed_cpus <= 0:
+                    raise ValueError(
+                        f"{filename} service {service_name!r} deploy.resources.limits.cpus must be finite and > 0"
+                    )
+                normalized["cpus"] = cleaned
+            else:
+                raise ValueError(
+                    f"{filename} service {service_name!r} deploy.resources.limits.cpus must be a positive number"
+                )
+        else:
+            if (
+                not isinstance(raw_val, str)
+                or "$" in raw_val
+                or not compose_memory_re.fullmatch(raw_val)
+            ):
+                raise ValueError(
+                    f"{filename} service {service_name!r} deploy.resources.limits.memory is invalid: {raw_val!r}"
+                )
+            normalized["memory"] = raw_val
+    return normalized
+
+
+def validate_compose_deploy_reservations(
+    raw_res: object, *, service_name: str, filename: str
+) -> dict[str, list[dict[str, object]]]:
+    match raw_res:
+        case Mapping():
+            res_map = cast(Mapping[object, object], raw_res)
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} deploy.resources.reservations must be a mapping"
+            )
+    if set(res_map.keys()) != {"devices"}:
+        raise ValueError(
+            f"{filename} service {service_name!r} deploy.resources.reservations must contain only 'devices'"
+        )
+    raw_devices = res_map["devices"]
+    if not isinstance(raw_devices, list) or not raw_devices:
+        raise ValueError(
+            f"{filename} service {service_name!r} deploy.resources.reservations.devices must be a non-empty list"
+        )
+    devices: list[dict[str, object]] = []
+    for entry in cast(list[object], raw_devices):
+        match entry:
+            case Mapping():
+                dev_map = cast(Mapping[object, object], entry)
+            case _:
+                raise ValueError(
+                    f"{filename} service {service_name!r} GPU device reservation must be a mapping"
+                )
+        if frozenset(dev_map.keys()) != compose_allowed_gpu_device_keys:
+            raise ValueError(
+                f"{filename} service {service_name!r} GPU device reservation must contain exact keys {{driver, count, capabilities}}"
+            )
+        driver = dev_map["driver"]
+        count = dev_map["count"]
+        caps = dev_map["capabilities"]
+        if driver != "nvidia":
+            raise ValueError(
+                f"{filename} service {service_name!r} GPU device reservation driver must be 'nvidia'"
+            )
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ValueError(
+                f"{filename} service {service_name!r} GPU device reservation count must be a positive int"
+            )
+        if not isinstance(caps, list) or caps != ["gpu"]:
+            raise ValueError(
+                f"{filename} service {service_name!r} GPU device reservation capabilities must be ['gpu']"
+            )
+        devices.append({"driver": "nvidia", "count": count, "capabilities": ["gpu"]})
+    return {"devices": devices}
+
+
+def validate_compose_service_deploy(
+    raw_deploy: object, *, service_name: str, filename: str
+) -> dict[str, object]:
+    match raw_deploy:
+        case Mapping():
+            deploy_map = cast(Mapping[object, object], raw_deploy)
+        case _:
+            raise ValueError(
+                f"{filename} service {service_name!r} deploy must be a mapping"
+            )
+    if set(deploy_map.keys()) != {"resources"}:
+        raise ValueError(
+            f"{filename} service {service_name!r} deploy must contain only 'resources'"
+        )
+    raw_resources = deploy_map["resources"]
+    if not isinstance(raw_resources, Mapping) or not raw_resources:
+        raise ValueError(
+            f"{filename} service {service_name!r} deploy.resources must be a non-empty mapping"
+        )
+    resources_map = cast(Mapping[object, object], raw_resources)
+    normalized_resources: dict[str, object] = {}
+    for raw_key, raw_val in resources_map.items():
+        if (
+            not isinstance(raw_key, str)
+            or raw_key not in compose_allowed_deploy_resources_keys
+        ):
+            raise ValueError(
+                f"{filename} service {service_name!r} deploy.resources uses disallowed key: {raw_key!r}"
+            )
+        if raw_key == "limits":
+            normalized_resources["limits"] = validate_compose_deploy_limits(
+                raw_val, service_name=service_name, filename=filename
+            )
+        else:
+            normalized_resources["reservations"] = validate_compose_deploy_reservations(
+                raw_val, service_name=service_name, filename=filename
+            )
+    return {"resources": normalized_resources}
+
+
+def validate_compose_manifest(
+    compose_text: str,
+    *,
+    filename: str,
+    allowed_vars: frozenset[str],
+    dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_vanilla_tasks: bool = False,
+) -> tuple[dict[str, object], list[tuple[str, str]]]:
+    """Validate Compose YAML/JSON against the closed allowlist schema and return canonical JSON doc."""
+    parsed = parse_compose_manifest(compose_text, filename=filename)
+    if set(parsed.keys()) != {"services"}:
+        extra = sorted(str(k) for k in parsed if k != "services")
+        if extra:
+            raise ValueError(
+                f"{filename} uses disallowed top-level Compose key(s): {', '.join(repr(k) for k in extra)}"
+            )
+        raise ValueError(f"{filename} must define a non-empty 'services' mapping")
+    raw_services = parsed["services"]
+    if not isinstance(raw_services, Mapping) or not raw_services:
+        raise ValueError(f"{filename} 'services' must be a non-empty mapping")
+
+    canonical_services: dict[str, dict[str, object]] = {}
+    custom_dockerfiles: list[tuple[str, str]] = []
+    for raw_name, raw_svc in cast(Mapping[object, object], raw_services).items():
+        if not isinstance(raw_name, str) or "$" in raw_name:
+            raise ValueError(f"{filename} has invalid service name: {raw_name!r}")
+        service_name = validate_sidecar_name(raw_name)
+        match raw_svc:
+            case Mapping():
+                svc_map = cast(Mapping[object, object], raw_svc)
+            case _:
+                raise ValueError(
+                    f"{filename} service {service_name!r} must be a mapping"
+                )
+        svc_keys: set[str] = set()
+        for raw_key in svc_map:
+            if not isinstance(raw_key, str) or "$" in raw_key:
+                raise ValueError(
+                    f"{filename} service {service_name!r} uses invalid directive key: {raw_key!r}"
+                )
+            if raw_key not in compose_allowed_service_keys:
+                raise ValueError(
+                    f"{filename} uses disallowed Compose directive: {raw_key!r}"
+                )
+            svc_keys.add(raw_key)
+        has_image = "image" in svc_keys
+        has_build = "build" in svc_keys
+        if has_image == has_build:
+            raise ValueError(
+                f"{filename} service {service_name!r} must specify exactly one of 'image' or 'build'"
+            )
+
+        canonical_svc: dict[str, object] = {}
+        if has_image:
+            raw_img = svc_map["image"]
+            if (
+                not isinstance(raw_img, str)
+                or not raw_img.strip()
+                or raw_img != raw_img.strip()
+                or has_control_chars(raw_img)
+                or "$" in raw_img
+            ):
+                raise ValueError(
+                    f"{filename} service {service_name!r} image must be a literal OCI ref without '$': {raw_img!r}"
+                )
+            if not dangerously_allow_unpinned_containers and not is_digest_pinned_ref(
+                raw_img
+            ):
+                raise ValueError(
+                    f"{filename} image {raw_img!r} is unpinned; pin an @sha256:<digest>"
+                )
+            canonical_svc["image"] = raw_img
+        else:
+            canonical_build, df_target = validate_compose_service_build(
+                svc_map["build"],
+                service_name=service_name,
+                filename=filename,
+                dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            )
+            canonical_svc["build"] = canonical_build
+            custom_dockerfiles.append(df_target)
+
+        if "environment" in svc_keys:
+            canonical_svc["environment"] = validate_compose_service_environment(
+                svc_map["environment"],
+                service_name=service_name,
+                filename=filename,
+                allowed_vars=allowed_vars,
+            )
+        if "command" in svc_keys:
+            canonical_svc["command"] = validate_compose_service_command(
+                svc_map["command"], service_name=service_name, filename=filename
+            )
+        if "deploy" in svc_keys:
+            canonical_svc["deploy"] = validate_compose_service_deploy(
+                svc_map["deploy"], service_name=service_name, filename=filename
+            )
+        canonical_services[service_name] = canonical_svc
+
+    return {"services": canonical_services}, custom_dockerfiles
 
 
 def compose_relative_parts(

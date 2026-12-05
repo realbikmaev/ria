@@ -26,6 +26,7 @@ from ria.harbor import (
     has_control_chars,
     validate_agent_user,
     validate_allowed_hosts,
+    validate_sidecar_name,
     validate_stage_user,
     validate_stage_workdir,
 )
@@ -33,6 +34,7 @@ from ria.harbor import (
 strict_network_modes = frozenset({"no-network", "allowlist"})
 canonical_compose_filename = "docker-compose.yaml"
 strict_healthcheck_keys = frozenset({"command", "timeout_sec", "retries"})
+strict_artifact_keys = frozenset({"source", "service"})
 sidecar_artifact_root = PurePosixPath("/ria-sidecar")
 setup_cmd_tokens_len = 8
 
@@ -216,7 +218,14 @@ def read_declared_env_compose_services(target_fd: int) -> set[str]:
         )
         services = parsed.get("services")
         if isinstance(services, Mapping):
-            return {str(name) for name in cast(Mapping[object, object], services)}
+            valid: set[str] = set()
+            for name in cast(Mapping[object, object], services):
+                if isinstance(name, str):
+                    try:
+                        valid.add(validate_sidecar_name(name))
+                    except ValueError:
+                        continue
+            return valid
         return set()
     except (ValueError, TypeError, OSError):
         return set()
@@ -246,6 +255,14 @@ def check_strict_artifacts(
             raw_source = entry
         elif isinstance(entry, Mapping):
             entry_map = cast(Mapping[object, object], entry)
+            unknown_keys = [
+                str(k) for k in entry_map if str(k) not in strict_artifact_keys
+            ]
+            if unknown_keys:
+                violations.append(
+                    f"task.toml artifact mapping uses unsupported key(s): {', '.join(repr(k) for k in sorted(unknown_keys))}"
+                )
+                continue
             source_obj = entry_map.get("source")
             if not isinstance(source_obj, str):
                 violations.append(
@@ -255,12 +272,24 @@ def check_strict_artifacts(
             raw_source = source_obj
             raw_service = entry_map.get("service")
             if raw_service is not None:
-                if not isinstance(raw_service, str) or not raw_service.strip():
+                if (
+                    not isinstance(raw_service, str)
+                    or not raw_service
+                    or raw_service != raw_service.strip()
+                ):
                     violations.append(
-                        "task.toml artifact mapping 'service' must be a non-empty string"
+                        "task.toml artifact mapping 'service' must be an unpadded non-empty string"
                     )
                     continue
-                service = raw_service.strip()
+                service = raw_service
+                if service != "main":
+                    try:
+                        service = validate_sidecar_name(service)
+                    except ValueError as err:
+                        violations.append(
+                            f"task.toml artifact mapping 'service' invalid: {err}"
+                        )
+                        continue
         else:
             violations.append("task.toml artifact entry must be a string or mapping")
             continue

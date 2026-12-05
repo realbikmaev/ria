@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -18,14 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ria.agent import parse_baked_agent_specs
 from ria.compose import (
     compose_filenames,
-    parse_compose_manifest,
     read_compose_relative_text,
-    validate_compose_local_path,
+    validate_compose_manifest,
 )
-from ria.container import (
-    dockerfile_unpinned_refs_text,
-    is_digest_pinned_ref,
-)
+from ria.container import dockerfile_unpinned_refs_text
 from ria.fs import (
     has_unsafe_write_mode,
     is_env_secret_filename,
@@ -99,35 +96,8 @@ blocked_agent_kwarg_suffixes = (
     "_descriptor",
     "_api_key_env",
 )
-blocked_compose_keys = frozenset(
-    {
-        "cap_add",
-        "cgroup_parent",
-        "configs",
-        "device_cgroup_rules",
-        "env_file",
-        "expose",
-        "extends",
-        "extra_hosts",
-        "include",
-        "network_mode",
-        "networks",
-        "ports",
-        "post_start",
-        "pre_stop",
-        "runtime",
-        "secrets",
-        "security_opt",
-        "sysctls",
-        "use_api_socket",
-        "volumes",
-        "volumes_from",
-    }
-)
-blocked_compose_namespace_keys = frozenset(
-    {"pid", "ipc", "uts", "cgroup", "userns_mode"}
-)
 default_test_jobs = 4
+safe_overwrite_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 job_timestamp_format = "%Y%m%d-%H%M%S"
 ignored_project_dirs = frozenset({"job", "tasks", "dist", "build"})
 
@@ -569,213 +539,40 @@ def extract_compose_interpolated_vars(text: str) -> set[str]:
     return found
 
 
-gpu_devices_path_depth = 6
-
-
-def is_gpu_reservation_devices_path(path: tuple[str, ...]) -> bool:
-    return (
-        len(path) == gpu_devices_path_depth
-        and path[0] == "services"
-        and path[2:] == ("deploy", "resources", "reservations", "devices")
-    )
-
-
-def inspect_compose_build_value(
-    val: object,
-    *,
-    filename: str,
-    dangerously_allow_unpinned_containers: bool,
-    custom_dockerfiles: list[tuple[str, str]],
+def write_canonical_compose_pinned(
+    dir_fd: int, filename: str, canonical_doc: Mapping[str, object], *, label: str
 ) -> None:
-    if isinstance(val, str):
-        ctx = validate_compose_local_path(val, filename=filename, label="build context")
-        if ctx != ".":
-            custom_dockerfiles.append((ctx, "Dockerfile"))
-        return
-    if not isinstance(val, Mapping):
-        raise TypeError(f"{filename} build directive must be a path or mapping")
-    build_map = cast(Mapping[object, object], val)
-    raw_ctx = build_map.get("context", ".")
-    if not isinstance(raw_ctx, str):
-        raise TypeError(f"{filename} build.context must be a string path")
-    ctx = validate_compose_local_path(raw_ctx, filename=filename, label="build.context")
-    raw_df = build_map.get("dockerfile")
-    if raw_df is not None:
-        if not isinstance(raw_df, str):
-            raise TypeError(f"{filename} build.dockerfile must be a string path")
-        df_rel = validate_compose_local_path(
-            raw_df, filename=filename, label="build.dockerfile"
-        )
-        custom_dockerfiles.append((ctx, df_rel))
-    elif ctx != ".":
-        custom_dockerfiles.append((ctx, "Dockerfile"))
-    raw_inline = build_map.get("dockerfile_inline")
-    if raw_inline is not None:
-        if not isinstance(raw_inline, str):
-            raise TypeError(f"{filename} build.dockerfile_inline must be a string")
-        if not dangerously_allow_unpinned_containers:
-            unpinned = dockerfile_unpinned_refs_text(raw_inline)
-            if unpinned:
-                refs = ", ".join(repr(ref) for ref in unpinned)
-                raise ValueError(
-                    f"{filename} build.dockerfile_inline has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
-                )
-    raw_extra_ctx = build_map.get("additional_contexts")
-    if raw_extra_ctx is not None:
-        if isinstance(raw_extra_ctx, Mapping):
-            for target in cast(Mapping[object, object], raw_extra_ctx).values():
-                if not isinstance(target, str):
-                    raise TypeError(
-                        f"{filename} build.additional_contexts entries must be local paths"
-                    )
-                _ = validate_compose_local_path(
-                    target, filename=filename, label="build.additional_contexts"
-                )
-        elif isinstance(raw_extra_ctx, list):
-            for entry in cast(list[object], raw_extra_ctx):
-                if not isinstance(entry, str) or "=" not in entry:
-                    raise ValueError(
-                        f"{filename} build.additional_contexts entries must be name=path"
-                    )
-                _, target = entry.split("=", 1)
-                _ = validate_compose_local_path(
-                    target, filename=filename, label="build.additional_contexts"
-                )
-        else:
-            raise TypeError(
-                f"{filename} build.additional_contexts must be a mapping or list"
+    rendered = json.dumps(canonical_doc, indent=2, allow_nan=False) + "\n"
+    fd = os.open(filename, safe_overwrite_flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"special file refused while staging canonical Compose: {label}"
             )
-
-
-def walk_compose_ast(
-    node: object,
-    *,
-    filename: str,
-    referenced: set[str],
-    custom_dockerfiles: list[tuple[str, str]],
-    dangerously_allow_unpinned_containers: bool,
-    path: tuple[str, ...] = (),
-    in_passthrough: bool = False,
-) -> None:
-    match node:
-        case Mapping():
-            mapping = cast(Mapping[object, object], node)
-            if path == ("services",) and any(str(k).lower() == "main" for k in mapping):
-                raise ValueError(
-                    f"{filename} cannot override reserved Harbor service 'main'"
-                )
-            for raw_k, val in mapping.items():
-                key = str(raw_k)
-                lower_key = key.lower()
-                child_path = (*path, lower_key)
-                referenced.update(extract_compose_interpolated_vars(key))
-
-                if lower_key in blocked_compose_keys:
-                    raise ValueError(
-                        f"{filename} uses disallowed Compose directive: {key!r}"
-                    )
-                if lower_key == "devices" and not is_gpu_reservation_devices_path(
-                    child_path
-                ):
-                    raise ValueError(
-                        f"{filename} uses disallowed Compose directive: {key!r}"
-                    )
-                if lower_key == "privileged" and (
-                    val is True
-                    or (
-                        isinstance(val, (str, int))
-                        and str(val).strip().lower() in {"true", "yes", "1"}
-                    )
-                ):
-                    raise ValueError(f"{filename} cannot request privileged containers")
-                if lower_key in blocked_compose_namespace_keys and val is not None:
-                    val_str = str(val).strip().lower()
-                    if val_str == "host" or val_str.startswith(
-                        ("service:", "container:")
-                    ):
-                        raise ValueError(
-                            f"{filename} cannot share host or container namespace for {key!r}: {val!r}"
-                        )
-                if lower_key == "build":
-                    inspect_compose_build_value(
-                        val,
-                        filename=filename,
-                        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                        custom_dockerfiles=custom_dockerfiles,
-                    )
-                if lower_key == "image" and not dangerously_allow_unpinned_containers:
-                    if not isinstance(val, str) or not val.strip():
-                        raise ValueError(
-                            f"{filename} image must be a pinned string ref"
-                        )
-                    img_ref = val.strip()
-                    if "$" in img_ref or not is_digest_pinned_ref(img_ref):
-                        raise ValueError(
-                            f"{filename} image {img_ref!r} is unpinned; pin an @sha256:<digest>"
-                        )
-                if in_passthrough and val is None and env_ident_re.fullmatch(key):
-                    referenced.add(key)
-
-                walk_compose_ast(
-                    val,
-                    filename=filename,
-                    referenced=referenced,
-                    custom_dockerfiles=custom_dockerfiles,
-                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                    path=child_path,
-                    in_passthrough=lower_key in {"environment", "args"},
-                )
-        case list():
-            for item in cast(list[object], node):
-                if (
-                    in_passthrough
-                    and isinstance(item, str)
-                    and "=" not in item
-                    and env_ident_re.fullmatch(item.strip())
-                ):
-                    referenced.add(item.strip())
-                walk_compose_ast(
-                    item,
-                    filename=filename,
-                    referenced=referenced,
-                    custom_dockerfiles=custom_dockerfiles,
-                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                    path=path,
-                    in_passthrough=in_passthrough,
-                )
-        case str():
-            referenced.update(extract_compose_interpolated_vars(node))
-        case _:
-            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as writer:
+            fd = -1
+            _ = writer.write(rendered)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def inspect_compose_manifest(
     compose_text: str,
     *,
     filename: str,
-    child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
     dangerously_allow_unpinned_containers: bool = False,
-) -> list[tuple[str, str]]:
-    referenced = extract_compose_interpolated_vars(compose_text)
-    parsed = parse_compose_manifest(compose_text, filename=filename)
-    custom_dockerfiles: list[tuple[str, str]] = []
-    walk_compose_ast(
-        parsed,
+    dangerously_allow_vanilla_tasks: bool = False,
+) -> tuple[dict[str, object], list[tuple[str, str]]]:
+    return validate_compose_manifest(
+        compose_text,
         filename=filename,
-        referenced=referenced,
-        custom_dockerfiles=custom_dockerfiles,
+        allowed_vars=allowed_vars,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
     )
-    exposed = sorted(
-        name for name in referenced if name in child_env and name not in allowed_vars
-    )
-    if exposed:
-        joined = ", ".join(exposed)
-        raise ValueError(
-            f"{filename} interpolates unapproved host env var(s): {joined}; declare shared sidecar vars under [env] in ria.toml"
-        )
-    return custom_dockerfiles
 
 
 def discover_compose_dirs(task_dir: Path) -> list[tuple[str, Path]]:
@@ -862,10 +659,10 @@ def check_custom_compose_dockerfile_pinned(
 def reject_compose_env_exposure(
     task_dir: Path,
     *,
-    child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
     env_backend: str = "docker",
     dangerously_allow_unpinned_containers: bool = False,
+    dangerously_allow_vanilla_tasks: bool = False,
 ) -> None:
     for subdir_label, sub_dir in discover_compose_dirs(task_dir):
         dir_fd = open_dir_checked(
@@ -886,27 +683,38 @@ def reject_compose_env_exposure(
                     raise ValueError(
                         f"Compose sidecars ({subdir_label}/{filename}) are not supported on -e modal; use -e docker or external stage(hosts=..., env=...)"
                     )
+                rel_label = f"{subdir_label}/{filename}"
                 compose_text = read_regular_text(
                     filename,
-                    label=f"{subdir_label}/{filename}",
-                    context=f"{subdir_label}/{filename}",
+                    label=rel_label,
+                    context=rel_label,
                     dir_fd=dir_fd,
                 )
-                custom_dfs = inspect_compose_manifest(
+                canonical_doc, custom_dfs = inspect_compose_manifest(
                     compose_text,
-                    filename=f"{subdir_label}/{filename}",
-                    child_env=child_env,
+                    filename=rel_label,
                     allowed_vars=allowed_vars,
                     dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                 )
-                if not dangerously_allow_unpinned_containers:
-                    for ctx_rel, df_rel in custom_dfs:
+                for ctx_rel, df_rel in custom_dfs:
+                    if not dangerously_allow_unpinned_containers:
                         check_custom_compose_dockerfile_pinned(
                             dir_fd,
                             subdir_label=subdir_label,
                             context_rel=ctx_rel,
                             dockerfile_rel=df_rel,
                         )
+                    else:
+                        _ = read_compose_relative_text(
+                            dir_fd,
+                            subdir_label=subdir_label,
+                            context_rel=ctx_rel,
+                            dockerfile_rel=df_rel,
+                        )
+                write_canonical_compose_pinned(
+                    dir_fd, filename, canonical_doc, label=rel_label
+                )
         finally:
             os.close(dir_fd)
 
@@ -1235,10 +1043,10 @@ def validate_task_before_harbor(
         )
     reject_compose_env_exposure(
         target,
-        child_env=child_env,
         allowed_vars=allowed_vars,
         env_backend=env_backend,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
     )
 
 

@@ -1378,7 +1378,7 @@ def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
 """,
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="unapproved host env var.*OPENAI_API_KEY"):
+    with pytest.raises(ValueError, match="disallowed interpolation syntax"):
         _ = run_task(task_dir, agent="deepseek", dry_run=True)
 
     _ = compose_path.write_text(
@@ -1390,7 +1390,7 @@ def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
 """,
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="unapproved host env var.*OPENAI_API_KEY"):
+    with pytest.raises(ValueError, match="environment must be a key/value mapping"):
         _ = run_task(task_dir, agent="deepseek", dry_run=True)
 
     _ = compose_path.write_text(
@@ -1560,9 +1560,91 @@ services:
 """,
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="unpinned"):
+    with pytest.raises(ValueError, match="strict mode"):
         _ = run_task(task_dir, agent="oracle", dry_run=True)
+    with pytest.raises(ValueError, match="unpinned"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
     (task_dir / "environment" / "Dockerfile.custom").unlink()
+
+    for call5_bad in (
+        """services:
+  sidecar:
+    build:
+      context: sidecar/sidecar
+      dockerfile: Dockerfile
+      ssh:
+        - default
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    logging:
+      driver: syslog
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    privileged: "${{UNSET:-true}}"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    pid: "${{UNSET:-host}}"
+""",
+        f"""services:
+  harbor-docker-egress-control-sidecar:
+    image: "{pinned_image}"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    environment:
+      A: "${{UNAPPROVED_UNSET_VAR}}"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    command: ["sh", "-c", "echo $HOME"]
+""",
+        """services:
+  sidecar:
+    build:
+      context: ~/escape
+      dockerfile: Dockerfile
+""",
+        """services:
+  sidecar:
+    build:
+      context: github.com/example/dummy
+      dockerfile: Dockerfile
+""",
+        f"""services:
+  sidecar: {{ image: "{pinned_image}", x-a: a', privileged: true, x-b: b' }}
+""",
+        """services:
+  sidecar:
+    build:
+      context: .\u00a0#/../../escape
+      dockerfile: Dockerfile
+""",
+        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "environment": {{"K": "secret"}}, "environment": {{"K": "${{SAFE}}"}}}}}}}}\n',
+        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "environment": {{"N": NaN}}}}}}}}\n',
+    ):
+        _ = compose_path.write_text(call5_bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            _ = run_task(task_dir, agent="oracle", dry_run=True)
+        with pytest.raises(ValueError):
+            _ = run_task(
+                task_dir,
+                agent="oracle",
+                dry_run=True,
+                dangerously_allow_vanilla_tasks=True,
+            )
 
     _ = compose_path.write_text(
         render_compose(
@@ -1571,7 +1653,7 @@ services:
                     image=image.from_base(pinned_image),
                     gpus=1,
                     ports=[8000],
-                    command=["vllm", "serve", "org/judge"],
+                    command=["vllm", "serve", "org/judge", "--cost=$0"],
                 )
             }
         ),
@@ -1579,6 +1661,23 @@ services:
     )
     ok_gpu_compose = run_task(task_dir, agent="oracle", dry_run=True)
     assert ok_gpu_compose.returncode == 0
+    assert "--cost=$$0" in compose_path.read_text(encoding="utf-8")
+
+    stage_target = tmp_path / "canonical_stage"
+    copy_task_tree_safe(task_dir, stage_target)
+    from ria.run import validate_task_before_harbor
+
+    validate_task_before_harbor(
+        stage_target,
+        child_env={},
+        allowed_vars=frozenset(),
+    )
+    staged_compose_text = (
+        stage_target / "environment" / "docker-compose.yaml"
+    ).read_text(encoding="utf-8")
+    staged_json = cast(dict[str, object], json.loads(staged_compose_text))
+    assert "services" in staged_json
+    assert "judge" in cast(dict[str, object], staged_json["services"])
 
     compose_path.unlink()
     step_tests_dir = task_dir / "steps" / "s1" / "tests"
@@ -2114,8 +2213,8 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
         assert not is_trusted_config_file(cfg_path)
         assert load_config(proj) == ria_config()
         assert load_dotenv_map(dotenv_path) == {}
-        res = run_task(task_dir, agent="oracle", dry_run=True, root=proj)
-        assert "SAFE_ALIAS" not in res.env_keys
+        with pytest.raises(ValueError, match="unapproved host env var: SAFE_ALIAS"):
+            _ = run_task(task_dir, agent="oracle", dry_run=True, root=proj)
 
         os.chmod(cfg_path, 0o644)
         os.chmod(proj, 0o775)
@@ -2194,11 +2293,15 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
     build:
       context: .
       dockerfile: verifier/Secretfile
+      args:
+        MAP_ARG_SECRET: "nvfp4-map-arg-secret-1111"
   ctx_svc:
     build: subctx
   inline_svc:
     build:
       context: .
+      args:
+        - LIST_ARG_SECRET=nvfp4-list-arg-secret-2222
       dockerfile_inline: "FROM {pinned_image}\\nCOPY .envrc /tmp/.envrc\\nENV INLINE_DF_SECRET=nvfp4-inline-df-8888\\n"
 """,
         encoding="utf-8",
@@ -2259,6 +2362,8 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
         "nvfp4-subctx-5555",
         "nvfp4-inline-df-8888",
         "nvfp4-json-inline-7777",
+        "nvfp4-map-arg-secret-1111",
+        "nvfp4-list-arg-secret-2222",
     ):
         for rel in (
             "environment/docker-compose.yaml",
@@ -2281,6 +2386,13 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
         with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
             _ = stage_qa_task(prod_dir, tmp_path / "qa_leak_fail")
     _ = (prod_dir / "instruction.md").write_text(orig_instruction, encoding="utf-8")
+
+    _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
+        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "environment": {{"S": "nvfp4-dup-secret-3333"}}, "environment": {{"S": "${{SAFE}}"}}}}}}}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        _ = stage_qa_task(prod_dir, tmp_path / "qa_dup_json_fail")
 
     _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
         f"""x-env: &anchor
@@ -2368,6 +2480,10 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
         orig_toml + '\n[verifier]\ncollect = ["/ria"]\n',
         orig_toml
         + '\n[[artifacts]]\nsource = "/ria-sidecar/ghost/out.json"\nservice = "ghost"\n',
+        orig_toml
+        + '\n[[artifacts]]\nsource = "/ria-sidecar/svc/out.json"\nservice = "svc"\ndestination = "home/agent/qa"\n',
+        orig_toml
+        + '\n[[artifacts]]\nsource = "/ria-sidecar/svc/out.json"\nservice = " svc "\n',
     ):
         if mutated_toml == orig_toml:
             continue

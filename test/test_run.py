@@ -285,7 +285,7 @@ def test_compose_env_interpolation_blocks_unapproved_host_vars(
 """,
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="unapproved host env var.*HOME"):
+    with pytest.raises(ValueError, match="disallowed interpolation syntax"):
         _ = run_task(task_dir, agent="oracle", dry_run=True)
 
     _ = compose_path.write_text(

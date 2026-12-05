@@ -771,7 +771,7 @@ def build_sidecar_service_entry(
     if sc.env:
         service["environment"] = dict(sc.env)
     if sc.command:
-        service["command"] = list(sc.command)
+        service["command"] = [token.replace("$", "$$") for token in sc.command]
     resources: dict[str, object] = {}
     limits: dict[str, object] = {}
     if sc.cpus is not None:
