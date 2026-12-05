@@ -25,19 +25,26 @@ agent = "codex"
 model = "openai/gpt-6.2-sol"
 effort = "max"
 allow_hosts = ["chatgpt.com", "auth.openai.com", "api.openai.com"]
-kwargs = { version = "0.172.0", disable_web_search = true }
+kwargs = { skip_install = true, disable_web_search = true }
 
 [agent.claude]
 agent = "claude-code"
 model = "anthropic/claude-opus-5-5"
 effort = "max"
 allow_hosts = ["api.anthropic.com"]
-kwargs = { version = "2.1.332", disable_web_search = true }
+kwargs = { skip_install = true, disable_web_search = true }
+
+[agent.agy]
+agent = "antigravity-cli"
+model = "google/gemini-4-neon"
+effort = "xhigh"
+allow_hosts = ["generativelanguage.googleapis.com"]
+env = { GEMINI_API_KEY = "${GEMINI_API_KEY}" }
+kwargs = { skip_install = true, disable_web_search = false }
 
 [agent.deepseek]
 agent = "terminus-2"
 model = "openai/deepseek-v4.1-flash-uncensored"
-allow_hosts = ["api.experientiallabs.ai"]
 env = { OPENAI_BASE_URL = "https://api.experientiallabs.ai/v1", OPENAI_API_KEY = "${EXPERIENTIAL_LABS_TOKEN}" }
 kwargs = { record_terminal_session = false }
 """
@@ -109,10 +116,14 @@ class {pkg}(task):
 
     @override
     def build(self) -> harbor:
-        box = container(image=image.from_base("{default_base_image}"))
+        base = image.from_base("{default_base_image}")
+        agent_box = container(
+            image=base.claude_code().codex().antigravity().terminus_2()
+        )
+        verifier_box = container(image=base)
         return harbor(
-            agent=stage(container=box, timeout_sec=600),
-            verifier=stage(container=box, timeout_sec=120),
+            agent=stage(container=agent_box, timeout_sec=600),
+            verifier=stage(container=verifier_box, timeout_sec=120),
             solve=Path(__file__).resolve().parent / "solve.sh",
             submissions=["answer.txt"],
         )

@@ -15,6 +15,7 @@ from typing import ClassVar, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ria.agent import parse_baked_agent_specs
 from ria.compose import (
     compose_filenames,
     parse_compose_manifest,
@@ -1422,12 +1423,65 @@ def enter_isolated_harbor_cwd(stack: ExitStack) -> Path:
     return Path(cwd_root)
 
 
+def validate_agent_preset_against_task(
+    task_toml: Mapping[str, object],
+    *,
+    preset: agent_preset,
+) -> None:
+    env_table = task_toml.get("environment")
+    env_net = (
+        cast(Mapping[str, object], env_table).get("network_mode")
+        if isinstance(env_table, Mapping)
+        else None
+    )
+    if (
+        isinstance(env_net, str)
+        and env_net.strip().lower() == "no-network"
+        and preset.agent == "antigravity-cli"
+        and preset.kwargs.get("skip_install") is not True
+    ):
+        raise ValueError(
+            "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network'"
+        )
+
+    if preset.agent in builtin_agents:
+        return
+    meta = task_toml.get("metadata")
+    if not isinstance(meta, Mapping):
+        return
+    ria_meta = cast(Mapping[str, object], meta).get("ria")
+    if not isinstance(ria_meta, Mapping):
+        return
+    raw_agents = cast(Mapping[str, object], ria_meta).get("agents")
+    if raw_agents is None:
+        return
+    if not isinstance(raw_agents, list) or not all(
+        isinstance(entry, str) for entry in cast(list[object], raw_agents)
+    ):
+        raise ValueError("task.toml metadata.ria.agents must be a list of strings")
+    baked = parse_baked_agent_specs(cast(list[str], raw_agents))
+    if preset.agent not in baked:
+        baked_text = ", ".join(sorted(baked)) if baked else "none"
+        raise ValueError(
+            f"agent {preset.agent!r} is not baked into this task image (baked: {baked_text}); add its builder on image.from_base(...)"
+        )
+    baked_ver = baked[preset.agent]
+    requested_ver = preset.kwargs.get("version")
+    if requested_ver is not None and (
+        baked_ver is None or str(requested_ver) != baked_ver
+    ):
+        raise ValueError(
+            f"agent {preset.agent!r} preset version {requested_ver!r} does not match baked version {baked_ver!r}; omit kwargs.version from ria.toml"
+        )
+
+
 def validate_task_before_harbor(
     target: Path,
     *,
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
     allow_unpinned: bool = False,
+    preset: agent_preset | None = None,
 ) -> None:
     validate_task_toml_and_dockerfiles(
         target,
@@ -1435,6 +1489,8 @@ def validate_task_before_harbor(
         allowed_vars=allowed_vars,
         allow_unpinned=allow_unpinned,
     )
+    if preset is not None:
+        validate_agent_preset_against_task(load_task_toml(target), preset=preset)
     reject_compose_env_exposure(
         target,
         child_env=child_env,
@@ -1483,6 +1539,7 @@ def run_task(
                 child_env=child_env,
                 allowed_vars=allowed_compose_vars,
                 allow_unpinned=allow_unpinned,
+                preset=preset,
             )
         return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
 
@@ -1505,6 +1562,7 @@ def run_task(
             child_env=child_env,
             allowed_vars=allowed_compose_vars,
             allow_unpinned=allow_unpinned,
+            preset=preset,
         )
         proc = subprocess.run(cmd, env=child_env, cwd=harbor_cwd, check=False)
 

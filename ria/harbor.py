@@ -81,6 +81,7 @@ protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
         ("steps",),
         ("metadata", "task_id"),
         ("metadata", "harbor"),
+        ("metadata", "ria"),
         ("agent", "user"),
         ("agent", "network_mode"),
         ("agent", "allowed_hosts"),

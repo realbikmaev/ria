@@ -24,11 +24,26 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     agents = cfg["agent"]
     codex_kw = cast(dict[str, object], agents["codex"]["kwargs"])
     claude_kw = cast(dict[str, object], agents["claude"]["kwargs"])
-    assert codex_kw["version"] == "0.172.0"
+    agy_kw = cast(dict[str, object], agents["agy"]["kwargs"])
+    deepseek_kw = cast(dict[str, object], agents["deepseek"]["kwargs"])
+    assert "version" not in codex_kw
+    assert codex_kw["skip_install"] is True
     assert codex_kw["disable_web_search"] is True
-    assert claude_kw["version"] == "2.1.332"
+    assert "version" not in claude_kw
+    assert claude_kw["skip_install"] is True
     assert claude_kw["disable_web_search"] is True
+    assert agents["agy"]["agent"] == "antigravity-cli"
+    assert agents["agy"]["model"] == "google/gemini-4-neon"
+    assert agents["agy"]["effort"] == "xhigh"
+    assert agents["agy"]["allow_hosts"] == ["generativelanguage.googleapis.com"]
+    assert agents["agy"]["env"] == {"GEMINI_API_KEY": "${GEMINI_API_KEY}"}
+    assert "version" not in agy_kw
+    assert agy_kw["skip_install"] is True
+    assert agy_kw["disable_web_search"] is False
     assert agents["deepseek"]["model"] == "openai/deepseek-v4.1-flash-uncensored"
+    assert "allow_hosts" not in agents["deepseek"]
+    assert "skip_install" not in deepseek_kw
+    assert deepseek_kw["record_terminal_session"] is False
 
     pkg = root / "sdpa_bench"
     assert (pkg / "__init__.py").is_file()
@@ -42,6 +57,15 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     assert [path.name for path in result.written] == ["nvfp4", "bf16"]
     assert (out / "nvfp4" / "task.toml").is_file()
     assert (out / "nvfp4" / "solution" / "solve.sh").is_file()
+    assert (out / "nvfp4" / "tests" / "Dockerfile").is_file()
+    task_toml = tomllib.loads((out / "nvfp4" / "task.toml").read_text(encoding="utf-8"))
+    assert task_toml["environment"]["network_mode"] == "no-network"
+    assert task_toml["metadata"]["ria"]["agents"] == [
+        "claude-code@2.1.332",
+        "codex@0.172.0",
+        "antigravity-cli@1.5.24",
+        "terminus-2",
+    ]
 
 
 def test_init_supports_existing_git_repo_and_merges_gitignore(tmp_path: Path) -> None:

@@ -10,7 +10,7 @@ import pytest
 
 from ria import build_tasks
 from ria.codegen import uv_image
-from ria.container import image
+from ria.container import dockerfile_unpinned_refs, image
 from ria.ria import ria
 from ria.toml import dump_toml, dump_yaml
 
@@ -478,3 +478,81 @@ exit 0
     assert len(calls) == 2
     assert calls[0].startswith("setup --phase verifier ")
     assert calls[1].startswith("grade --task ")
+
+
+def test_agent_builders_emit_verified_multistage_dockerfile_and_airgapped_setup(
+    tmp_path: Path,
+) -> None:
+    base = image.from_base(
+        f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}"
+    )
+    with pytest.raises(ValueError, match="already added"):
+        _ = base.codex().codex()
+    with pytest.raises(ValueError, match="from_dockerfile"):
+        _ = image.from_dockerfile(tmp_path / "Dockerfile").claude_code()
+
+    task_py = tmp_path / "baked_sdpa.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class baked_sdpa(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "implement nvfp4 sdpa"
+
+    @override
+    def build(self) -> harbor:
+        base = image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{pinned_digest}")
+        return harbor(
+            agent=stage(
+                container=container(
+                    image=base.claude_code().codex().antigravity().terminus_2()
+                )
+            ),
+            verifier=stage(container=container(image=base.terminus_2())),
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+
+    built = build_tasks(str(task_py), into=tmp_path / "tasks", lint=False)
+    task_dir = built.written[0]
+    agent_df = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert f"FROM nvidia/cuda@sha256:{pinned_digest} AS ria_agents" in agent_df
+    assert "sha256sum -c -" in agent_df
+    assert "ca-certificates coreutils procps ripgrep findutils tmux" in agent_df
+    assert "COPY --from=ria_agents /ria-agents/claude /usr/local/bin/claude" in agent_df
+    assert "COPY --from=ria_agents /ria-agents/codex /usr/local/bin/codex" in agent_df
+    assert "COPY --from=ria_agents /ria-agents/agy /usr/local/bin/agy" in agent_df
+    assert 'ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"' in agent_df
+    assert 'ln -sf /usr/local/bin/agy "$ria_home/.local/bin/agy"' in agent_df
+    assert agent_df.index("useradd") < agent_df.index("ln -sf /usr/local/bin/agy")
+
+    verifier_df = (task_dir / "tests" / "Dockerfile").read_text(encoding="utf-8")
+    assert "AS ria_agents" not in verifier_df
+    assert "ca-certificates coreutils tmux" in verifier_df
+
+    parsed = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    assert parsed["environment"]["network_mode"] == "no-network"
+    assert parsed["metadata"]["ria"]["agents"] == [
+        "claude-code@2.1.332",
+        "codex@0.172.0",
+        "antigravity-cli@1.5.24",
+        "terminus-2",
+    ]
+    assert dockerfile_unpinned_refs(task_dir / "environment" / "Dockerfile") == ()
+    assert dockerfile_unpinned_refs(task_dir / "tests" / "Dockerfile") == ()

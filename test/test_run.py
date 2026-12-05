@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ria import init_project, load_config, run_task, run_tests
+from ria import build_tasks, init_project, load_config, run_task, run_tests
 from ria.ria import ria
 from ria.run import (
     discover_tests_dir,
@@ -62,7 +62,7 @@ def write_trial_result(
 def test_load_config_and_expand_env(tmp_path: Path) -> None:
     project = init_project("sdpa", into=tmp_path)
     cfg = load_config(project)
-    assert set(cfg.agent.keys()) == {"codex", "claude", "deepseek"}
+    assert set(cfg.agent.keys()) == {"codex", "claude", "agy", "deepseek"}
     assert cfg.agent["codex"].kwargs["disable_web_search"] is True
 
     expanded = expand_env(
@@ -283,8 +283,7 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     assert "terminus-2" in res.command
     assert "-m" in res.command
     assert "openai/deepseek-v4.1-flash-uncensored" in res.command
-    assert "--allow-agent-host" in res.command
-    assert "api.experientiallabs.ai" in res.command
+    assert "--allow-agent-host" not in res.command
     assert "--ak" in res.command
     assert "record_terminal_session=false" in res.command
 
@@ -298,8 +297,18 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     assert "--effort" in codex.command
     assert "low" in codex.command
     assert "openai/custom-model" in codex.command
+    assert "skip_install=true" in codex.command
     assert "disable_web_search=true" in codex.command
     assert "chatgpt.com" in codex.command
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
+    agy = run_task(task_dir, agent="agy", dry_run=True)
+    assert agy.returncode == 0
+    assert "antigravity-cli" in agy.command
+    assert "generativelanguage.googleapis.com" in agy.command
+    assert "skip_install=true" in agy.command
+    assert "disable_web_search=false" in agy.command
+    assert agy.env_keys == ("GEMINI_API_KEY",)
 
     oracle = run_task(task_dir, agent="oracle", dry_run=True)
     assert oracle.command[oracle.command.index("-a") + 1] == "oracle"
@@ -471,3 +480,89 @@ def test_cli_lifecycle_order_and_dry_run_command(
     out = capsys.readouterr().out
     assert "harbor run" in out
     assert "-a oracle" in out
+
+
+def test_run_preflight_enforces_baked_agents_and_agy_skip_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    pkg = project / "sdpa"
+    built = build_tasks(str(pkg / "task.py"), into=project / "tasks", lint=False)
+    full_task = built.written[0]
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
+    ok_agy = run_task(full_task, agent="agy", dry_run=True)
+    assert ok_agy.returncode == 0
+
+    _ = (project / "ria.toml").write_text(
+        """[agent.agy_no_skip]
+agent = "antigravity-cli"
+model = "google/gemini-4-neon"
+allow_hosts = ["generativelanguage.googleapis.com"]
+env = { GEMINI_API_KEY = "${GEMINI_API_KEY}" }
+
+[agent.codex_drift]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+allow_hosts = ["api.openai.com"]
+kwargs = { skip_install = true, version = "0.999.0" }
+
+[agent.codex_ok]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+allow_hosts = ["api.openai.com"]
+kwargs = { skip_install = true }
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="skip_install"):
+        _ = run_task(full_task, agent="agy_no_skip", dry_run=True)
+
+    with pytest.raises(ValueError, match="does not match baked version"):
+        _ = run_task(full_task, agent="codex_drift", dry_run=True)
+
+    assert run_task(full_task, agent="codex_ok", dry_run=True).returncode == 0
+
+    plain_task_py = tmp_path / "plain_sdpa.py"
+    _ = plain_task_py.write_text(
+        """from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class plain_sdpa(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "write answer"
+
+    @override
+    def build(self) -> harbor:
+        box = container(
+            image=image.from_base(
+                "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+            )
+        )
+        return harbor(agent=stage(container=box), verifier=stage(container=box))
+
+    @override
+    def grade(self, out: Path) -> float:
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+    plain_built = build_tasks(
+        str(plain_task_py), into=project / "plain_tasks", lint=False
+    )
+    plain_dir = plain_built.written[0]
+    assert run_task(plain_dir, agent="oracle", dry_run=True).returncode == 0
+    with pytest.raises(ValueError, match="is not baked into this task image"):
+        _ = run_task(plain_dir, agent="codex_ok", dry_run=True)
