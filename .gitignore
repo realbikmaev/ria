@@ -1,7 +1,8 @@
-!AGENTS.md
-!README.md
 **/__pycache__
 *.md
+!AGENTS.md
+!CALL.md
+!README.md
 .claude
 .DS_Store
 .env
