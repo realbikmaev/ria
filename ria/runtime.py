@@ -7,6 +7,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -35,6 +36,10 @@ from ria.task import phase, task
 default_marker_dir = Path("/ria")
 default_reward = Path("/logs/verifier/reward.json")
 reward_json_indent = 2
+max_misbehavior_chars = 512
+byte_escape_limit = 0x100
+bmp_escape_limit = 0x10000
+unsafe_diagnostic_categories = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 dangerous_env_prefixes = ("LD_", "PYTHON", "BASH_FUNC_")
 dangerous_env_names = frozenset(
     {
@@ -386,6 +391,33 @@ def sanitize_utf8_text(text: str) -> str:
     )
 
 
+def escape_diagnostic_char(ch: str) -> str:
+    match ch:
+        case "\n":
+            return "\\n"
+        case "\r":
+            return "\\r"
+        case "\t":
+            return "\\t"
+        case _:
+            if unicodedata.category(ch) not in unsafe_diagnostic_categories:
+                return ch
+            code = ord(ch)
+            if code < byte_escape_limit:
+                return f"\\x{code:02x}"
+            if code < bmp_escape_limit:
+                return f"\\u{code:04x}"
+            return f"\\U{code:08x}"
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    repaired = sanitize_utf8_text(text)
+    escaped = "".join(escape_diagnostic_char(ch) for ch in repaired)
+    if len(escaped) > max_misbehavior_chars:
+        return f"{escaped[: max_misbehavior_chars - 3]}..."
+    return escaped
+
+
 def assert_private_root_owned(path: Path, *, expect_dir: bool, label: str) -> None:
     if path.is_symlink():
         raise RuntimeError(f"{label} cannot be a symlink: {path}")
@@ -503,7 +535,7 @@ def run_setup(
 def record_misbehavior(
     reward_file: Path, misbehavior_file: Path, violation: str
 ) -> dict[str, float]:
-    clean_violation = sanitize_utf8_text(violation)
+    clean_violation = sanitize_diagnostic_text(violation)
     print(f"misbehavior: {clean_violation}", file=sys.stderr)
     write_text_atomic(misbehavior_file, clean_violation + "\n", prefix=".misbehavior-")
     payload: dict[str, float] = {"reward": 0.0, "misbehavior": 1.0}
