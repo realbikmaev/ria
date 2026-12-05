@@ -125,6 +125,16 @@ blocked_compose_keys = frozenset(
 blocked_compose_namespace_keys = frozenset(
     {"pid", "ipc", "uts", "cgroup", "userns_mode"}
 )
+service_ports_path_depth = 3
+min_compose_port = 1
+max_compose_port = 65_535
+compose_loopback_ips = frozenset({"127.0.0.1", "::1"})
+compose_port_protocols = frozenset({"tcp", "udp"})
+allowed_compose_port_keys = frozenset({"host_ip", "published", "target", "protocol"})
+compose_port_digits_re = re.compile(r"[1-9][0-9]*")
+compose_loopback_port_re = re.compile(
+    r"^(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]*):([1-9][0-9]*)(?:/(tcp|udp))?$"
+)
 yaml_forbidden_leading_chars = frozenset("&*!%@`|>")
 default_test_jobs = 4
 job_timestamp_format = "%Y%m%d-%H%M%S"
@@ -924,6 +934,90 @@ def is_gpu_reservation_devices_path(path: tuple[str, ...]) -> bool:
     )
 
 
+def is_service_ports_path(path: tuple[str, ...]) -> bool:
+    return (
+        len(path) == service_ports_path_depth
+        and path[0] == "services"
+        and path[2] == "ports"
+    )
+
+
+def validate_compose_port_number(raw: object, *, filename: str, field: str) -> int:
+    match raw:
+        case bool():
+            pass
+        case int() as port if min_compose_port <= port <= max_compose_port:
+            return port
+        case str() as text if compose_port_digits_re.fullmatch(text):
+            port = int(text)
+            if min_compose_port <= port <= max_compose_port:
+                return port
+        case _:
+            pass
+    raise ValueError(
+        f"{filename} ports {field} must be a single numeric port in {min_compose_port}..{max_compose_port}: {raw!r}"
+    )
+
+
+def validate_compose_port_entry(entry: object, *, filename: str) -> None:
+    match entry:
+        case str() as spec:
+            matched = compose_loopback_port_re.fullmatch(spec)
+            if matched is None:
+                raise ValueError(
+                    f"{filename} ports entry must bind explicit loopback host_ip with single numeric ports: {spec!r}"
+                )
+            _ = validate_compose_port_number(
+                matched.group(1), filename=filename, field="published"
+            )
+            _ = validate_compose_port_number(
+                matched.group(2), filename=filename, field="target"
+            )
+        case Mapping():
+            port_map = cast(Mapping[object, object], entry)
+            for raw_key in port_map:
+                if (
+                    not isinstance(raw_key, str)
+                    or raw_key not in allowed_compose_port_keys
+                ):
+                    raise ValueError(
+                        f"{filename} ports entry uses disallowed field: {raw_key!r}"
+                    )
+            host_ip = port_map.get("host_ip")
+            if not isinstance(host_ip, str) or host_ip not in compose_loopback_ips:
+                raise ValueError(
+                    f"{filename} ports entry must bind explicit loopback host_ip: {host_ip!r}"
+                )
+            _ = validate_compose_port_number(
+                port_map.get("published"), filename=filename, field="published"
+            )
+            _ = validate_compose_port_number(
+                port_map.get("target"), filename=filename, field="target"
+            )
+            protocol = port_map.get("protocol")
+            if protocol is not None and (
+                not isinstance(protocol, str) or protocol not in compose_port_protocols
+            ):
+                raise ValueError(
+                    f"{filename} ports entry has unsupported protocol: {protocol!r}"
+                )
+        case _:
+            raise ValueError(
+                f"{filename} ports entry must be explicit loopback string or mapping: {entry!r}"
+            )
+
+
+def validate_compose_ports(
+    val: object, *, filename: str, path: tuple[str, ...]
+) -> None:
+    if not is_service_ports_path(path):
+        raise ValueError(f"{filename} uses disallowed Compose directive: 'ports'")
+    if not isinstance(val, list):
+        raise TypeError(f"{filename} ports must be a list")
+    for entry in cast(list[object], val):
+        validate_compose_port_entry(entry, filename=filename)
+
+
 def inspect_compose_build_value(
     val: object,
     *,
@@ -1024,6 +1118,8 @@ def walk_compose_ast(
                     raise ValueError(
                         f"{filename} uses disallowed Compose directive: {key!r}"
                     )
+                if lower_key == "ports":
+                    validate_compose_ports(val, filename=filename, path=child_path)
                 if lower_key == "privileged" and (
                     val is True
                     or (

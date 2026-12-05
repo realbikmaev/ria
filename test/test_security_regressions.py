@@ -1899,3 +1899,99 @@ fi
     )
     with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
         _ = stage_qa_task(prod_dir, tmp_path / "qa_envrc_leak")
+
+
+def test_compose_ports_enforce_explicit_loopback_bindings(tmp_path: Path) -> None:
+    task_dir = write_minimal_task(tmp_path, "nvfp4")
+    compose_path = task_dir / "environment" / "docker-compose.yaml"
+
+    for bad_compose in (
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "8000:8000"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "0.0.0.0:8001:8001"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "[::]:8001:8001"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - 8000
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "127.0.0.1:8000-8002:8000-8002"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "127.0.0.1:8000:8000/sctp"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "127.0.0.1:70000:8000"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - target: 8002
+        published: "8002"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - target: 8003
+        published: "8003"
+        host_ip: "0.0.0.0"
+""",
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - target: 8003
+        published: "8003"
+        host_ip: "127.0.0.1"
+        mode: ingress
+""",
+        f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "ports": [{{"target": 8002, "published": "8002", "host_ip": "::"}}]}}}}}}\n',
+    ):
+        _ = compose_path.write_text(bad_compose, encoding="utf-8")
+        with pytest.raises(ValueError, match="ports"):
+            _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+    for good_compose in (
+        f"""services:
+  sidecar:
+    image: "{pinned_image}"
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "[::1]:8001:8001/tcp"
+      - host_ip: "127.0.0.1"
+        published: "8002"
+        target: 8002
+        protocol: udp
+""",
+        render_compose(container(image=image.from_base(pinned_image), ports=[8004])),
+    ):
+        _ = compose_path.write_text(good_compose, encoding="utf-8")
+        res = run_task(task_dir, agent="oracle", dry_run=True)
+        assert res.returncode == 0
