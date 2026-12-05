@@ -6,6 +6,7 @@ from typing import ClassVar, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ria.agent import agent_name
 from ria.fs import read_regular_text
 
 sha256_prefix = "@sha256:"
@@ -413,14 +414,19 @@ class image:
     base: str | None = None
     dockerfile: Path | None = None
     steps: tuple[image_step, ...] = ()
+    agents: tuple[agent_name, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.base is None) == (self.dockerfile is None):
             raise ValueError("image requires exactly one of 'base' or 'dockerfile'")
-        if self.dockerfile is not None and self.steps:
-            raise ValueError("cannot layer steps onto image.from_dockerfile()")
+        if self.dockerfile is not None and (self.steps or self.agents):
+            raise ValueError(
+                "cannot layer steps or agents onto image.from_dockerfile()"
+            )
         if self.base is not None and not is_clean_token(self.base):
             raise ValueError(f"invalid base image ref: {self.base!r}")
+        if len(set(self.agents)) != len(self.agents):
+            raise ValueError(f"duplicate agent builder on image: {self.agents!r}")
 
     @classmethod
     def from_base(cls, ref: str) -> Self:
@@ -463,6 +469,25 @@ class image:
         if not src_str.strip() or not dst.strip():
             raise ValueError("image.copy() requires non-empty src and dst")
         return self.append_steps(image_step(kind="copy", args=(src_str, dst)))
+
+    def append_agent(self, name: agent_name) -> Self:
+        if self.dockerfile is not None:
+            raise ValueError("cannot layer agent builders onto image.from_dockerfile()")
+        if name in self.agents:
+            raise ValueError(f"agent builder {name!r} already added to image")
+        return replace(self, agents=(*self.agents, name))
+
+    def claude_code(self) -> Self:
+        return self.append_agent(agent_name.claude_code)
+
+    def codex(self) -> Self:
+        return self.append_agent(agent_name.codex)
+
+    def antigravity(self) -> Self:
+        return self.append_agent(agent_name.antigravity_cli)
+
+    def terminus_2(self) -> Self:
+        return self.append_agent(agent_name.terminus_2)
 
     @property
     def is_pinned(self) -> bool:

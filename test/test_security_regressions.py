@@ -369,6 +369,7 @@ def test_harbor_models_block_unsafe_hosts_workdirs_gid_zero_and_extra_toml() -> 
         {"verifier": {"env": {"A": "1"}}},
         {"verifier": {"collect": ["/ria"]}},
         {"metadata": {"harbor": {"lint": {"ignore": ["shared-verifier"]}}}},
+        {"metadata": {"ria": {"agents": ["codex@0.172.0"]}}},
         {"artifacts": ["/etc/passwd"]},
         {"steps": [{"name": "s1"}]},
         {"metadata": {"task_id": "hijacked"}},

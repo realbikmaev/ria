@@ -19,6 +19,12 @@ from typing import cast
 
 from pydantic import BaseModel
 
+from ria.agent import (
+    format_baked_agent_spec,
+    render_agent_fetch_stage,
+    render_agent_post_user_layers,
+    render_agent_runtime_layers,
+)
 from ria.container import container, dockerfile_unpinned_refs, image
 from ria.fs import (
     copy_regular_file,
@@ -669,11 +675,14 @@ def prepare_context_and_dockerfile(
     )
 
     lines = [
+        *render_agent_fetch_stage(box.image.base, box.image.agents),
         f"FROM {box.image.base}",
         f"COPY --from={uv_image} /uv /usr/local/bin/uv",
+        *render_agent_runtime_layers(box.image.agents),
         *stage_image_steps(box, context_dir),
         *render_venv_layers(box, context_dir),
         *render_non_root_user_layer(user),
+        *render_agent_post_user_layers(box.image.agents, user),
         f"RUN mkdir -p {shlex.quote(workdir)}",
         f"WORKDIR {workdir}",
     ]
@@ -754,7 +763,7 @@ def render_environment_table(
     config_arg = shlex.quote(f"/ria/{safe_id}.json")
     setup_cmd = f"{agent_ria} setup --phase agent --task {shlex.quote(task_spec)} --config {config_arg}"
     table: dict[str, object] = {
-        **network_fields(spec.setup.hosts, default="public"),
+        **network_fields(spec.setup.hosts),
         **container_resource_fields(spec.agent.container),
         "workdir": spec.agent.workdir,
     }
@@ -794,9 +803,17 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
     safe_id = validate_task_id(item.id)
+    metadata: dict[str, object] = {**spec.metadata, "task_id": safe_id}
+    if spec.agent.container.image.base is not None:
+        metadata["ria"] = {
+            "agents": [
+                format_baked_agent_spec(name)
+                for name in spec.agent.container.image.agents
+            ]
+        }
     root: dict[str, object] = {
         "schema_version": harbor_schema_version,
-        "metadata": {**spec.metadata, "task_id": safe_id},
+        "metadata": metadata,
     }
     if spec.submissions:
         subs = cast(tuple[submission, ...], spec.submissions)
