@@ -37,7 +37,13 @@ from ria.codegen import (
     stage_image_steps,
 )
 from ria.container import dockerfile_unpinned_refs, image_step
-from ria.fs import copy_dir_fd_checked, open_dir_checked, parse_dotenv, tree_limits
+from ria.fs import (
+    copy_dir_fd_checked,
+    is_env_secret_filename,
+    open_dir_checked,
+    parse_dotenv,
+    tree_limits,
+)
 from ria.qa import copy_task_tree_safe, verify_no_setup_secrets_leaked
 from ria.run import (
     agent_preset,
@@ -1806,3 +1812,90 @@ class sdpa_diag(task):
     recorded = long_misb.read_text(encoding="utf-8").rstrip("\n")
     assert len(recorded) == 512
     assert recorded.endswith("...")
+
+
+def test_dotenv_prefix_variants_excluded_across_build_copy_run_and_qa(
+    tmp_path: Path,
+) -> None:
+    for secret_name in (
+        ".env",
+        ".envrc",
+        ".env-local",
+        ".env_prod",
+        ".envrc.local",
+        ".env1",
+        ".env~",
+        ".ENVRC",
+        "sidecar.env",
+    ):
+        assert is_env_secret_filename(secret_name)
+    for safe_name in (".venv", "env.py", "environment", "config.env.example"):
+        assert not is_env_secret_filename(safe_name)
+
+    parsed_envrc = parse_dotenv(
+        """if [ "$FOO" = "1" ]; then
+export REAL_ENVRC_SECRET="nvfp4-envrc-secret-4242"
+fi
+"""
+    )
+    assert parsed_envrc == {"REAL_ENVRC_SECRET": "nvfp4-envrc-secret-4242"}
+
+    project = init_project("sdpa", into=tmp_path)
+    pkg = project / "sdpa"
+    _ = (pkg / ".envrc").write_text(
+        'export PKG_ENVRC_KEY="nvfp4-pkg-secret-1111"\n', encoding="utf-8"
+    )
+    _ = (pkg / ".env-local").write_text(
+        "PKG_LOCAL_KEY=nvfp4-local-secret-2222\n", encoding="utf-8"
+    )
+    built = build_tasks(str(pkg / "task.py"), into=project / "tasks", lint=False)
+    prod_dir = built.written[0]
+    bundled_pkg = prod_dir / "environment" / "ria" / "src" / "sdpa"
+    assert not (bundled_pkg / ".envrc").exists()
+    assert not (bundled_pkg / ".env-local").exists()
+
+    copy_src = tmp_path / "copy_src"
+    copy_src.mkdir()
+    _ = (copy_src / "kernel.py").write_text("dtype = 'nvfp4'\n", encoding="utf-8")
+    _ = (copy_src / ".envrc").write_text("export K=secret\n", encoding="utf-8")
+    _ = (copy_src / ".env_prod").write_text("K=secret\n", encoding="utf-8")
+    staged_ctx = tmp_path / "img_ctx"
+    _ = stage_image_steps(
+        container(
+            image=image.from_base(pinned_image).copy(copy_src, "/opt/src"),
+        ),
+        staged_ctx,
+    )
+    assert (staged_ctx / "files" / "0_copy_src" / "kernel.py").is_file()
+    assert not (staged_ctx / "files" / "0_copy_src" / ".envrc").exists()
+    assert not (staged_ctx / "files" / "0_copy_src" / ".env_prod").exists()
+    with pytest.raises(ValueError, match="secret dotenv file refused"):
+        _ = stage_image_steps(
+            container(
+                image=image.from_base(pinned_image).copy(
+                    copy_src / ".envrc", "/opt/.envrc"
+                ),
+            ),
+            tmp_path / "img_ctx_direct",
+        )
+
+    _ = (prod_dir / "environment" / ".envrc").write_text(
+        'if [ "$MODE" = "1" ]; then\nexport QA_ENVRC_TOKEN="nvfp4-qa-envrc-9999"\nfi\n',
+        encoding="utf-8",
+    )
+    _ = (prod_dir / "environment" / "ria" / ".ENVRC").write_text(
+        "UPPER_ENVRC=nvfp4-upper-envrc-8888\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = run_task(prod_dir, agent="oracle", dry_run=True)
+
+    staged = stage_qa_task(prod_dir, tmp_path / "qa_envrc_clean")
+    mirror_env = staged / "environment" / "task" / "environment"
+    assert not (mirror_env / ".envrc").exists()
+    assert not (mirror_env / "ria" / ".ENVRC").exists()
+
+    _ = (prod_dir / "instruction.md").write_text(
+        "leaked nvfp4-qa-envrc-9999\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
+        _ = stage_qa_task(prod_dir, tmp_path / "qa_envrc_leak")
