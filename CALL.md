@@ -1,0 +1,172 @@
+# Architectural Calls (`ria`)
+
+3/3 unanimous council rulings (`clone_fable` Opus 5.5 high, `clone_astra` GPT-6.2-Astra xhigh, `clone_carbon` Gemini 4 Carbon high; converged across 4 rounds against Harbor `0.27.0`, `~/deepshit`, and `~/ria@10bdbb97`). Review any **Overrule lever** below to change course after the sprint.
+
+---
+
+## Call 1 — Sidecars and Per-Container Lifecycle (`#5/#6`)
+
+**Question and owner direction.** Support multiple sidecars with explicit per-sidecar lifecycle (`agent`, `verifier`, `both`) while staying secure by default. Owner asked for plural `sidecars` with a phase property, wondered whether a heavy sidecar (such as vLLM) can spawn once at setup and live across agent and verifier phases, and asked whether `ria` needs Harbor Docker Compose.
+
+### 3/3 ruling
+- **Lifecycle boundary.** Keep Harbor Docker Compose so generated `tasks/<id>/` stays a standard Harbor task directory that labs ingest without `ria`. Keep `[verifier].environment_mode = "separate"` unconditional in `ria build` (no `shared` mode flag, no host-spawned sidecars in `ria run`).
+  - Inside Compose, running a sidecar in both phases creates two isolated container instances (`environment/docker-compose.yaml` and `tests/docker-compose.yaml`), with tamper-proof handoff through sidecar artifacts.
+  - A single persistent warm server across phases or trials (such as vLLM without reloading weights) runs as an external service outside Compose via `stage(hosts=[...], env={...})`.
+- **Authoring API (`ria/harbor.py`, `ria/container.py`, re-exported in `ria/__init__.py`).**
+  - Hard-cut delete `harbor.sidecar`, `container.ports`, and `container.command` with zero migration shims.
+  - Attach `sidecars: dict[str, sidecar] = Field(default_factory=dict)` to `stage`. Passing the same dict or `sidecar` object to both `agent` and `verifier` expresses symmetric reuse; passing distinct objects under the same key expresses asymmetric train-vs-test sidecars without extra enums.
+  - Standalone frozen `class sidecar(BaseModel)` (`extra="forbid"`):
+    ```python
+    class sidecar(BaseModel):
+        model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+        image: image
+        cpus: int | float | None = None
+        gpus: int | None = None
+        memory_mb: int | None = None
+        gpu_types: list[str] = Field(default_factory=list)
+        ports: list[int] = Field(default_factory=list)
+        command: list[str] = Field(default_factory=list)
+        env: dict[str, str] = Field(default_factory=dict)
+        artifacts: list[str] = Field(default_factory=list)
+    ```
+  - **Model validation:**
+    - Service keys match `[a-z][a-z0-9-]{0,62}`, cannot equal `"main"`, and cannot start with `"harbor-"`.
+    - `ports`: strict non-bool `int` in `1..65535`, `!= 12345` (reserved by Harbor's `gost` proxy), unique within a sidecar, and disjoint across all sidecars in the same `stage`.
+    - `cpus`, `gpus`, `memory_mb`, `gpu_types`: same resource checks as `container` (`gpu_types` requires `gpus > 0`).
+    - `env` keys pass `validate_env_key`; `command` items are non-empty strings without NUL or control characters.
+    - `artifacts`: clean absolute POSIX paths strictly under `/ria-sidecar/<name>/` (no `..`, `//`, whitespace, or `$`); reject any overlap with workdirs, main submissions, or other artifact targets. Verifier-only sidecars with non-empty `artifacts` (when not identical to `agent.sidecars.get(name)`) raise `ValueError`; codegen emits sidecar `[[artifacts]]` from `agent.sidecars` only.
+- **Codegen and Compose rules (`ria/codegen.py`, `ria/run.py`).**
+  - Emit **neither `ports:` nor `expose:`** in generated Compose files. Add **both `"ports"` and `"expose"`** to `blocked_compose_keys` in `ria/run.py` (removing `validate_compose_ports`, enforced in both strict and vanilla mode). On Harbor Docker, `main` reaches sidecars at `127.0.0.1:<port>`.
+  - Emit `environment/docker-compose.yaml` iff `bool(agent.sidecars)`. Emit `tests/docker-compose.yaml` iff `bool(verifier.sidecars)`.
+  - Emit `tests/Dockerfile` (with `COPY test.sh /tests/test.sh` and `chmod 0700`) iff `verifier.container != agent.container or bool(agent.sidecars) or bool(verifier.sidecars)`.
+  - **Buildable sidecars:** plain `image.from_base(...)` with no steps emits `image: <ref@sha256>`. Fluent `image.steps` (or `image.from_dockerfile(...)` gated by `--dangerously-allow-raw-dockerfile` plus digest pinning) emits `<stage_dir>/sidecar/<name>/Dockerfile` with isolated build context `build: {"context": "sidecar/<name>", "dockerfile": "Dockerfile"}` (never bundling `/ria`; `ria/qa.py` walks `sidecar/`).
+- **Readiness and state handoff (`ria/runtime.py`).**
+  - `ria setup --phase X` TCP-probes `127.0.0.1:<port>` for every declared port on active-stage sidecars under a single monotonic deadline equal to that phase's timeout (`setup.timeout_sec` for agent, `verifier.timeout_sec` for verifier; authors with slow-loading judges should size `verifier.timeout_sec` accordingly). Timeout errors name phase, service, and port.
+  - `agent.sidecars[name].artifacts` emits `[[artifacts]] { source = "<abs_path>", service = "<name>" }`. `run_grade` stages each declared artifact under `ria` custody and byte caps into `out/sidecar/<name>/...` and fails closed (`reward = 0.0`, `misbehavior = 1.0`) if any declared artifact is missing or oversized.
+- **Modal Compose gate (`ria/run.py`).**
+  - Reject Compose tasks (`environment/docker-compose.yaml` or `tests/docker-compose.yaml`) on `-e modal` unconditionally tonight because of Harbor `0.27.0` `_ModalDinD` constraints (`modal.py:592-593, 748, 811, 1064-1068`). Single-container `_ModalDirect` tasks stay supported.
+- **Deferred:** `sidecar.venv`, `sidecar.user`, `sidecar.healthcheck`, `[[verifier.collect]]` shell hooks, custom Compose `networks:` / `security_opt` (for the later SP inner-jail sprint).
+
+### Key Harbor `0.27.0` physics
+- Under `environment_mode = "separate"`, Harbor runs `docker compose down` after `_collect_artifacts` and boots a fresh verifier environment from `tests/` (`single_step.py:38-56`, `trial.py:1033-1155`, `verifier_mode.py:89-140`). A single Compose container cannot survive across agent and verifier phases in `separate` mode.
+- **Trap A:** omitting `tests/Dockerfile` when `environment/docker-compose.yaml` exists makes Harbor fall back to `environment/` and restart agent-only sidecars during grading (`verifier_mode.py:129-140`). **Trap B:** `tests/docker-compose.yaml` sets `bundled_tests=True` and requires `tests/Dockerfile` to build `main` (`verifier_mode.py:117-125`).
+- Harbor's egress overlay injects `network_mode: "service:harbor-docker-egress-control-sidecar"` onto Compose services without `networks:` (`docker.py:487-559`). Live Docker testing (2026-12-01, `vm-harbor-net`) confirmed **both `ports:` and `expose:` crash Docker Engine** under `network_mode: service:...`.
+- Harbor restores sidecar `[[artifacts]]` at their original absolute `source` path inside verifier `main` (running as root) before `test.sh` runs (`artifact_handler.py:178-250`). Restricting sources to `/ria-sidecar/<name>/` prevents sidecar bytes from overwriting `/opt/ria`, `/opt/venv`, `/tests`, `/ria`, or workdirs.
+- Modal `_ModalDinD` applies `[environment].network_mode` before `docker compose build` pulls (`modal.py:748, 811`), uses separate Docker bridge namespaces on CPU VM (`modal.py:592-593, 1064-1068`) where `127.0.0.1` cannot reach sidecars, and crashes on explicit `networks:` under gVisor GPU DinD (`modal.py:482-498`).
+
+### Evidence and overrule lever
+- **Evidence:** `~/deepshit/mem/projects/ria.md:18-19` (container teardown + fresh grader + Harbor lab portability), `~/ria/AGENTS.md:55-56` (`phase` vs `stage`, singular internals), `~/systematic_prompting/www/sp_ria_jail.html:95-173, 331-333`, `~/deepshit/mem/rules.md:22` (no compat shims), parent session `fd9d37af` steps 348, 746, 1001.
+- **Overrule lever:** (1) Owner's literal step-1001 wording was plural `sidecars` with a phase property; swapping `stage.sidecars` to `harbor.sidecars` with `phases: frozenset[phase]` (enforcing uniqueness per `(name, phase)`) is mechanical if preferred. (2) If a warm single-container vLLM inside one trial matters more than `separate` container isolation, add an opt-in `shared` flag or an external sidecar launcher later.
+
+---
+
+## Call 2 — Default Airgapped Setup and 4 Built-In Agent CLI Builders (`#8`)
+
+**Question and owner direction.** Flip `[environment].network_mode` default from `"public"` to `"no-network"`, drop `gemini-cli`, add fluent build-time agent builders on `image` for the exact 4 live agents (`.claude_code()`, `.codex()`, `.antigravity()`, `.terminus_2()`), generate an `[agent.agy]` preset in `ria init`, and track upstream Harbor bugs for NeurIPS.
+
+### 3/3 ruling
+- **Airgapped setup default (`ria/codegen.py:779`).** Emit `[environment]` via `network_fields(spec.setup.hosts)` with default `"no-network"`. Non-empty `setup_config(hosts=[...])` emits `"allowlist"` + `allowed_hosts`. `"public"` setup is forbidden in `ria build` (no flag).
+- **Exact 4 zero-arg fluent `image` builders (`ria/container.py`, `ria/agent.py`).**
+  ```python
+  def claude_code(self) -> Self: ...
+  def codex(self) -> Self: ...
+  def antigravity(self) -> Self: ...
+  def terminus_2(self) -> Self: ...
+  ```
+  - Calling any builder on `image.from_dockerfile(...)` or calling the same builder twice on one `image` raises `ValueError`.
+  - Versions and per-target SHA-256 digests live in a single reviewed lock table in `ria/agent.py` (all URLs returned HTTP 200 on 2026-12-05):
+    - `claude-code` `2.1.332` (`https://downloads.claude.ai/claude-code-releases/2.1.332/<plat>/claude`):
+      - `linux-x64`: `a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026`
+      - `linux-arm64`: `50c305fcb8912851ce774429131d94ed6f84edbe3d8d0ed7a59dade5d893acc0`
+      - `linux-x64-musl`: `81f466623d672aed9504ad29b8bb2f240b24f3cc05c255054649250720a1900f`
+      - `linux-arm64-musl`: `122dd3751257a9e769d8c08b19d16e45f3e86c43a09e18d7182fc01c81143246`
+    - `codex` `0.172.0` (`https://github.com/openai/codex/releases/download/rust-v0.172.0/codex-<arch>-unknown-linux-musl.tar.gz`, static musl):
+      - `x86_64`: `a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392`
+      - `aarch64`: `0b99526c185a4425fe96a2214fb7b6a6a7f7c1471883b7afbebe97e15e83e79e`
+    - `antigravity-cli` `1.5.24` (`https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.24/agy_cli_linux_${arch}${libc}.tar.gz`, extracts `antigravity`):
+      - `x64`: `65bbc9ed7e880eece4a7ff8a81c16fd7f469010384080708a531cf3f1fe1520e`
+      - `arm64`: `f52384af98841b81c8ed47748301688a3df011e47da67c5f0592c525a64f2a36`
+      - `x64_musl`: `bf82fad6046865369f35deefa88ab495a9dcce15ece18aa6052524a3413f1c82`
+      - `arm64_musl`: `8e7544c22c1d2f48dddc4ea8a29d5ee6372d034fd65fe598c7e22960e398cd40`
+    - `terminus-2`: `tmux` only (no `asciinema`).
+- **Native install mechanics (zero Node/npm, zero `curl | sh`).**
+  - Emit a multi-stage fetch helper `FROM <tagless base@sha256> AS ria_agents` (strip any `:tag` before `@sha256:` for Modal skopeo compatibility, same as `uv_image` in `ria/codegen.py:39`), install `curl` + `ca-certificates` only in the fetch stage, detect `uname -m` (`x86_64`/`aarch64`, else fail) and target libc (`musl` vs `glibc`), verify `sha256sum -c` **before** extraction, and `COPY --from=ria_agents` root-owned `0755` binaries into `/usr/local/bin/{claude,codex,agy}` so `curl` stays out of the runtime image.
+  - Consolidate runtime packages into one apt layer: `ca-certificates`, `coreutils` (+ `procps` for `claude_code`; `ripgrep` for `codex`; `findutils` for `antigravity`; `tmux` for `terminus_2`).
+  - For `.antigravity()`: bake `ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"` and emit a post-`render_non_root_user_layer` step creating `$HOME/.local/bin/agy -> /usr/local/bin/agy` for the stage user's passwd home (fail build if a numeric UID has no passwd home).
+- **`ria init` presets and starter (`ria/init.py`).**
+  - Drop `version` from `codex`, `claude`, and `agy` presets and set `skip_install = true` on those 3 only (the baked image is the single version source of truth; never pass `skip_install` to `terminus-2`).
+  - `[agent.agy]` uses `GEMINI_API_KEY` (verified live on `agy 1.5.24`):
+    ```toml
+    [agent.agy]
+    agent = "antigravity-cli"
+    model = "google/gemini-4-neon"
+    effort = "xhigh"
+    allow_hosts = ["generativelanguage.googleapis.com"]
+    env = { GEMINI_API_KEY = "${GEMINI_API_KEY}" }
+    kwargs = { skip_install = true, disable_web_search = false }
+    ```
+  - `[agent.deepseek]` omits `allow_hosts` so the `terminus-2` container runs 100% `no-network` (LiteLLM executes on the host per `harbor/trial/trial.py:315-317`; verify in live QA smoke).
+  - Starter `task.py` splits `agent_box` and `verifier_box` over the same pinned base:
+    ```python
+    base = image.from_base("{default_base_image}")
+    agent_box = container(image=base.claude_code().codex().antigravity().terminus_2())
+    verifier_box = container(image=base)
+    ```
+- **Baked-agent metadata and `ria run` preflight (`ria/codegen.py`, `ria/run.py`).**
+  - For DSL-built images, emit `[metadata.ria] agents = ["claude-code@2.1.332", ...]` and add `("metadata", "ria")` to `protected_extra_toml_paths`.
+  - In `ria run` preflight: (1) under `[environment].network_mode == "no-network"`, always fail fast if `preset.agent == "antigravity-cli"` without `skip_install = true`; (2) when `[metadata.ria].agents` is present (skipped for raw Dockerfiles and vanilla mode) and `preset.agent not in {"oracle", "nop"}`, fail closed if `preset.agent` is missing or `preset.kwargs["version"]` drifts from the baked version.
+- **Deferred:** optional `version` + required `sha256` override kwargs on `.claude_code()`, `.codex()`, `.antigravity()` (first deferred knob).
+
+### Key Harbor `0.27.0` physics
+- Harbor runs `run_healthcheck()` (`ria setup`) and `_setup_agent()` under `[environment].network_mode`. It switches to `[agent].network_mode` + `--allow-agent-host` only at `_run_agent_phase()` (`trial.py:652-669, 754-764`, `network_policy.py:140-146`).
+- `AntigravityCli.install()` never calls `is_requested_version_installed()` and unconditionally curls the installer/tarball unless `--ak skip_install=true` is passed (`antigravity_cli.py:396-463`). `get_version_command()` and `run()` hardcode `$HOME/.local/bin/agy` (`antigravity_cli.py:127, 1648, 1687`).
+- `AntigravityCli.check_model_credentials()` accepts `GEMINI_API_KEY`/`GOOGLE_API_KEY`, `AGY_LLM_GATEWAY_URL`+key, or `AGY_ADC_AUTH=true` only — no consumer OAuth uploader (`antigravity_cli.py:139-143, 490-516`). `capabilities.native_web_tools` is `False`, so `disable_web_search = false` avoids Harbor's `ERROR` log on restricted-network trials (`harbor/agents/base.py:201-220`).
+- `Terminus2` is not a `BaseInstalledAgent`; LiteLLM runs on the host and skips container inference-host injection (`trial.py:308-350`), while `TmuxSession.start()` fails offline without `tmux` (`tmux_session.py:129-143`).
+
+### Evidence and overrule lever
+- **Evidence:** parent session `fd9d37af` steps 1001, 1047, 1060; `~/ria/ria/codegen.py:39, 779`; `~/ria/ria/init.py:23-43`; `~/boy/tools/launch.py:74, 289, 451`; `~/deepshit/mem/rules.md:22`.
+- **Overrule lever:** (1) Add optional `version: str | None = None, *, sha256: Mapping[str, str] | None = None` to the 3 native builders if you want caller overrides without bumping `ria`. (2) Change `[agent.agy]` to `AGY_ADC_AUTH=true` or wait for upstream Harbor OAuth support if API-key billing is unwanted. (3) Keep `ria init` starter single-image or plain `base` if cold `ria test` build speed matters more than ready-to-run agent presets.
+
+---
+
+## Call 3 — Fail-Closed `ria run`/`ria test` and Scary Flag Family (`#40`)
+
+**Question and owner direction.** Enforce *"all ria tasks are harbor tasks, not all harbor tasks are ria tasks"* by failing closed on all omitted or unsafe fields in pre-built `task.toml`, with scary explicit opt-out flags (`--dangerously-allow-*`).
+
+### 3/3 ruling
+- **Canonical 3-flag family (`ria/ria.py`, `ria/codegen.py`, `ria/run.py`).** Hard-cut delete `--allow-unpinned` and `--allow-raw-dockerfile` with zero executable aliases. Annotate every scary flag with `Parameter(negative="")` so `--no-dangerously-*` never appears. No separate `--dangerously-allow-public-setup` or `--dangerously-allow-shared-verifier` flags.
+  | Flag | Commands | Effect |
+  |---|---|---|
+  | `--dangerously-allow-unpinned-containers` | `build`, `run`, `test` | Allows tag-only external image refs in Dockerfiles, `docker_image`, and Compose. |
+  | `--dangerously-allow-raw-dockerfile` | `build` | Allows `image.from_dockerfile(...)` with `ria` hardening layers still applied. |
+  | `--dangerously-allow-vanilla-tasks` | `run`, `test` | Relaxes `ria`-specific task invariants for external Harbor tasks. Orthogonal to unpinned containers. |
+- **Strict fail-closed contract (`dangerously_allow_vanilla_tasks=False`).**
+  1. `[agent]` required: explicit non-root `user` (`validate_agent_user`), finite `timeout_sec > 0`, explicit `network_mode in {"no-network", "allowlist"}` with matching validated `allowed_hosts`.
+  2. `[environment]` required: validated non-system `workdir`, explicit `network_mode in {"no-network", "allowlist"}` with matching validated `allowed_hosts` (`"public"` forbidden), `docker_image` absent, `mcp_servers` absent/empty.
+  3. `[verifier]` required: `environment_mode == "separate"`, explicit validated `user` (`allow_root=True`), finite `timeout_sec > 0`, explicit `network_mode in {"no-network", "allowlist"}` with matching `allowed_hosts`.
+  4. `[verifier.environment]` required: validated `workdir` (`allow_system=True`), explicit `network_mode` and `allowed_hosts` matching `[verifier]`, `docker_image` / `healthcheck` / `mcp_servers` absent.
+  5. `[environment.healthcheck]` required: exact keys `{command, timeout_sec, retries}` (`timeout_sec` finite > 0, `retries == 1` strict int); `command` must equal the exact string emitted by the shared canonical renderer (`f"{ria_bin} setup --phase agent --task {shlex.quote(task_spec)} --config {shlex.quote(f'/ria/{task_id}.json')}"`) with `ria_bin in {"/opt/ria/bin/ria", "/opt/venv/bin/ria"}` (rejecting bare `"ria"`; raw-Dockerfile hardening tails install root-owned `/opt/ria/bin/ria`), and `task_spec` must resolve to a real confined `.py` file + Python identifier inside staged `environment/ria/src/`.
+  6. `[[steps]]`, `steps/`, and `verifier.collect` forbidden outright.
+  7. Sidecar `[[artifacts]]` (`service != "main"`) must target a declared `environment/docker-compose.yaml` service with `source` under `/ria-sidecar/<name>/` (disjoint from workdirs and other targets).
+  8. Structural bundle checks (descriptor-pinned, symlink-free): `schema_version == "1.4"`, valid `metadata.task_id`, regular `instruction.md`, `environment/Dockerfile`, `environment/ria/{task_id}.json`, `environment/ria/runtime/install.py`, `environment/ria/src/`, executable `tests/test.sh` equal to the exact string emitted by the shared canonical renderer, Compose files restricted to `{environment,tests}/docker-compose.yaml`, and `tests/Dockerfile` + `tests/ria/...` whenever verifier context exists.
+- **Vanilla mode (`--dangerously-allow-vanilla-tasks`).**
+  - **Refuse `--qa` combined with `--dangerously-allow-vanilla-tasks`** immediately (`qa.py` redaction assumes `ria` layout, and public networking can exfiltrate the mirror).
+  - Print one loud stderr banner listing every concrete strict invariant the task actually violates (field names only for credentials, never values).
+  - **Refuse verifier-only `[verifier].env` credential injection** whenever effective `verifier.environment_mode != "separate"` (including omitted mode, which Harbor defaults to `"shared"`).
+  - **Still hard-forbidden even in vanilla mode:** host filesystem/symlink/hardlink/FIFO/path-traversal checks, `find_project_root` isolation, Compose AST blocklist (including `"ports"` and `"expose"` across `environment/`, `tests/`, and `steps/`), `.env*` files and unapproved `${VAR}` interpolation, child host-env allowlist, agent identifier/kwarg blocklist (`dangerously_bypass_hook_trust`, `binary_path`, `*_path`, `acp`), SSRF `allowed_hosts` validation, and independent `@sha256:` image pinning (requires `--dangerously-allow-unpinned-containers` separately).
+
+### Evidence and overrule lever
+- **Evidence:** parent session `fd9d37af` steps 747 and 1001; `~/ria/ria/run.py:1419-1497` (10 `if ... is not None` omission holes); `~/ria/ria/ria.py:35-36, 75, 106`; `~/deepshit/mem/rules.md:22`.
+- **Overrule lever:** (1) Relax item 8 (`environment/ria/` + exact `tests/test.sh` match) into pure security-property checks if you want hand-authored hardened Harbor tasks to run without `--dangerously-allow-vanilla-tasks`. (2) Validate `[[steps]]` per-step instead of banning them once `ria` adds multi-step authoring.
+
+---
+
+## Parked Tradeoffs and Upstream Harbor Bugs (NeurIPS)
+
+- **Daybreak `7654036a` Finding #7 (`<4` char dotenv secrets in QA leak scan):** ruled `INTENTIONAL_TRADEOFF` (`wontfix`, board `#96`/`#98`). `.env*` files are already stripped from build contexts and QA mirrors; scanning `<4` char values globally false-positives on `DEBUG=1`, `GPU=0`, and `TZ=UTC`.
+- **Harbor `0.27.0` bugs to raise with the Harbor team at NeurIPS:**
+  1. **Post-agent egress reopen (`#8`):** Harbor reopens container egress to `[environment].network_mode` after agent execution finishes.
+  2. **`_ModalDinD` build-policy timing (`modal.py:748, 811`):** outer sandbox applies `[environment].network_mode` before `docker compose build` pulls base layers; CPU VM Compose also lacks a shared-netns loopback mode matching Docker egress control (`modal.py:592-593, 1064-1068`).
+  3. **`AntigravityCli` offline install (`antigravity_cli.py:127, 396-463, 1648, 1687`):** `install()` skips `is_requested_version_installed()` and curls unconditionally without `skip_install=true`; `run()` hardcodes `$HOME/.local/bin/agy`.
+  4. **`AntigravityCli` consumer OAuth (`antigravity_cli.py:139-143, 490-516`):** no headless consumer OAuth uploader comparable to `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_AUTH_JSON_PATH`.
