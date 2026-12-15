@@ -31,6 +31,7 @@ from ria.agent import (
     render_agent_attestation_dockerfile_layers,
 )
 from ria.compose import (
+    canonical_compose_filename,
     compose_filenames,
     parse_compose_manifest,
     read_compose_relative_text,
@@ -1155,15 +1156,21 @@ def extract_plain_env_refs(template: str) -> set[str]:
 
 
 def collect_task_referenced_env_vars(
-    task_dir: Path, task_toml: Mapping[str, object]
+    task_dir: Path,
+    task_toml: Mapping[str, object],
+    *,
+    strict: bool = False,
 ) -> frozenset[str]:
     referenced = set(collect_task_toml_env_vars(task_toml))
+    target_filenames = (canonical_compose_filename,) if strict else compose_filenames
     for subdir_label, sub_dir in discover_compose_dirs(task_dir):
+        if strict and subdir_label.startswith("steps/"):
+            continue
         dir_fd = open_dir_checked(
             sub_dir, label=subdir_label, context=f"task {subdir_label}"
         )
         try:
-            for filename in compose_filenames:
+            for filename in target_filenames:
                 try:
                     _ = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
                 except FileNotFoundError:
@@ -2125,7 +2132,9 @@ def run_task(
         )
         harbor_cwd = None if dry_run else enter_isolated_harbor_cwd(stack)
         task_toml = load_task_toml(target)
-        referenced_shared = collect_task_referenced_env_vars(target, task_toml)
+        referenced_shared = collect_task_referenced_env_vars(
+            target, task_toml, strict=not dangerously_allow_vanilla_tasks
+        )
         cmd, child_env, env_keys = build_harbor_command(
             resolved_task if dry_run else target,
             job_dir,
@@ -2592,7 +2601,9 @@ def run_tests(
     _ = merge_disjoint_env_maps(("host_env", host_env), ("[env]", expanded_shared))
     allowed_compose_vars = frozenset(expanded_shared.keys())
     referenced_shared = collect_task_referenced_env_vars(
-        resolved_task, load_task_toml(resolved_task)
+        resolved_task,
+        load_task_toml(resolved_task),
+        strict=not dangerously_allow_vanilla_tasks,
     )
     scoped_shared = {k: v for k, v in expanded_shared.items() if k in referenced_shared}
     child_env = merge_disjoint_env_maps(

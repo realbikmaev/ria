@@ -16,8 +16,9 @@ from ria.harbor import (
     validate_stage_env_key,
 )
 
+canonical_compose_filename = "docker-compose.yaml"
 compose_filenames = (
-    "docker-compose.yaml",
+    canonical_compose_filename,
     "docker-compose.yml",
     "compose.yaml",
     "compose.yml",
@@ -59,7 +60,7 @@ compose_memory_unit_scale: dict[str, int] = {
 yaml_strict_int_re = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 yaml_strict_float_re = re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+$")
 yaml_ambiguous_num_re = re.compile(
-    r"^(?:[+-]?0[0-9_]+|[+-]?0[xXoObB][0-9A-Fa-f_]+|\+[0-9][0-9_]*(?:\.[0-9_]*)?|[+-]?[0-9][0-9_]*_[0-9_]*(?:\.[0-9_]*)?|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+|[+-]?\.[0-9]+|[+-]?\.(?:inf|nan))$",
+    r"^(?:[+-]?0[0-9_]+|[+-]?0[xXoObB][0-9A-Fa-f_]+|\+[0-9][0-9_]*(?:\.[0-9_]*)?|[+-]?[0-9]+_[0-9_]*(?:\.[0-9_]*)?|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+|[+-]?\.[0-9]+|[+-]?\.(?:inf|nan))$",
     re.IGNORECASE,
 )
 compose_path_segment_re = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")

@@ -6585,3 +6585,37 @@ def test_disjoint_verifier_workdir_default_and_overlap_rejection(
     _ = toml_path.write_text(mutated, encoding="utf-8")
     violations = collect_strict_task_violations(overlap_task, tomllib.loads(mutated))
     assert any("cannot overlap" in v for v in violations)
+
+
+def test_yaml_ambiguous_number_regex_is_linear_and_strict_skips_steps_compose(
+    tmp_path: Path,
+) -> None:
+    from ria.compose import parse_compose_manifest
+    from ria.run import collect_task_referenced_env_vars
+
+    payload = "K: 1" + ("_" * 50_000) + "a\n"
+    start = time.monotonic()
+    parsed = parse_compose_manifest(payload, filename="docker-compose.yaml")
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0
+    assert parsed["K"] == "1" + ("_" * 50_000) + "a"
+
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_minimal_task(project, "steps_skip")
+    step_env = task_dir / "steps" / "s1" / "environment"
+    step_env.mkdir(parents=True)
+    _ = (step_env / "docker-compose.yaml").write_text(
+        'services:\n  bad:\n    environment:\n      LEAK: "${STEP_SECRET}"\n',
+        encoding="utf-8",
+    )
+    _ = (task_dir / "environment" / "compose.yml").write_text(
+        'services:\n  bad:\n    environment:\n      ALT: "${NONCANON_SECRET}"\n',
+        encoding="utf-8",
+    )
+    toml_map = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8"))
+    strict_refs = collect_task_referenced_env_vars(task_dir, toml_map, strict=True)
+    assert "STEP_SECRET" not in strict_refs
+    assert "NONCANON_SECRET" not in strict_refs
+    vanilla_refs = collect_task_referenced_env_vars(task_dir, toml_map, strict=False)
+    assert "STEP_SECRET" in vanilla_refs
+    assert "NONCANON_SECRET" in vanilla_refs
