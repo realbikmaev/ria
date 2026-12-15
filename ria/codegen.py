@@ -961,6 +961,9 @@ def ensure_image_pinned(
     )
 
 
+uv_python_install_dir = "/opt/uv-python"
+
+
 def render_venv_sync_run(
     venv_dir: str,
     *,
@@ -969,16 +972,21 @@ def render_venv_sync_run(
 ) -> str:
     quoted_venv = shlex.quote(venv_dir)
     quoted_rt = shlex.quote(runtime_dir)
+    quoted_py = shlex.quote(uv_python_install_dir)
+    py_env = f"UV_PYTHON_INSTALL_DIR={quoted_py}"
     install_script = shlex.quote(PurePosixPath(runtime_dir, "install.py").as_posix())
     if project_dir is not None:
         quoted_proj = shlex.quote(project_dir)
-        setup_step = f"UV_PROJECT_ENVIRONMENT={quoted_venv} uv sync --project {quoted_proj} {uv_sync_flags}"
+        setup_step = f"{py_env} UV_PROJECT_ENVIRONMENT={quoted_venv} uv sync --project {quoted_proj} {uv_sync_flags}"
     else:
-        setup_step = f"uv venv {quoted_venv}"
+        setup_step = f"{py_env} uv venv {quoted_venv}"
     return " && ".join(
         [
+            f"mkdir -p {quoted_py}",
+            f"chmod 0755 {quoted_py}",
             setup_step,
-            f"UV_PROJECT_ENVIRONMENT={quoted_venv} uv sync --project {quoted_rt} --inexact {uv_sync_flags}",
+            f"{py_env} UV_PROJECT_ENVIRONMENT={quoted_venv} uv sync --project {quoted_rt} --inexact {uv_sync_flags}",
+            f"chmod -R a+rX,go-w {quoted_py}",
             f"{venv_dir}/bin/python {install_script}",
         ]
     )
@@ -1196,6 +1204,10 @@ def render_venv_layers(
     return lines
 
 
+def render_alpine_bash_layer() -> str:
+    return "RUN if [ ! -x /bin/bash ] && command -v apk >/dev/null 2>&1; then apk add --no-cache bash; fi"
+
+
 def render_group_nonzero_check(group_name: str) -> str:
     if group_name.isdigit():
         return f"test {int(group_name)} -ne 0"
@@ -1234,8 +1246,19 @@ def render_non_root_user_layer(user: str | int) -> list[str]:
             checks.append(render_group_nonzero_check(group_name))
         return ["RUN " + " && ".join(checks)]
     quoted = shlex.quote(user_name)
+    create_user = " ".join(
+        [
+            'ria_sh="/bin/sh";',
+            'if [ -x /bin/bash ]; then ria_sh="/bin/bash"; fi;',
+            "if command -v useradd >/dev/null 2>&1; then",
+            f'(getent group {quoted} >/dev/null 2>&1 && useradd -m -N -s "$ria_sh" {quoted} || useradd -m -s "$ria_sh" {quoted});',
+            "elif command -v adduser >/dev/null 2>&1; then",
+            f'(getent group {quoted} >/dev/null 2>&1 && adduser -D -G {quoted} -s "$ria_sh" {quoted} || adduser -D -s "$ria_sh" {quoted});',
+            "else echo 'no useradd or adduser available' >&2; exit 1; fi",
+        ]
+    )
     checks = [
-        f"(id -u {quoted} >/dev/null 2>&1 || (getent group {quoted} >/dev/null 2>&1 && useradd -m -N -s /bin/bash {quoted} || useradd -m -s /bin/bash {quoted}))",
+        f"(id -u {quoted} >/dev/null 2>&1 || ({create_user}))",
         f'test "$(id -u {quoted})" -ge 1000',
         f'test "$(id -u {quoted})" -ne 65534',
         f'test "$(id -g {quoted})" -ne 0',
@@ -1299,6 +1322,7 @@ def prepare_context_and_dockerfile(
                 "USER root",
                 f"COPY --from={uv_image} /uv /usr/local/bin/uv",
                 *render_venv_layers(box, context_dir, context_fd=ctx_fd),
+                render_alpine_bash_layer(),
                 *render_non_root_user_layer(user),
                 f"RUN mkdir -p {shlex.quote(workdir)}",
                 f"WORKDIR {workdir}",
@@ -1353,6 +1377,7 @@ def prepare_context_and_dockerfile(
             *render_agent_runtime_layers(box.image.agents),
             *stage_image_steps(box.image, context_dir, context_fd=ctx_fd),
             *render_venv_layers(box, context_dir, context_fd=ctx_fd),
+            render_alpine_bash_layer(),
             *render_non_root_user_layer(user),
             *render_agent_post_user_layers(box.image.agents, user),
             f"RUN mkdir -p {shlex.quote(workdir)}",

@@ -233,7 +233,7 @@ def render_agent_runtime_layers(agents: Sequence[agent_name]) -> list[str]:
                 pkgs.append(pkg)
     quoted_pkgs = " ".join(shlex.quote(pkg) for pkg in pkgs)
     lines = [
-        f"RUN apt-get update && apt-get install -y --no-install-recommends -- {quoted_pkgs} && rm -rf /var/lib/apt/lists/*"
+        f"RUN if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends -- {quoted_pkgs} && rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache -- {quoted_pkgs}; else echo 'unsupported package manager' >&2; exit 1; fi"
     ]
     for name in agents:
         binary = agent_lock[name].binary

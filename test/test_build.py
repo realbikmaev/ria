@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-from ria import build_tasks
+from ria import build_tasks, init_project
 from ria.codegen import uv_image
 from ria.container import dockerfile_unpinned_refs, image
 from ria.ria import ria
@@ -785,3 +785,21 @@ def test_packaged_runtime_lockfiles_parity_and_wheel_hardlink_install(
     assert (dst / "uv.lock").read_bytes() == (repo_root / "uv.lock").read_bytes()
     installer_text = (dst / "install.py").read_text(encoding="utf-8")
     assert 'purelib.glob("ria-*.dist-info")' in installer_text
+
+
+def test_alpine_musl_and_uv_python_install_dir_layers(tmp_path: Path) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    task_dir = built.written[0]
+    agent_df = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    verifier_df = (task_dir / "tests" / "Dockerfile").read_text(encoding="utf-8")
+
+    assert "elif command -v apk >/dev/null 2>&1; then apk add --no-cache --" in agent_df
+    assert "apk add --no-cache bash" in agent_df
+    assert "apk add --no-cache bash" in verifier_df
+    assert 'adduser -D -G agent -s "$ria_sh" agent' in agent_df
+    assert "UV_PYTHON_INSTALL_DIR=/opt/uv-python" in agent_df
+    assert "chmod -R a+rX,go-w /opt/uv-python" in agent_df
+    assert "UV_PYTHON_INSTALL_DIR=/opt/uv-python" in verifier_df

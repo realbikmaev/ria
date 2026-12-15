@@ -4901,7 +4901,11 @@ def test_neon_runtime_modal_user_wipe_chown_extra_toml_submissions_and_user_laye
     agent_gid0_layer = render_non_root_user_layer("agent:0")
     assert any("test 0 -ne 0" in line for line in agent_gid0_layer)
     staff_layer = render_non_root_user_layer("staff")
-    assert any("useradd -m -N -s /bin/bash staff" in line for line in staff_layer)
+    assert any(
+        'useradd -m -N -s "$ria_sh" staff' in line
+        and 'adduser -D -G staff -s "$ria_sh" staff' in line
+        for line in staff_layer
+    )
     assert any("-ge 1000" in line and "-ne 65534" in line for line in staff_layer)
 
     def fake_low_pw(name: str) -> types.SimpleNamespace:
