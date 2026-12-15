@@ -72,6 +72,7 @@ def cmd_run(
     model: Annotated[str | None, Parameter(name=["--model", "-m"])] = None,
     effort: str | None = None,
     into: Path | None = None,
+    root: Path | None = None,
     qa: bool = False,
     dry_run: bool = False,
     dangerously_allow_unpinned_containers: Annotated[
@@ -87,6 +88,7 @@ def cmd_run(
         model=model,
         effort=effort,
         into=into,
+        root=root,
         qa=qa,
         dry_run=dry_run,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
@@ -109,6 +111,7 @@ def cmd_test(
     env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
     jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
+    root: Path | None = None,
     dangerously_allow_unpinned_containers: Annotated[
         bool, Parameter(negative="")
     ] = False,
@@ -120,6 +123,7 @@ def cmd_test(
         tests=tests,
         env=env,
         into=into,
+        root=root,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
         jobs=jobs,

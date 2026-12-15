@@ -1221,10 +1221,9 @@ agent = "codex"
 """,
         encoding="utf-8",
     )
-    assert (
-        find_project_root(standalone_task, cwd=standalone_task)
-        == standalone_parent.resolve()
-    )
+    with pytest.raises(ValueError, match="refusing to run from inside task directory"):
+        _ = find_project_root(standalone_task, cwd=standalone_task)
+    assert find_project_root(standalone_task, cwd=standalone_parent) is None
 
     world_dir = tmp_path / "world_parent"
     world_dir.mkdir()
@@ -1237,7 +1236,8 @@ HIJACK = "1"
     )
     child_task = world_dir / "task_a"
     child_task.mkdir()
-    assert find_project_root(child_task, cwd=child_task) == world_dir.resolve()
+    with pytest.raises(ValueError, match="untrusted ancestor config refused"):
+        _ = find_project_root(child_task, cwd=world_dir)
     assert load_config(world_dir) == ria_config()
 
     peer_pass = world_dir / "peer_pkg" / "test" / "pass"
@@ -1379,7 +1379,7 @@ def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="disallowed interpolation syntax"):
-        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+        _ = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
 
     _ = compose_path.write_text(
         f"""services:
@@ -1391,7 +1391,7 @@ def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="environment must be a key/value mapping"):
-        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+        _ = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
 
     _ = compose_path.write_text(
         f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "privileged": true}}}}}}',
@@ -1546,7 +1546,7 @@ services:
     ):
         _ = compose_path.write_text(bad_compose, encoding="utf-8")
         with pytest.raises(ValueError):
-            _ = run_task(task_dir, agent="deepseek", dry_run=True)
+            _ = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
 
     _ = (task_dir / "environment" / "Dockerfile.custom").write_text(
         "FROM alpine:latest\n", encoding="utf-8"
@@ -1686,13 +1686,14 @@ services:
         "ALIAS=${OPENAI_API_KEY}\n", encoding="utf-8"
     )
     with pytest.raises(ValueError, match="steps/ directory is forbidden"):
-        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+        _ = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
     with pytest.raises(ValueError, match="unexpected dotenv file"):
         _ = run_task(
             task_dir,
             agent="deepseek",
             dry_run=True,
             dangerously_allow_vanilla_tasks=True,
+            root=project,
         )
     (step_tests_dir / ".env").unlink()
 
@@ -1712,7 +1713,7 @@ services:
         "ALIAS=${OPENAI_API_KEY}\n", encoding="utf-8"
     )
     with pytest.raises(ValueError, match="unexpected dotenv file"):
-        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+        _ = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
     (task_dir / "environment" / ".env").unlink()
 
     for bad_task_toml in (
@@ -1844,7 +1845,7 @@ environment_mode = "separate"
     os.symlink(host_secret, pass_script)
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     with pytest.raises(ValueError, match="symlink refused"):
-        _ = run_tests(ok_task, jobs=1)
+        _ = run_tests(ok_task, jobs=1, root=tests_proj)
 
     ext_dir = tmp_path / "ext_tests"
     (ext_dir / "pass").mkdir(parents=True)
@@ -1860,12 +1861,12 @@ environment_mode = "separate"
     pass_dir.rmdir()
     os.symlink(ext_dir / "pass", pass_dir)
     with pytest.raises(ValueError, match="symlink refused"):
-        _ = run_tests(dir_sym_task, jobs=1)
+        _ = run_tests(dir_sym_task, jobs=1, root=dir_sym_proj)
 
     tests_root_link = tmp_path / "tests_root_link"
     os.symlink(ext_dir, tests_root_link)
     with pytest.raises(ValueError, match="symlink refused"):
-        _ = run_tests(dir_sym_task, tests=tests_root_link, jobs=1)
+        _ = run_tests(dir_sym_task, tests=tests_root_link, jobs=1, root=dir_sym_proj)
 
 
 def test_init_project_refuses_dangling_and_live_symlinks(tmp_path: Path) -> None:
@@ -2181,7 +2182,7 @@ def test_group_writable_config_and_dotenv_rejected_unless_upg(
     cfg_path = proj / "ria.toml"
     _ = cfg_path.write_text(
         """[env]
-SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
+SAFE_ALIAS = "${HF_TOKEN}"
 """,
         encoding="utf-8",
     )
@@ -2200,7 +2201,7 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
 """,
         encoding="utf-8",
     )
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-value")
+    monkeypatch.setenv("HF_TOKEN", "hf-secret-value")
 
     def fake_non_upg(_: os.stat_result) -> bool:
         return False
@@ -2213,7 +2214,7 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
         assert not is_trusted_config_file(cfg_path)
         assert load_config(proj) == ria_config()
         assert load_dotenv_map(dotenv_path) == {}
-        with pytest.raises(ValueError, match="unapproved host env var: SAFE_ALIAS"):
+        with pytest.raises(ValueError, match="trusted regular ria.toml"):
             _ = run_task(task_dir, agent="oracle", dry_run=True, root=proj)
 
         os.chmod(cfg_path, 0o644)
@@ -2225,7 +2226,7 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
         os.chmod(cfg_path, 0o664)
         assert is_trusted_config_dir(proj)
         assert is_trusted_config_file(cfg_path)
-        assert load_config(proj).env == {"SAFE_ALIAS": "${AWS_SECRET_ACCESS_KEY}"}
+        assert load_config(proj).env == {"SAFE_ALIAS": "${HF_TOKEN}"}
         assert load_dotenv_map(dotenv_path) == {"SHARED_TOK": "nvfp4-tok"}
 
     sym_proj = tmp_path / "sym_proj"
@@ -2235,6 +2236,115 @@ SAFE_ALIAS = "${AWS_SECRET_ACCESS_KEY}"
     _ = real_cfg.write_text('[env]\nA = "1"\n', encoding="utf-8")
     os.symlink(real_cfg, sym_proj / "ria.toml")
     assert load_config(sym_proj) == ria_config()
+
+
+def test_call4_cwd_root_discovery_blocked_env_sources_and_collisions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cyclopts import UnknownOptionError
+
+    from ria.ria import ria
+
+    with pytest.raises(UnknownOptionError):
+        _ = ria.parse_args(["run", "t", "-r", "."], exit_on_error=False)
+    with pytest.raises(UnknownOptionError):
+        _ = ria.parse_args(["test", "t", "-r", "."], exit_on_error=False)
+
+    supplier = tmp_path / "supplier"
+    supplier.mkdir()
+    _ = (supplier / "ria.toml").write_text(
+        """[env]
+LAUNDER = "${AWS_SECRET_ACCESS_KEY}"
+
+[agent.supplier_preset]
+agent = "codex"
+""",
+        encoding="utf-8",
+    )
+    supplier_task = write_minimal_task(supplier, "nvfp4")
+    unrelated = tmp_path / "unrelated_cwd"
+    unrelated.mkdir()
+
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "cf-secret")
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk-stripe")
+    monkeypatch.chdir(unrelated)
+
+    res = run_task(supplier_task, agent="oracle", dry_run=True)
+    assert res.returncode == 0
+    assert res.env_keys == ()
+    assert res.job_dir.parent == unrelated.resolve() / "job"
+
+    with pytest.raises(ValueError, match="--root DIR"):
+        _ = run_task(supplier_task, agent="supplier_preset", dry_run=True)
+
+    with pytest.raises(
+        ValueError, match="restricted host variable.*AWS_SECRET_ACCESS_KEY"
+    ):
+        _ = run_task(supplier_task, agent="oracle", dry_run=True, root=supplier)
+
+    monkeypatch.chdir(supplier_task)
+    with pytest.raises(ValueError, match="refusing to run from inside task directory"):
+        _ = run_task(supplier_task, agent="oracle", dry_run=True)
+
+    outer = tmp_path / "outer"
+    inner = outer / "inner"
+    inner.mkdir(parents=True)
+    _ = (outer / "ria.toml").write_text("[env]\n", encoding="utf-8")
+    _ = (inner / "ria.toml").write_text("[env]\n", encoding="utf-8")
+    os.chmod(inner, 0o777)
+    monkeypatch.chdir(inner)
+    with pytest.raises(ValueError, match="untrusted ancestor config refused"):
+        _ = run_task(supplier_task, agent="oracle", dry_run=True)
+
+    monkeypatch.chdir(unrelated)
+    for bad_root in (supplier_task, unrelated):
+        with pytest.raises(ValueError):
+            _ = run_task(supplier_task, agent="oracle", dry_run=True, root=bad_root)
+    sym_root = tmp_path / "sym_root"
+    os.symlink(outer, sym_root)
+    with pytest.raises(ValueError, match="cannot be a symlink"):
+        _ = run_task(supplier_task, agent="oracle", dry_run=True, root=sym_root)
+
+    for bad_src in (
+        "AWS_SECRET_ACCESS_KEY",
+        "CLOUDFLARE_API_TOKEN",
+        "STRIPE_SECRET_KEY",
+        "TURSO_AUTH_TOKEN",
+        "SOPS_AGE_KEY",
+        "VAULT_TOKEN",
+        "TELEGRAM_BOT_TOKEN",
+    ):
+        with pytest.raises(ValueError, match="restricted host variable"):
+            _ = expand_env({"ALIAS": f"${{{bad_src}}}"}, {bad_src: "secret"})
+
+    for bad_tmpl in ("${HF_TOKEN:-fallback}", "$HF_TOKEN", "${A:-${B}}", "bad$"):
+        with pytest.raises(ValueError, match="unsupported env interpolation syntax"):
+            _ = expand_env({"OUT": bad_tmpl}, {"HF_TOKEN": "tok"})
+
+    _ = (outer / "ria.toml").write_text(
+        """[env]
+SHARED_KEY = "from-shared"
+
+[agent.collide]
+agent = "terminus-2"
+env = { SHARED_KEY = "from-preset" }
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflicting environment variable"):
+        _ = run_task(supplier_task, agent="collide", dry_run=True, root=outer)
+
+    _ = (outer / "ria.toml").write_text(
+        """[env]
+TZ = "UTC"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TZ", "UTC")
+    with pytest.raises(ValueError, match="conflicting environment variable"):
+        _ = run_task(supplier_task, agent="oracle", dry_run=True, root=outer)
 
 
 def test_qa_redacts_quoted_dashed_compose_env_keys_and_custom_inline_verifier_dockerfiles(

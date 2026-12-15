@@ -174,7 +174,12 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     )
 
     assert find_project_root(task_dir, cwd=project) == project.resolve()
-    assert find_project_root(task_dir, cwd=task_dir) == project.resolve()
+    with pytest.raises(ValueError, match="refusing to run from inside task directory"):
+        _ = find_project_root(task_dir, cwd=task_dir)
+
+    unrelated_cwd = tmp_path / "unrelated"
+    unrelated_cwd.mkdir()
+    assert find_project_root(task_dir, cwd=unrelated_cwd) is None
 
     filtered = sanitize_dotenv_for_host(
         {
@@ -228,7 +233,7 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
-    res = run_task(task_dir, agent="oracle")
+    res = run_task(task_dir, agent="oracle", root=project)
     assert res.returncode == 0
     assert "LD_PRELOAD" not in seen_env
     assert "PYTHONPATH" not in seen_env
@@ -236,7 +241,7 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     assert "MODAL_TOKEN_SECRET" not in seen_env
     assert "CUSTOM_TOKEN" not in seen_env
 
-    ds_res = run_task(task_dir, agent="deepseek")
+    ds_res = run_task(task_dir, agent="deepseek", root=project)
     assert ds_res.returncode == 0
     assert seen_env.get("OPENAI_API_KEY") == "xpl-secret"
     assert "EXPERIENTIAL_LABS_TOKEN" not in seen_env
@@ -274,7 +279,7 @@ def test_compose_env_interpolation_blocks_unapproved_host_vars(
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="unapproved host env var.*OPENAI_API_KEY"):
-        _ = run_task(task_dir, agent="deepseek", dry_run=True)
+        _ = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
 
     _ = compose_path.write_text(
         """services:
@@ -286,7 +291,7 @@ def test_compose_env_interpolation_blocks_unapproved_host_vars(
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="disallowed interpolation syntax"):
-        _ = run_task(task_dir, agent="oracle", dry_run=True)
+        _ = run_task(task_dir, agent="oracle", dry_run=True, root=project)
 
     _ = compose_path.write_text(
         """services:
@@ -297,7 +302,7 @@ def test_compose_env_interpolation_blocks_unapproved_host_vars(
 """,
         encoding="utf-8",
     )
-    ok_escaped = run_task(task_dir, agent="oracle", dry_run=True)
+    ok_escaped = run_task(task_dir, agent="oracle", dry_run=True, root=project)
     assert ok_escaped.returncode == 0
 
     ria_toml = project / "ria.toml"
@@ -318,7 +323,7 @@ HF_TOKEN = "${HF_TOKEN}"
 """,
         encoding="utf-8",
     )
-    ok_declared = run_task(task_dir, agent="oracle", dry_run=True)
+    ok_declared = run_task(task_dir, agent="oracle", dry_run=True, root=project)
     assert ok_declared.returncode == 0
     assert ok_declared.env_keys == ("HF_TOKEN",)
 
@@ -351,7 +356,7 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
 
-    res = run_task(task_dir, agent="deepseek", dry_run=True)
+    res = run_task(task_dir, agent="deepseek", dry_run=True, root=project)
     assert res.returncode == 0
     assert res.job_dir.parent == project / "job"
     assert res.job_dir.name.startswith("nvfp4-")
@@ -371,6 +376,7 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
         effort="low",
         model="openai/custom-model",
         dry_run=True,
+        root=project,
     )
     assert "--effort" in codex.command
     assert "low" in codex.command
@@ -380,7 +386,7 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     assert "chatgpt.com" in codex.command
 
     monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
-    agy = run_task(task_dir, agent="agy", dry_run=True)
+    agy = run_task(task_dir, agent="agy", dry_run=True, root=project)
     assert agy.returncode == 0
     assert "antigravity-cli" in agy.command
     assert "generativelanguage.googleapis.com" in agy.command
@@ -388,18 +394,18 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     assert "disable_web_search=false" in agy.command
     assert agy.env_keys == ("GEMINI_API_KEY",)
 
-    oracle = run_task(task_dir, agent="oracle", dry_run=True)
+    oracle = run_task(task_dir, agent="oracle", dry_run=True, root=project)
     assert oracle.command[oracle.command.index("-a") + 1] == "oracle"
 
 
 def test_run_task_rejects_unknown_preset_and_missing_task_toml(tmp_path: Path) -> None:
     project = init_project("sdpa", into=tmp_path)
     with pytest.raises(FileNotFoundError, match="task.toml"):
-        _ = run_task(project / "tasks" / "missing", dry_run=True)
+        _ = run_task(project / "tasks" / "missing", dry_run=True, root=project)
 
     task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
     with pytest.raises(ValueError, match="unknown agent preset"):
-        _ = run_task(task_dir, agent="bogus", dry_run=True)
+        _ = run_task(task_dir, agent="bogus", dry_run=True, root=project)
 
 
 def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
@@ -434,7 +440,7 @@ def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
-    suite = run_tests(task_dir)
+    suite = run_tests(task_dir, root=project)
     assert suite.ok
     assert len(suite.cases) == 2
     assert [(c.kind, c.script.name, c.passed, c.reward) for c in suite.cases] == [
@@ -490,7 +496,7 @@ def test_run_tests_runs_cases_concurrently_and_preserves_order(
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
-    suite = run_tests(task_dir, jobs=4)
+    suite = run_tests(task_dir, jobs=4, root=project)
     assert suite.ok
     assert peak_active >= 2
     assert [(c.kind, c.script.name) for c in suite.cases] == [
@@ -501,7 +507,7 @@ def test_run_tests_runs_cases_concurrently_and_preserves_order(
     ]
 
     with pytest.raises(ValueError, match="jobs must be >= 1"):
-        _ = run_tests(task_dir, jobs=0)
+        _ = run_tests(task_dir, jobs=0, root=project)
 
 
 def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
@@ -531,7 +537,7 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
-    suite = run_tests(task_dir, jobs=1)
+    suite = run_tests(task_dir, jobs=1, root=project)
     assert not suite.ok
     assert [case.passed for case in suite.cases] == [False, False]
 
@@ -553,7 +559,7 @@ def test_cli_lifecycle_order_and_dry_run_command(
     project = init_project("sdpa", into=tmp_path)
     task_dir = write_fake_task(project, "nvfp4", with_verifier_context=True)
     with pytest.raises(SystemExit) as run_exc:
-        ria(["run", str(task_dir), "--dry-run"])
+        ria(["run", str(task_dir), "--root", str(project), "--dry-run"])
     assert run_exc.value.code == 0
     out = capsys.readouterr().out
     assert "harbor run" in out
@@ -570,7 +576,7 @@ def test_run_preflight_enforces_baked_agents_and_agy_skip_install(
     full_task = built.written[0]
 
     monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
-    ok_agy = run_task(full_task, agent="agy", dry_run=True)
+    ok_agy = run_task(full_task, agent="agy", dry_run=True, root=project)
     assert ok_agy.returncode == 0
 
     _ = (project / "ria.toml").write_text(
@@ -596,12 +602,15 @@ kwargs = { skip_install = true }
     )
 
     with pytest.raises(ValueError, match="skip_install"):
-        _ = run_task(full_task, agent="agy_no_skip", dry_run=True)
+        _ = run_task(full_task, agent="agy_no_skip", dry_run=True, root=project)
 
     with pytest.raises(ValueError, match="does not match baked version"):
-        _ = run_task(full_task, agent="codex_drift", dry_run=True)
+        _ = run_task(full_task, agent="codex_drift", dry_run=True, root=project)
 
-    assert run_task(full_task, agent="codex_ok", dry_run=True).returncode == 0
+    assert (
+        run_task(full_task, agent="codex_ok", dry_run=True, root=project).returncode
+        == 0
+    )
 
     plain_task_py = tmp_path / "plain_sdpa.py"
     _ = plain_task_py.write_text(
@@ -641,6 +650,8 @@ class plain_sdpa(task):
         str(plain_task_py), into=project / "plain_tasks", lint=False
     )
     plain_dir = plain_built.written[0]
-    assert run_task(plain_dir, agent="oracle", dry_run=True).returncode == 0
+    assert (
+        run_task(plain_dir, agent="oracle", dry_run=True, root=project).returncode == 0
+    )
     with pytest.raises(ValueError, match="is not baked into this task image"):
-        _ = run_task(plain_dir, agent="codex_ok", dry_run=True)
+        _ = run_task(plain_dir, agent="codex_ok", dry_run=True, root=project)

@@ -129,7 +129,11 @@ mkfifo /home/agent/answer.txt
 
 
 def test_docker_ria_test_suite_passes(built_nvfp4_task: Path, tmp_path: Path) -> None:
-    suite = run_tests(built_nvfp4_task, into=tmp_path / "job-suite")
+    suite = run_tests(
+        built_nvfp4_task,
+        root=built_nvfp4_task.parent.parent,
+        into=tmp_path / "job-suite",
+    )
     assert suite.ok
     assert [(case.kind, case.script.name, case.reward) for case in suite.cases] == [
         ("pass", "pass.sh", 1.0),

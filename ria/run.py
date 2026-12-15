@@ -171,6 +171,22 @@ blocked_host_env_prefixes = (
     "LC_",
     "AWS_",
     "SSH_",
+    "AZURE_",
+    "GCP_",
+    "GCLOUD_",
+    "GOOGLE_CLOUD_",
+    "CLOUDFLARE_",
+    "STRIPE_",
+    "TURSO_",
+    "FLY_",
+    "SOPS_",
+    "VAULT_",
+    "OP_",
+    "BW_",
+    "NPM_",
+    "TWILIO_",
+    "SLACK_",
+    "TELEGRAM_",
 )
 blocked_host_env_names = frozenset(
     {
@@ -453,23 +469,45 @@ def read_trusted_config_text(
         os.close(dir_fd)
 
 
-def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path:
-    """Locate repo root containing `ria.toml` from `cwd` or strictly above `task_dir`."""
+def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path | None:
+    """Locate repo root containing `ria.toml` strictly from `cwd` and its ancestors."""
     resolved_task = task_dir.resolve()
     resolved_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
-    for start in (resolved_cwd, resolved_task.parent):
-        base = start if start.is_dir() else start.parent
-        for candidate in (base, *base.parents):
-            if candidate == resolved_task or candidate.is_relative_to(resolved_task):
-                continue
-            if not is_trusted_config_dir(candidate):
-                continue
-            cfg_file = candidate / "ria.toml"
-            if is_trusted_config_file(cfg_file):
-                return candidate
     if resolved_cwd == resolved_task or resolved_cwd.is_relative_to(resolved_task):
-        return resolved_task.parent
-    return resolved_cwd
+        raise ValueError(
+            f"refusing to run from inside task directory {resolved_task}; pass --root outside the task or run from outside the task"
+        )
+    base = resolved_cwd if resolved_cwd.is_dir() else resolved_cwd.parent
+    for candidate in (base, *base.parents):
+        if candidate == resolved_task or candidate.is_relative_to(resolved_task):
+            continue
+        cfg_file = candidate / "ria.toml"
+        try:
+            _ = os.lstat(cfg_file)
+        except FileNotFoundError:
+            continue
+        except OSError as err:
+            raise ValueError(f"unreadable ancestor config: {cfg_file}") from err
+        if not is_trusted_config_dir(candidate) or not is_trusted_config_file(cfg_file):
+            raise ValueError(
+                f"untrusted ancestor config refused: {cfg_file}; fix owner/permissions or pass --root"
+            )
+        return candidate
+    return None
+
+
+def validate_explicit_project_root(root: Path, *, resolved_task: Path) -> Path:
+    if root.is_symlink():
+        raise ValueError(f"--root cannot be a symlink: {root}")
+    resolved_root = root.resolve()
+    if resolved_root == resolved_task or resolved_root.is_relative_to(resolved_task):
+        raise ValueError(f"--root cannot be at or inside task directory: {root}")
+    if not is_trusted_config_dir(resolved_root):
+        raise ValueError(f"untrusted --root directory: {resolved_root}")
+    cfg_file = resolved_root / "ria.toml"
+    if not is_trusted_config_file(cfg_file):
+        raise ValueError(f"--root must contain a trusted regular ria.toml: {cfg_file}")
+    return resolved_root
 
 
 def load_config(root: Path) -> ria_config:
@@ -494,9 +532,18 @@ def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def load_env_lookup(project_root: Path) -> dict[str, str]:
-    dotenv = sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
-    return {**dotenv, **os.environ}
+def load_env_lookup(project_root: Path | None) -> dict[str, str]:
+    dotenv = (
+        sanitize_dotenv_for_host(load_dotenv_map(project_root / ".env"))
+        if project_root is not None
+        else {}
+    )
+    safe_os_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not is_blocked_host_env_key(key)
+    }
+    return {**dotenv, **safe_os_env}
 
 
 def select_harbor_host_env(
@@ -785,23 +832,37 @@ def expand_env_value(key: str, template: str, base_env: Mapping[str, str]) -> st
         raise ValueError(
             f"ria.toml env cannot set restricted host control variable: {key!r}"
         )
+    out: list[str] = []
     missing: list[str] = []
-
-    def replace(match: re.Match[str]) -> str:
-        var_name = match.group(1)
+    idx = 0
+    length = len(template)
+    while idx < length:
+        if template[idx] != "$":
+            out.append(template[idx])
+            idx += 1
+            continue
+        matched = env_var_re.match(template, idx)
+        if matched is None:
+            raise ValueError(
+                f"unsupported env interpolation syntax in ria.toml env[{key!r}]: only plain ${{NAME}} is allowed"
+            )
+        var_name = matched.group(1)
+        if is_blocked_host_env_key(var_name):
+            raise ValueError(
+                f"ria.toml env[{key!r}] cannot reference restricted host variable: {var_name!r}"
+            )
         val = base_env.get(var_name, "")
         if not val:
             missing.append(var_name)
-            return ""
-        return val
-
-    result = env_var_re.sub(replace, template)
+        else:
+            out.append(val)
+        idx = matched.end()
     if missing:
         joined = ", ".join(missing)
         raise ValueError(
             f"unset environment variable(s) referenced in ria.toml env[{key!r}]: {joined}"
         )
-    return result
+    return "".join(out)
 
 
 def expand_env(
@@ -814,14 +875,40 @@ def expand_env(
     }
 
 
-def resolve_preset(name: str, cfg: ria_config) -> agent_preset:
+def merge_disjoint_env_maps(
+    *labeled_maps: tuple[str, Mapping[str, str]],
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for label, env_map in labeled_maps:
+        for key, value in env_map.items():
+            if key in owners:
+                raise ValueError(
+                    f"conflicting environment variable {key!r} defined in both {owners[key]} and {label}"
+                )
+            owners[key] = label
+            merged[key] = value
+    return merged
+
+
+def resolve_preset(
+    name: str,
+    cfg: ria_config,
+    *,
+    searched_cwd: Path | None = None,
+) -> agent_preset:
     if name in builtin_agents:
         return agent_preset(agent=name)
     if name in cfg.agent:
         return cfg.agent[name]
     available = sorted({*builtin_agents, *cfg.agent.keys()})
+    suffix = (
+        f" (no ria.toml found from {searched_cwd}; pass --root DIR)"
+        if searched_cwd is not None
+        else ""
+    )
     raise ValueError(
-        f"unknown agent preset {name!r}; available: {', '.join(available)}"
+        f"unknown agent preset {name!r}; available: {', '.join(available)}{suffix}"
     )
 
 
@@ -889,9 +976,15 @@ def build_harbor_command(
 
     expanded_shared = expand_env(shared_env or {}, lookup_env)
     expanded_preset = expand_env(preset.env, lookup_env)
-    explicit_env = {**expanded_shared, **expanded_preset}
+    explicit_env = merge_disjoint_env_maps(
+        ("[env]", expanded_shared),
+        (f"[agent.{preset.agent}].env", expanded_preset),
+    )
     host_env = select_harbor_host_env(env_backend, os.environ)
-    child_env = {**explicit_env, **host_env}
+    child_env = merge_disjoint_env_maps(
+        ("host_env", host_env),
+        ("ria.toml env", explicit_env),
+    )
     return cmd, child_env, tuple(sorted(explicit_env.keys()))
 
 
@@ -910,13 +1003,15 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
 
 def resolve_task_context(
     task_dir: Path, *, root: Path | None
-) -> tuple[Path, str, Path]:
+) -> tuple[Path, str, Path | None, Path]:
     resolved_task = task_dir.resolve()
     task_id = read_task_id(resolved_task)
-    project_root = (
-        root.resolve() if root is not None else find_project_root(resolved_task)
-    )
-    return resolved_task, task_id, project_root
+    if root is not None:
+        config_root = validate_explicit_project_root(root, resolved_task=resolved_task)
+        return resolved_task, task_id, config_root, config_root
+    config_root = find_project_root(resolved_task)
+    job_base = config_root if config_root is not None else Path.cwd().resolve()
+    return resolved_task, task_id, config_root, job_base
 
 
 def resolve_job_dir(
@@ -1070,12 +1165,15 @@ def run_task(
             "--qa cannot be combined with --dangerously-allow-vanilla-tasks"
         )
     _ = validate_backend_identifier(env)
-    resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
-    cfg = load_config(project_root)
-    preset = resolve_preset(agent, cfg)
-    lookup_env = load_env_lookup(project_root)
-    allowed_compose_vars = frozenset(cfg.env.keys())
-    job_dir = resolve_job_dir(project_root, task_id, tag="qa" if qa else "", into=into)
+    resolved_task, task_id, config_root, job_base = resolve_task_context(
+        task_dir, root=root
+    )
+    cfg = load_config(config_root) if config_root is not None else ria_config()
+    preset = resolve_preset(
+        agent, cfg, searched_cwd=job_base if config_root is None else None
+    )
+    lookup_env = load_env_lookup(config_root)
+    job_dir = resolve_job_dir(job_base, task_id, tag="qa" if qa else "", into=into)
 
     if dry_run:
         with ExitStack() as stack:
@@ -1090,6 +1188,7 @@ def run_task(
                 lookup_env=lookup_env,
                 shared_env=cfg.env,
             )
+            allowed_compose_vars = frozenset(cfg.env.keys())
             validate_task_before_harbor(
                 staged_check,
                 child_env=child_env,
@@ -1116,6 +1215,7 @@ def run_task(
             lookup_env=lookup_env,
             shared_env=cfg.env,
         )
+        allowed_compose_vars = frozenset(cfg.env.keys())
         validate_task_before_harbor(
             target,
             child_env=child_env,
@@ -1420,18 +1520,23 @@ def run_tests(
         raise ValueError(f"jobs must be >= 1, got {jobs}")
     _ = validate_backend_identifier(env)
 
-    resolved_task, task_id, project_root = resolve_task_context(task_dir, root=root)
-    cfg = load_config(project_root)
-    lookup_env = load_env_lookup(project_root)
-    allowed_compose_vars = frozenset(cfg.env.keys())
+    resolved_task, task_id, config_root, job_base = resolve_task_context(
+        task_dir, root=root
+    )
+    cfg = load_config(config_root) if config_root is not None else ria_config()
+    lookup_env = load_env_lookup(config_root)
     expanded_shared = expand_env(cfg.env, lookup_env)
-    child_env = {**expanded_shared, **select_harbor_host_env(env, os.environ)}
+    allowed_compose_vars = frozenset(expanded_shared.keys())
+    child_env = merge_disjoint_env_maps(
+        ("host_env", select_harbor_host_env(env, os.environ)),
+        ("[env]", expanded_shared),
+    )
 
-    tests_dir = tests if tests is not None else discover_tests_dir(project_root)
+    tests_dir = tests if tests is not None else discover_tests_dir(job_base)
     scripts = collect_test_scripts(tests_dir)
     require_harbor_cli()
 
-    suite_job_dir = resolve_job_dir(project_root, task_id, tag="test", into=into)
+    suite_job_dir = resolve_job_dir(job_base, task_id, tag="test", into=into)
     cases = execute_test_cases(
         scripts,
         resolved_task=resolved_task,

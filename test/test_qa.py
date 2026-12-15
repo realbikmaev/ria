@@ -250,7 +250,9 @@ def test_run_task_qa_dry_run_uses_qa_job_prefix(tmp_path: Path) -> None:
     built = build_tasks(
         str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
     )
-    res = run_task(built.written[0], agent="oracle", qa=True, dry_run=True)
+    res = run_task(
+        built.written[0], agent="oracle", qa=True, dry_run=True, root=project
+    )
     assert res.returncode == 0
     assert res.job_dir.parent == project / "job"
     assert res.job_dir.name.startswith("nvfp4-qa-")
