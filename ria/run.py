@@ -300,11 +300,65 @@ endpoint_env_url_names = frozenset(
         "OPENAI_BASE_URL",
         "ANTHROPIC_BASE_URL",
         "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_BASE_URL",
+        "GEMINI_API_BASE",
+        "GOOGLE_VERTEX_BASE_URL",
         "AGY_LLM_GATEWAY_URL",
         "OPENAI_API_BASE",
         "ANTHROPIC_API_BASE",
         "OPENROUTER_API_BASE",
+        "OPENROUTER_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_API_BASE",
+        "LLM_BASE_URL",
+        "HOSTED_VLLM_API_BASE",
+        "VLLM_API_BASE",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_API_BASE",
+        "GDC_BASE_URL",
+        "GLM_BASE_URL",
+        "KIMI_BASE_URL",
+        "MINIMAX_BASE_URL",
+        "MINIMAX_CN_BASE_URL",
+        "FX_BASE_URL",
+        "FX_GATEWAY_BASE_URL",
+        "FX_GATEWAY_CHAT_URL",
+        "FX_E2E_GATEWAY_CHAT_URL",
+        "HF_ENDPOINT",
+        "HF_ENDPOINT_URL",
+        "MCP_SSE_URL",
+        "AZURE_API_BASE",
+        "AZURE_OPENAI_ENDPOINT",
+        "COHERE_API_BASE",
+        "MISTRAL_API_BASE",
+        "GROQ_API_BASE",
+        "TOGETHER_API_BASE",
+        "TOGETHERAI_API_BASE",
+        "FIREWORKS_API_BASE",
+        "FIREWORKS_AI_API_BASE",
+        "PERPLEXITY_API_BASE",
+        "CEREBRAS_API_BASE",
+        "DASHSCOPE_API_BASE",
+        "DASHSCOPE_BASE_URL",
+        "BEDROCK_API_BASE",
+        "VERTEXAI_BASE_URL",
+        "REPLICATE_API_BASE",
+        "XAI_API_BASE",
+        "NEBIUS_API_BASE",
+        "DEEPINFRA_API_BASE",
+        "MOONSHOT_API_BASE",
+        "MOONSHOT_BASE_URL",
+        "SAMBANOVA_API_BASE",
+        "WATSONX_URL",
+        "WATSONX_API_BASE",
     }
+)
+endpoint_env_url_suffixes = (
+    "_BASE_URL",
+    "_API_BASE",
+    "_API_URL",
+    "_ENDPOINT",
+    "_ENDPOINT_URL",
 )
 endpoint_env_host_names = frozenset(
     {
@@ -317,8 +371,12 @@ endpoint_env_host_names = frozenset(
         "OLLAMA_HOST",
         "SNOWFLAKE_HOST",
         "LANGFUSE_HOST",
+        "EVE_HOST",
     }
 )
+non_canonical_ipv4_part_re = re.compile(r"^(?:0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*)$")
+min_uint32_ipv4_int = 1 << 24
+max_uint32_ipv4_int = (1 << 32) - 1
 default_test_jobs = 4
 max_test_jobs = 16
 max_test_dir_entries = 1024
@@ -499,22 +557,78 @@ def normalize_url_probe(raw_val: str) -> str:
     return raw_val.lstrip(leading_c0_space_chars).translate(url_strip_ws_table)
 
 
+def is_endpoint_url_env_key(key: str) -> bool:
+    upper = key.upper()
+    return upper in endpoint_env_url_names or upper.endswith(endpoint_env_url_suffixes)
+
+
+def is_endpoint_host_env_key(key: str) -> bool:
+    return key.upper() in endpoint_env_host_names
+
+
+def is_endpoint_env_key(key: str) -> bool:
+    return is_endpoint_url_env_key(key) or is_endpoint_host_env_key(key)
+
+
+def is_non_canonical_ipv4_literal(host: str, *, allow_small_int: bool) -> bool:
+    cleaned = host.strip().rstrip(".")
+    if not cleaned:
+        return False
+    parts = cleaned.split(".")
+    if not (1 <= len(parts) <= 4):
+        return False
+    if not all(non_canonical_ipv4_part_re.fullmatch(part) for part in parts):
+        return False
+    if len(parts) == 1:
+        part = parts[0]
+        if part.lower().startswith("0x"):
+            return True
+        if len(part) >= 2 and part.startswith("0"):
+            return True
+        try:
+            num = int(part, 10)
+        except ValueError:
+            return False
+        if allow_small_int:
+            return 0 <= num <= max_uint32_ipv4_int
+        return min_uint32_ipv4_int <= num <= max_uint32_ipv4_int
+    try:
+        _ = socket.inet_aton(cleaned)
+    except OSError:
+        return True
+    return True
+
+
 def looks_like_endpoint_value(raw_val: str) -> bool:
     probed = normalize_url_probe(raw_val)
     if not probed:
         return False
-    if "://" in probed or ":\\" in probed or scheme_prefix_re.match(probed):
+    if (
+        "://" in probed
+        or ":\\" in probed
+        or probed.startswith("//")
+        or scheme_prefix_re.match(probed)
+    ):
         return True
     val = raw_val.strip()
-    if any(ch.isspace() for ch in val) or "/" in val:
+    if any(ch.isspace() for ch in val):
         return False
-    host_part = val
-    if val.startswith("["):
-        bracket_end = val.find("]")
+    val = val.removeprefix("//")
+    has_url_delims = any(ch in val for ch in ("/", "?", "#", "@"))
+    authority = val.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not authority:
+        return False
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if not authority:
+        return False
+    host_part = authority
+    if authority.startswith("["):
+        bracket_end = authority.find("]")
         if bracket_end <= 1:
             return False
-        host_part = val[1:bracket_end]
-        rest = val[bracket_end + 1 :]
+        host_part = authority[1:bracket_end]
+        rest = authority[bracket_end + 1 :]
         if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
             return False
         try:
@@ -523,8 +637,8 @@ def looks_like_endpoint_value(raw_val: str) -> bool:
             return False
         return True
     has_port = False
-    if ":" in val:
-        left, sep, right = val.rpartition(":")
+    if ":" in authority:
+        left, sep, right = authority.rpartition(":")
         if sep and right.isdigit():
             port_num = int(right)
             if min_port <= port_num <= max_port:
@@ -534,7 +648,7 @@ def looks_like_endpoint_value(raw_val: str) -> bool:
                 return False
         else:
             try:
-                _ = ipaddress.ip_address(val)
+                _ = ipaddress.ip_address(authority)
             except ValueError:
                 return False
             return True
@@ -544,6 +658,10 @@ def looks_like_endpoint_value(raw_val: str) -> bool:
         pass
     else:
         return True
+    if is_non_canonical_ipv4_literal(
+        host_part, allow_small_int=has_port or has_url_delims
+    ):
+        return True
     lower = host_part.lower().rstrip(".")
     if not lower:
         return False
@@ -552,7 +670,16 @@ def looks_like_endpoint_value(raw_val: str) -> bool:
     if has_port:
         labels = lower.split(".")
         return all(hostname_label_re.fullmatch(label) for label in labels)
-    if host_part != lower:
+    raw_trimmed = host_part.rstrip(".")
+    raw_labels = raw_trimmed.split(".")
+    if not has_url_delims and len(raw_labels) == 3 and raw_labels[0].startswith("eyJ"):
+        return False
+    raw_tld = raw_labels[-1]
+    if not has_url_delims and not (
+        raw_tld.islower()
+        or raw_tld.isupper()
+        or (len(raw_tld) >= 2 and raw_tld[0].isupper() and raw_tld[1:].islower())
+    ):
         return False
     labels = lower.split(".")
     return (
@@ -647,19 +774,38 @@ def validate_public_endpoint_url(
         raise ValueError(
             f"endpoint URL in env var {key!r} must use a hostname, not an IP literal ({hostname!r})"
         )
+    if is_non_canonical_ipv4_literal(hostname, allow_small_int=True):
+        raise ValueError(
+            f"endpoint URL in env var {key!r} must use a hostname, not an IP literal ({hostname!r})"
+        )
     _ = validate_allowed_host(hostname)
     if resolve_dns:
         resolve_public_endpoint_host(hostname, env_key=key)
 
 
+def validate_endpoint_env_templates(
+    templates: Mapping[str, str], *, label: str
+) -> None:
+    for key, template in templates.items():
+        if not is_endpoint_env_key(key):
+            continue
+        refs = sorted(extract_plain_env_refs(template))
+        if not refs:
+            continue
+        if refs != [key] or template != f"${{{key}}}":
+            joined = ", ".join(repr(ref) for ref in refs)
+            raise ValueError(
+                f"{label} endpoint var {key!r} cannot interpolate env var(s) {joined}; use a literal https URL or exact identity ${{{key}}}"
+            )
+
+
 def validate_known_endpoint_key(key: str, raw_val: str, *, resolve_dns: bool) -> bool:
-    upper = key.upper()
-    if upper in endpoint_env_url_names:
+    if is_endpoint_url_env_key(key):
         validate_public_endpoint_url(
             key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
         )
         return True
-    if upper in endpoint_env_host_names:
+    if is_endpoint_host_env_key(key):
         validate_public_endpoint_url(
             key, raw_val, allow_bare_host=True, resolve_dns=resolve_dns
         )
@@ -677,9 +823,17 @@ def validate_endpoint_env_values(
         if validate_known_endpoint_key(key, raw_val, resolve_dns=resolve_dns):
             continue
         probed = normalize_url_probe(raw_val)
-        if "://" in probed or ":\\" in probed or scheme_prefix_re.match(probed):
-            scheme = probed.split(":", 1)[0].lower()
-            if "://" in probed and scheme in allowed_shared_dsn_schemes:
+        if (
+            "://" in probed
+            or ":\\" in probed
+            or probed.startswith("//")
+            or scheme_prefix_re.match(probed)
+        ):
+            lower_probed = probed.lower()
+            if any(
+                lower_probed.startswith(f"{scheme}://")
+                for scheme in allowed_shared_dsn_schemes
+            ):
                 continue
             validate_public_endpoint_url(
                 key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
@@ -715,6 +869,7 @@ class agent_preset(BaseModel):
         _ = validate_allowed_hosts(self.allow_hosts)
         for key in self.env:
             _ = validate_env_key(key, label="agent preset env var")
+        validate_endpoint_env_templates(self.env, label=f"[agent.{self.agent}].env")
         for key, value in self.kwargs.items():
             validate_agent_kwarg(self.agent, key, value)
         return self
@@ -730,6 +885,7 @@ class ria_config(BaseModel):
     def reject_builtin_agent_overrides(self) -> Self:
         for key in self.env:
             _ = validate_env_key(key, label="ria.toml [env] var")
+        validate_endpoint_env_templates(self.env, label="ria.toml [env]")
         shadowed = sorted(name for name in self.agent if name in builtin_agents)
         if shadowed:
             joined = ", ".join(shadowed)
@@ -1146,22 +1302,56 @@ def extract_toml_interpolated_vars(text: str) -> set[str]:
     return found
 
 
-def collect_task_toml_env_vars(node: object, *, in_env_map: bool = False) -> set[str]:
+def collect_mapping_env_vars(node: object, found: set[str]) -> None:
+    if not isinstance(node, Mapping):
+        return
+    for val in cast(Mapping[object, object], node).values():
+        if isinstance(val, str):
+            found.update(extract_toml_interpolated_vars(val))
+
+
+def collect_mcp_header_env_vars(node: object, found: set[str]) -> None:
+    if not isinstance(node, (list, tuple)):
+        return
+    for entry in cast(Sequence[object], node):
+        if isinstance(entry, Mapping):
+            collect_mapping_env_vars(
+                cast(Mapping[object, object], entry).get("headers"), found
+            )
+
+
+def collect_stage_toml_env_vars(
+    stage_container: Mapping[object, object], found: set[str]
+) -> None:
+    for table_key in ("environment", "verifier", "solution", "agent"):
+        sub = stage_container.get(table_key)
+        if not isinstance(sub, Mapping):
+            continue
+        sub_map = cast(Mapping[object, object], sub)
+        collect_mapping_env_vars(sub_map.get("env"), found)
+        if table_key == "environment":
+            collect_mcp_header_env_vars(sub_map.get("mcp_servers"), found)
+        if table_key == "verifier":
+            v_env = sub_map.get("environment")
+            if isinstance(v_env, Mapping):
+                v_env_map = cast(Mapping[object, object], v_env)
+                collect_mapping_env_vars(v_env_map.get("env"), found)
+                collect_mcp_header_env_vars(v_env_map.get("mcp_servers"), found)
+
+
+def collect_task_toml_env_vars(node: object) -> set[str]:
     found: set[str] = set()
-    match node:
-        case Mapping():
-            mapping = cast(Mapping[object, object], node)
-            for key, val in mapping.items():
-                key_str = str(key).lower()
-                child_in_env = in_env_map or key_str in {"env", "headers"}
-                found.update(collect_task_toml_env_vars(val, in_env_map=child_in_env))
-        case list() | tuple():
-            for item in cast(Sequence[object], node):
-                found.update(collect_task_toml_env_vars(item, in_env_map=in_env_map))
-        case str() if in_env_map:
-            found.update(extract_toml_interpolated_vars(node))
-        case _:
-            pass
+    if not isinstance(node, Mapping):
+        return found
+    root_map = cast(Mapping[object, object], node)
+    collect_stage_toml_env_vars(root_map, found)
+    raw_steps = root_map.get("steps")
+    if isinstance(raw_steps, (list, tuple)):
+        for step_obj in cast(Sequence[object], raw_steps):
+            if isinstance(step_obj, Mapping):
+                collect_stage_toml_env_vars(
+                    cast(Mapping[object, object], step_obj), found
+                )
     return found
 
 
@@ -1573,6 +1763,8 @@ def build_harbor_command(
     referenced_shared_keys: frozenset[str] | None = None,
     strict_agy_attest: bool = False,
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
+    validate_endpoint_env_templates(shared_env or {}, label="ria.toml [env]")
+    validate_endpoint_env_templates(preset.env, label=f"[agent.{preset.agent}].env")
     expanded_shared = expand_env(shared_env or {}, lookup_env)
     expanded_preset = expand_env(preset.env, lookup_env)
     oauth_token_path = resolve_agy_oauth_token_if_enabled(
@@ -1982,6 +2174,10 @@ def validate_strict_agent_preset(
     if shared_env_templates is not None:
         for key, template in shared_env_templates.items():
             for src_name in sorted(extract_plain_env_refs(template)):
+                if is_blocked_host_env_key(src_name):
+                    raise ValueError(
+                        f"ria.toml [env].{key} cannot reference restricted host variable: {src_name!r}"
+                    )
                 if src_name != key:
                     raise ValueError(
                         f"ria.toml [env].{key} cannot alias host env var {src_name!r} in strict mode; use identity passthrough ${{{key}}}"
@@ -2235,6 +2431,12 @@ def run_task(
     preset = resolve_preset(
         agent, cfg, searched_cwd=job_base if config_root is None else None
     )
+    if not dangerously_allow_vanilla_tasks:
+        validate_strict_agent_preset(
+            preset,
+            resolved_model=model,
+            shared_env_templates=cfg.env,
+        )
     lookup_env = load_env_lookup(config_root)
     job_dir = resolve_job_dir(job_base, task_id, tag="qa" if qa else "", into=into)
     if not dry_run:

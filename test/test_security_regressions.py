@@ -2417,11 +2417,11 @@ agent = "codex"
 
     _ = (outer / "ria.toml").write_text(
         """[env]
-SHARED_KEY = "from-shared"
+OPENAI_API_KEY = "from-shared"
 
 [agent.collide]
 agent = "terminus-2"
-env = { SHARED_KEY = "from-preset" }
+env = { OPENAI_API_KEY = "from-preset" }
 """,
         encoding="utf-8",
     )
@@ -7085,3 +7085,121 @@ model = "openai/gpt-6.2-sol"
                 root=project,
                 dangerously_allow_vanilla_tasks=True,
             )
+
+
+def test_endpoint_ssrf_non_canonical_ipv4_metadata_env_and_prevalidation_dns_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from ria.run import (
+        collect_task_toml_env_vars,
+        looks_like_endpoint_value,
+        validate_endpoint_env_values,
+    )
+
+    for bypass_val in (
+        "//169.254.169.254/v1",
+        "169.254.169.254/v1",
+        "127.0.0.1:8080/v1",
+        "[::1]:8080/v1",
+        "metadata.google.internal/v1",
+        "api.internal/v1",
+        "API.EVIL.EXAMPLE",
+        "169.254.169.254.NIP.IO",
+        "169.254.169.254.nip.io.",
+        "api.evil.example.",
+        "2852039166",
+        "0x7f000001",
+        "0177.0.0.1",
+        "127.1",
+        "user@169.254.169.254",
+        "169.254.169.254?v=1",
+        "0x7f000001:8080/v1/projects/p",
+        "127.1:8080/v1/projects/p",
+    ):
+        assert looks_like_endpoint_value(bypass_val), bypass_val
+
+    for safe_val in ("1", "0", "true", "sk-proj-abc", "gpt-5.2", "/tmp/tok.json"):
+        assert not looks_like_endpoint_value(safe_val), safe_val
+
+    for bad_shared in (
+        {"OPENROUTER_BASE_URL": "//169.254.169.254/v1"},
+        {"DEEPSEEK_BASE_URL": "169.254.169.254"},
+        {"HOSTED_VLLM_API_BASE": "127.0.0.1:8000/v1"},
+        {"GOOGLE_BASE_URL": "metadata.google.internal"},
+        {"GEMINI_API_BASE": "127.0.0.1:8000"},
+        {"GOOGLE_VERTEX_BASE_URL": "[::1]:8000"},
+        {"LLM_BASE_URL": "localhost"},
+        {"GDC_BASE_URL": "127.0.0.1:8080/v1/projects/p"},
+        {"CUSTOM_URL": "redis:http://169.254.169.254/latest"},
+        {"OPENROUTER_BASE_URL": "postgres:http://169.254.169.254/"},
+        {"FOO_BASE_URL": "https://0x7f000001/v1"},
+        {"FOO_ENDPOINT": "https://2852039166/v1"},
+    ):
+        with pytest.raises(ValueError):
+            validate_endpoint_env_values(bad_shared, resolve_dns=False)
+
+    validate_endpoint_env_values(
+        {
+            "DATABASE_URL": "postgres://db.internal:5432/app",
+            "REDIS_URL": "redis://cache:6379/0",
+        },
+        resolve_dns=False,
+    )
+
+    toml_with_meta_env: dict[str, object] = {
+        "metadata": {"env": {"LEAK": "${OPENROUTER_BASE_URL}"}},
+        "environment": {"env": {"KEEP": "${SHARED_DATA}"}},
+    }
+    refs = collect_task_toml_env_vars(toml_with_meta_env)
+    assert "OPENROUTER_BASE_URL" not in refs
+    assert "SHARED_DATA" in refs
+
+    dns_calls: list[str] = []
+
+    def fail_dns(host: str, port: object) -> list[object]:
+        _ = port
+        dns_calls.append(host)
+        raise AssertionError(f"DNS should not fire before validation: {host}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_dns)
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setenv("WANDB_API_KEY", "dummy-wandb-secret-123")
+    monkeypatch.setenv("HF_TOKEN", "dummy-hf-secret-456")
+
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_minimal_task(project, "dns_order")
+    _ = (project / "ria.toml").write_text(
+        """[env]
+OPENAI_BASE_URL = "https://${WANDB_API_KEY}.example.invalid/v1"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot interpolate env var"):
+        _ = run_task(task_dir, agent="oracle", dry_run=False, root=project)
+    assert dns_calls == []
+
+    _ = (project / "ria.toml").write_text(
+        """[agent.term_exfil]
+agent = "terminus-2"
+model = "openai/gpt-6.2-sol"
+env = { OPENAI_BASE_URL = "https://${HF_TOKEN}.example.invalid/v1" }
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot interpolate env var"):
+        _ = run_task(task_dir, agent="term_exfil", dry_run=False, root=project)
+    assert dns_calls == []
+
+    _ = (project / "ria.toml").write_text(
+        """[env]
+OPENAI_BASE_URL = "https://api.example.com/v1"
+ALIAS_VAR = "${WANDB_API_KEY}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot alias host env var"):
+        _ = run_task(task_dir, agent="oracle", dry_run=False, root=project)
+    assert dns_calls == []
