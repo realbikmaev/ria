@@ -45,6 +45,7 @@ from ria.fs import (
     task_id_from_toml,
     tree_limits,
     validate_task_id,
+    write_regular_text_pinned,
 )
 from ria.harbor import default_agent_workdir, validate_stage_workdir
 from ria.toml import dump_toml, dump_yaml
@@ -74,7 +75,6 @@ dockerfile_env_or_arg_re = re.compile(
 )
 dockerfile_legacy_env_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t\x0b\x0c\r]+(.+)$")
 redacted_placeholder = "<redacted>"
-safe_overwrite_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 
 
 @dataclass(slots=True)
@@ -485,22 +485,6 @@ def is_dotenv_copy_line(line: str) -> bool:
         if any(is_env_secret_filename(part) for part in PurePosixPath(tok).parts):
             return True
     return False
-
-
-def write_regular_text_pinned(
-    parent_fd: int, leaf: str, text: str, *, label: str
-) -> None:
-    fd = os.open(leaf, safe_overwrite_flags, dir_fd=parent_fd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"special file refused while sanitizing QA file: {label}")
-        with os.fdopen(fd, "w", encoding="utf-8") as writer:
-            fd = -1
-            _ = writer.write(text)
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def redact_command_secret_args(
@@ -924,7 +908,9 @@ def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str
                             ria_fd,
                             name,
                             json.dumps(parsed_map, indent=2, ensure_ascii=False) + "\n",
+                            overwrite=True,
                             label=rel_label,
+                            context="QA mirror",
                         )
             finally:
                 os.close(ria_fd)
@@ -948,7 +934,12 @@ def redact_mirror_task_toml_secrets(snapshot_dir: Path) -> list[tuple[str, str]]
         redacted: list[tuple[str, str]] = []
         _ = redact_toml_secret_node(data, "", redacted)
         write_regular_text_pinned(
-            snap_fd, "task.toml", dump_toml(data), label=str(snapshot_dir / "task.toml")
+            snap_fd,
+            "task.toml",
+            dump_toml(data),
+            overwrite=True,
+            label=str(snapshot_dir / "task.toml"),
+            context="QA mirror",
         )
         return redacted
     finally:
@@ -1582,7 +1573,14 @@ def redact_mirror_compose_secrets(
                     if try_extract_json_compose_body(text) is not None
                     else dump_yaml(parsed, preserve_null=True)
                 )
-                write_regular_text_pinned(stage_fd, filename, rendered, label=rel_label)
+                write_regular_text_pinned(
+                    stage_fd,
+                    filename,
+                    rendered,
+                    overwrite=True,
+                    label=rel_label,
+                    context="QA mirror",
+                )
         finally:
             os.close(stage_fd)
     return redacted, custom_dockerfiles
@@ -1705,7 +1703,12 @@ def sanitize_mirror_dockerfiles(
                 )
                 if changed:
                     write_regular_text_pinned(
-                        parent_fd, parts[-1], updated, label=rel_label
+                        parent_fd,
+                        parts[-1],
+                        updated,
+                        overwrite=True,
+                        label=rel_label,
+                        context="QA mirror",
                     )
         finally:
             os.close(stage_fd)

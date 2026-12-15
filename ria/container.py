@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -503,23 +504,20 @@ def parse_dockerfile(text: str) -> parsed_dockerfile:
     )
 
 
-def logical_dockerfile_lines(
-    text: str, *, escape_char: str = "\\", start_idx: int = 0
-) -> list[str]:
-    if escape_char == "\\" and start_idx == 0:
-        return [
-            entry.logical_line
-            for entry in parse_dockerfile(text).entries
-            if entry.kind == "instruction"
-        ]
-    raw_lines = split_dockerfile_lines_strict(text)
-    sliced = "\n".join(raw_lines[start_idx:])
-    prefix = f"# escape={escape_char}\n" if escape_char in {"\\", "`"} else ""
-    return [
-        entry.logical_line
-        for entry in parse_dockerfile(prefix + sliced).entries
-        if entry.kind == "instruction"
-    ]
+def ensure_refs_pinned(
+    unpinned: Sequence[str],
+    *,
+    label: str,
+    dangerously_allow_unpinned_containers: bool = False,
+) -> None:
+    if not unpinned:
+        return
+    refs = ", ".join(repr(ref) for ref in unpinned)
+    msg = f"{label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+    if dangerously_allow_unpinned_containers:
+        print(f"WARNING: {msg}", file=sys.stderr)
+        return
+    raise ValueError(f"{msg} or pass --dangerously-allow-unpinned-containers")
 
 
 def unquote_flag_value(raw: str) -> str:

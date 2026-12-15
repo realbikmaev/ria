@@ -129,20 +129,6 @@ def merge_gitignore_at(root_fd: int, *, label: str) -> None:
     )
 
 
-def merge_gitignore(path: Path) -> None:
-    parent_fd, canonical_parent = open_dir_no_symlinks(
-        path.parent,
-        context="gitignore",
-        allow_create=True,
-        require_trusted_ancestors=True,
-        require_trusted_target=True,
-    )
-    try:
-        merge_gitignore_at(parent_fd, label=str(canonical_parent / path.name))
-    finally:
-        os.close(parent_fd)
-
-
 def render_pyproject(slug: str) -> str:
     return f"""[project]
 name = "{slug}"

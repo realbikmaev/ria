@@ -12,7 +12,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -30,6 +29,7 @@ from ria.agent import (
 from ria.container import (
     container,
     dockerfile_unpinned_refs_text,
+    ensure_refs_pinned,
     image,
     parse_dockerfile,
     sidecar,
@@ -39,7 +39,6 @@ from ria.fs import (
     copy_regular_file,
     exec_mode,
     file_mode,
-    has_unsafe_write_mode,
     is_env_secret_filename,
     is_root_owned_sticky_dir,
     is_trusted_dir_stat,
@@ -186,43 +185,6 @@ def deep_merge(
         else:
             merged[key] = value
     return merged
-
-
-def is_safe_package_dir(directory: Path, *, expected_uid: int | None = None) -> bool:
-    if directory == directory.parent or directory.is_symlink():
-        return False
-    init_file = directory / "__init__.py"
-    try:
-        dir_st = os.lstat(directory)
-        init_st = os.lstat(init_file)
-    except OSError:
-        return False
-    if not stat.S_ISDIR(dir_st.st_mode) or not stat.S_ISREG(init_st.st_mode):
-        return False
-    if has_unsafe_write_mode(dir_st) or has_unsafe_write_mode(init_st):
-        return False
-    if dir_st.st_uid != init_st.st_uid:
-        return False
-    euid = os.geteuid()
-    if euid != 0:
-        return dir_st.st_uid == euid
-    if expected_uid is not None:
-        return dir_st.st_uid == expected_uid
-    return dir_st.st_uid == 0
-
-
-def package_root_for(file_path: Path) -> Path | None:
-    try:
-        file_st = os.lstat(file_path)
-    except OSError:
-        return None
-    expected_uid = file_st.st_uid if os.geteuid() == 0 else os.geteuid()
-    if not is_safe_package_dir(file_path.parent, expected_uid=expected_uid):
-        return None
-    pkg = file_path.parent
-    while is_safe_package_dir(pkg.parent, expected_uid=expected_uid):
-        pkg = pkg.parent
-    return pkg
 
 
 def read_verified_python_file(
@@ -904,15 +866,11 @@ def ensure_dockerfile_text_pinned(
     label: str,
     dangerously_allow_unpinned_containers: bool = False,
 ) -> None:
-    unpinned = dockerfile_unpinned_refs_text(text)
-    if not unpinned:
-        return
-    refs = ", ".join(repr(ref) for ref in unpinned)
-    msg = f"{label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
-    if dangerously_allow_unpinned_containers:
-        warnings.warn(msg, stacklevel=4)
-        return
-    raise ValueError(f"{msg} or pass --dangerously-allow-unpinned-containers")
+    ensure_refs_pinned(
+        dockerfile_unpinned_refs_text(text),
+        label=label,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+    )
 
 
 def ensure_image_pinned(
@@ -922,30 +880,20 @@ def ensure_image_pinned(
     dangerously_allow_unpinned_containers: bool = False,
 ) -> None:
     if img.base is not None:
-        unpinned = img.unpinned_refs()
-        if not unpinned:
-            return
-        if unpinned == (img.base,):
-            msg = f"{label} {img.base!r} is unpinned; pin an @sha256:<digest>"
-        else:
-            refs = ", ".join(repr(ref) for ref in unpinned)
-            msg = f"{label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
-        if dangerously_allow_unpinned_containers:
-            warnings.warn(msg, stacklevel=4)
-            return
-        raise ValueError(f"{msg} or pass --dangerously-allow-unpinned-containers")
+        ensure_refs_pinned(
+            img.unpinned_refs(),
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
+        return
 
     assert img.dockerfile is not None
     raw_text = read_raw_dockerfile_checked(img.dockerfile)
-    unpinned = dockerfile_unpinned_refs_text(raw_text)
-    if not unpinned:
-        return
-    refs = ", ".join(repr(ref) for ref in unpinned)
-    msg = f"{label} {img.dockerfile} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
-    if dangerously_allow_unpinned_containers:
-        warnings.warn(msg, stacklevel=4)
-        return
-    raise ValueError(f"{msg} or pass --dangerously-allow-unpinned-containers")
+    ensure_dockerfile_text_pinned(
+        raw_text,
+        label=f"{label} {img.dockerfile}",
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+    )
 
 
 def render_venv_sync_run(

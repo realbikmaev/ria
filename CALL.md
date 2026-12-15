@@ -37,7 +37,7 @@
     - `env` keys pass `validate_env_key`; `command` items are non-empty strings without NUL or control characters.
     - `artifacts`: clean absolute POSIX paths strictly under `/sidecar/<name>/` (no `..`, `//`, whitespace, or `$`); reject any overlap with workdirs, main submissions, or other artifact targets. Verifier-only sidecars with non-empty `artifacts` (when not identical to `agent.sidecars.get(name)`) raise `ValueError`; codegen emits sidecar `[[artifacts]]` from `agent.sidecars` only.
 - **Codegen and Compose rules (`ria/codegen.py`, `ria/run.py`).**
-  - Emit **neither `ports:` nor `expose:`** in generated Compose files. Add **both `"ports"` and `"expose"`** to `blocked_compose_keys` in `ria/run.py` (removing `validate_compose_ports`, enforced in both strict and vanilla mode). On Harbor Docker, `main` reaches sidecars at `127.0.0.1:<port>`.
+  - Emit **neither `ports:` nor `expose:`** in generated Compose files. Add **both `"ports"` and `"expose"`** to `blocked_compose_keys` in `ria/run.py` *(superseded by Call 5 closed positive Compose allowlist in `ria/compose.py`, which omits `"ports"` and `"expose"` in both strict and vanilla mode)*. On Harbor Docker, `main` reaches sidecars at `127.0.0.1:<port>`.
   - Emit `environment/docker-compose.yaml` iff `bool(agent.sidecars)`. Emit `tests/docker-compose.yaml` iff `bool(verifier.sidecars)`.
   - Emit `tests/Dockerfile` (with `COPY test.sh /tests/test.sh` and `chmod 0700`) iff `verifier.container != agent.container or bool(agent.sidecars) or bool(verifier.sidecars)`.
   - **Buildable sidecars:** plain `image.from_base(...)` with no steps emits `image: <ref@sha256>`. Fluent `image.steps` (or `image.from_dockerfile(...)` gated by `--dangerously-allow-raw-dockerfile` plus digest pinning) emits `<stage_dir>/sidecar/<name>/Dockerfile` with isolated build context `build: {"context": "sidecar/<name>", "dockerfile": "Dockerfile"}` (never bundling `/ria`; `ria/qa.py` walks `sidecar/`).
@@ -135,7 +135,7 @@
 **Question and owner direction.** Enforce *"all ria tasks are harbor tasks, not all harbor tasks are ria tasks"* by failing closed on all omitted or unsafe fields in pre-built `task.toml`, with scary explicit opt-out flags (`--dangerously-allow-*`).
 
 ### 3/3 ruling
-- **Canonical 3-flag family (`ria/ria.py`, `ria/codegen.py`, `ria/run.py`).** Hard-cut delete `--allow-unpinned` and `--allow-raw-dockerfile` with zero executable aliases. Annotate every scary flag with `Parameter(negative="")` so `--no-dangerously-*` never appears. No separate `--dangerously-allow-public-setup` or `--dangerously-allow-shared-verifier` flags.
+- **Canonical scary flag family (`ria/ria.py`, `ria/codegen.py`, `ria/run.py`).** Hard-cut delete `--allow-unpinned` and `--allow-raw-dockerfile` with zero executable aliases. Annotate every scary flag with `Parameter(negative="")` so `--no-dangerously-*` never appears. No separate `--dangerously-allow-public-setup` or `--dangerously-allow-shared-verifier` flags.
   | Flag | Commands | Effect |
   |---|---|---|
   | `--dangerously-allow-unpinned-containers` | `build`, `run`, `test` | Allows tag-only external image refs in Dockerfiles, `docker_image`, and Compose. |
@@ -156,7 +156,7 @@
   - **Refuse `--qa` combined with `--dangerously-allow-vanilla-tasks`** immediately (`qa.py` redaction assumes `ria` layout, and public networking can exfiltrate the mirror).
   - Print one loud stderr banner listing every concrete strict invariant the task actually violates (field names only for credentials, never values).
   - **Refuse verifier-only `[verifier].env` credential injection** whenever effective `verifier.environment_mode != "separate"` (including omitted mode, which Harbor defaults to `"shared"`).
-  - **Still hard-forbidden even in vanilla mode:** host filesystem/symlink/hardlink/FIFO/path-traversal checks, `find_project_root` isolation, Compose AST blocklist (including `"ports"` and `"expose"` across `environment/`, `tests/`, and `steps/`), `.env*` files and unapproved `${VAR}` interpolation, child host-env allowlist, agent identifier/kwarg blocklist (`dangerously_bypass_hook_trust`, `binary_path`, `*_path`, `acp`), SSRF `allowed_hosts` validation, and independent `@sha256:` image pinning (requires `--dangerously-allow-unpinned-containers` separately).
+  - **Still hard-forbidden even in vanilla mode:** host filesystem/symlink/hardlink/FIFO/path-traversal checks, `find_project_root` isolation, Compose AST blocklist *(superseded by Call 5 closed positive Compose allowlist + canonical JSON staging across `environment/`, `tests/`, and `steps/`)*, `.env*` files and unapproved `${VAR}` interpolation, child host-env allowlist, agent identifier/kwarg checks (`acp`, value-shape allowlist), SSRF `allowed_hosts` validation, and independent `@sha256:` image pinning (requires `--dangerously-allow-unpinned-containers` separately).
 
 ### Evidence and overrule lever
 - **Evidence:** parent session `fd9d37af` steps 747 and 1001; `~/ria/ria/run.py:1419-1497` (10 `if ... is not None` omission holes); `~/ria/ria/ria.py:35-36, 75, 106`; `~/deepshit/mem/rules.md:22`.

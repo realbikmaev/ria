@@ -19,6 +19,7 @@ from ria.container import (
     buildkit_ws,
     buildkit_ws_set,
     dockerfile_unpinned_refs_text,
+    ensure_refs_pinned,
     env_key_re,
     is_digest_pinned_ref,
     parse_dockerfile,
@@ -81,7 +82,7 @@ strict_verifier_environment_keys = (
 )
 strict_artifact_keys = frozenset({"source", "service"})
 setup_cmd_tokens_len = 8
-empty_str_set: frozenset[str] = frozenset()
+allowed_empty_mcp_paths = frozenset({("environment",), ("verifier", "environment")})
 
 
 def is_positive_finite_number(value: object) -> bool:
@@ -99,11 +100,8 @@ def check_strict_allowed_keys(
     allowed: frozenset[str],
     label: str,
     violations: list[str],
-    already_reported: frozenset[str] = empty_str_set,
 ) -> None:
-    unknown = sorted(
-        key for key in table if key not in allowed and key not in already_reported
-    )
+    unknown = sorted(key for key in table if key not in allowed)
     if unknown:
         joined = ", ".join(repr(key) for key in unknown)
         violations.append(
@@ -528,24 +526,11 @@ def check_strict_environment_table(
         violations.append("task.toml missing required [environment] table")
         return None, None, None
     env_map = cast(Mapping[str, object], env_table)
-    reported_env_keys: set[str] = set()
-    if env_map.get("docker_image") is not None:
-        violations.append(
-            "task.toml [environment].docker_image is forbidden in strict mode"
-        )
-        reported_env_keys.add("docker_image")
-    raw_mcp = env_map.get("mcp_servers")
-    if raw_mcp is not None and raw_mcp != []:
-        violations.append(
-            "task.toml [environment].mcp_servers is forbidden in strict mode"
-        )
-        reported_env_keys.add("mcp_servers")
     check_strict_allowed_keys(
         env_map,
         allowed=strict_environment_keys,
         label="[environment]",
         violations=violations,
-        already_reported=frozenset(reported_env_keys),
     )
     agent_workdir: PurePosixPath | None = None
     raw_wd = env_map.get("workdir")
@@ -601,16 +586,11 @@ def check_strict_verifier_table(
         violations.append("task.toml missing required [verifier] table")
         return None
     verifier_map = cast(Mapping[str, object], verifier_table)
-    reported_v_keys: set[str] = set()
-    if verifier_map.get("collect") is not None:
-        violations.append("task.toml [verifier].collect is forbidden in strict mode")
-        reported_v_keys.add("collect")
     check_strict_allowed_keys(
         verifier_map,
         allowed=strict_verifier_keys,
         label="[verifier]",
         violations=violations,
-        already_reported=frozenset(reported_v_keys),
     )
     if verifier_map.get("environment_mode") != "separate":
         violations.append("task.toml [verifier].environment_mode must be 'separate'")
@@ -631,34 +611,11 @@ def check_strict_verifier_table(
         violations.append("task.toml missing required [verifier.environment] table")
         return None
     v_env_map = cast(Mapping[str, object], v_env_table)
-    reported_ve_keys: set[str] = set()
-    if v_env_map.get("docker_image") is not None:
-        violations.append(
-            "task.toml [verifier.environment].docker_image is forbidden in strict mode"
-        )
-        reported_ve_keys.add("docker_image")
-    if v_env_map.get("env") is not None:
-        violations.append(
-            "task.toml [verifier.environment].env is forbidden in strict mode"
-        )
-        reported_ve_keys.add("env")
-    if v_env_map.get("healthcheck") is not None:
-        violations.append(
-            "task.toml [verifier.environment].healthcheck is forbidden in strict mode"
-        )
-        reported_ve_keys.add("healthcheck")
-    raw_vmcp = v_env_map.get("mcp_servers")
-    if raw_vmcp is not None and raw_vmcp != []:
-        violations.append(
-            "task.toml [verifier.environment].mcp_servers is forbidden in strict mode"
-        )
-        reported_ve_keys.add("mcp_servers")
     check_strict_allowed_keys(
         v_env_map,
         allowed=strict_verifier_environment_keys,
         label="[verifier.environment]",
         violations=violations,
-        already_reported=frozenset(reported_ve_keys),
     )
     verifier_workdir: PurePosixPath | None = None
     raw_vwd = v_env_map.get("workdir")
@@ -922,16 +879,11 @@ def collect_strict_task_violations(
 ) -> list[str]:
     """Return every violated strict `ria` task invariant (empty list means compliant)."""
     violations: list[str] = []
-    reported_root_keys: set[str] = set()
-    if "steps" in task_toml:
-        violations.append("task.toml [[steps]] is forbidden in strict mode")
-        reported_root_keys.add("steps")
     check_strict_allowed_keys(
         task_toml,
         allowed=strict_root_keys,
         label="root",
         violations=violations,
-        already_reported=frozenset(reported_root_keys),
     )
     if task_toml.get("schema_version") != harbor_schema_version:
         violations.append(f"task.toml schema_version must be {harbor_schema_version!r}")
@@ -987,15 +939,14 @@ def validate_docker_image_pin(
     dangerously_allow_unpinned_containers: bool,
 ) -> None:
     docker_img = table.get("docker_image")
-    if (
-        isinstance(docker_img, str)
-        and docker_img.strip()
-        and not dangerously_allow_unpinned_containers
-        and not is_digest_pinned_ref(docker_img.strip())
-    ):
-        raise ValueError(
-            f"task.toml {label}.docker_image {docker_img!r} is unpinned; pin an @sha256:<digest> or pass --dangerously-allow-unpinned-containers"
-        )
+    if isinstance(docker_img, str) and docker_img.strip():
+        cleaned = docker_img.strip()
+        if not is_digest_pinned_ref(cleaned):
+            ensure_refs_pinned(
+                (cleaned,),
+                label=f"task.toml {label}.docker_image",
+                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            )
 
 
 def reject_non_separate_verifier_env(
@@ -1199,17 +1150,21 @@ def validate_modal_verifier_user(
             )
 
 
-def reject_mcp_servers_key(node: object, *, label: str) -> None:
+def validate_no_mcp_servers(node: object, path: tuple[str, ...] = ()) -> None:
     match node:
         case Mapping():
             mapping = cast(Mapping[object, object], node)
             for key, val in mapping.items():
-                if key == "mcp_servers":
-                    raise ValueError(f"task.toml {label}.mcp_servers is forbidden")
-                reject_mcp_servers_key(val, label=f"{label}.{key}")
+                key_str = str(key)
+                if key_str == "mcp_servers":
+                    if path in allowed_empty_mcp_paths and val == []:
+                        continue
+                    prefix = ".".join((*path, key_str))
+                    raise ValueError(f"task.toml {prefix} is forbidden")
+                validate_no_mcp_servers(val, (*path, key_str))
         case list() | tuple():
             for idx, item in enumerate(cast(Sequence[object], node)):
-                reject_mcp_servers_key(item, label=f"{label}[{idx}]")
+                validate_no_mcp_servers(item, (*path, f"[{idx}]"))
         case _:
             pass
 
@@ -1221,28 +1176,19 @@ def validate_stage_hard_invariants(
     dangerously_allow_unpinned_containers: bool,
     env_backend: str = "docker",
 ) -> None:
-    if not prefix and "mcp_servers" in container_map:
-        raise ValueError("task.toml root cannot define mcp_servers")
     agent_table = container_map.get("agent")
     if isinstance(agent_table, Mapping):
         agent_map = cast(Mapping[str, object], agent_table)
-        if "mcp_servers" in agent_map:
-            raise ValueError(f"task.toml {prefix}agent.mcp_servers is forbidden")
         validate_allowed_hosts_field(agent_map, label=f"{prefix}agent")
         if env_backend == "modal":
             validate_modal_agent_user(agent_map, label=f"{prefix}agent")
     solution_table = container_map.get("solution")
     if isinstance(solution_table, Mapping):
         sol_map = cast(Mapping[str, object], solution_table)
-        if "mcp_servers" in sol_map:
-            raise ValueError(f"task.toml {prefix}solution.mcp_servers is forbidden")
         validate_stage_env_keys(sol_map, label=f"{prefix}solution")
     env_table = container_map.get("environment")
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
-        raw_mcp = env_map.get("mcp_servers")
-        if raw_mcp is not None and raw_mcp != []:
-            raise ValueError(f"task.toml {prefix}environment.mcp_servers is forbidden")
         validate_allowed_hosts_field(env_map, label=f"{prefix}environment")
         validate_stage_env_keys(
             env_map, label=f"{prefix}environment", is_agent_env=True
@@ -1255,8 +1201,6 @@ def validate_stage_hard_invariants(
     verifier_table = container_map.get("verifier")
     if isinstance(verifier_table, Mapping):
         v_map = cast(Mapping[str, object], verifier_table)
-        if "mcp_servers" in v_map:
-            raise ValueError(f"task.toml {prefix}verifier.mcp_servers is forbidden")
         reject_non_separate_verifier_env(v_map, label=f"{prefix}verifier")
         validate_allowed_hosts_field(v_map, label=f"{prefix}verifier")
         validate_stage_env_keys(v_map, label=f"{prefix}verifier")
@@ -1265,11 +1209,6 @@ def validate_stage_hard_invariants(
         v_env_table = v_map.get("environment")
         if isinstance(v_env_table, Mapping):
             ve_map = cast(Mapping[str, object], v_env_table)
-            raw_vmcp = ve_map.get("mcp_servers")
-            if raw_vmcp is not None and raw_vmcp != []:
-                raise ValueError(
-                    f"task.toml {prefix}verifier.environment.mcp_servers is forbidden"
-                )
             validate_allowed_hosts_field(ve_map, label=f"{prefix}verifier.environment")
             validate_stage_env_keys(ve_map, label=f"{prefix}verifier.environment")
             validate_docker_image_pin(
@@ -1287,6 +1226,7 @@ def validate_task_hard_invariants(
     env_backend: str = "docker",
 ) -> None:
     """Validate security invariants that remain hard-forbidden even in vanilla mode."""
+    validate_no_mcp_servers(task_toml)
     validate_stage_hard_invariants(
         task_toml,
         prefix="",
@@ -1294,8 +1234,6 @@ def validate_task_hard_invariants(
         env_backend=env_backend,
     )
     raw_steps = task_toml.get("steps")
-    if raw_steps is not None:
-        reject_mcp_servers_key(raw_steps, label="steps")
     if isinstance(raw_steps, list):
         for idx, step_obj in enumerate(cast(list[object], raw_steps)):
             if isinstance(step_obj, Mapping):
@@ -1328,13 +1266,11 @@ def validate_task_hard_invariants(
                 )
                 if is_agent_env_dir:
                     validate_agent_dockerfile_env_keys(df_text, label=rel_label)
-                if not dangerously_allow_unpinned_containers:
-                    unpinned = dockerfile_unpinned_refs_text(df_text)
-                    if unpinned:
-                        refs = ", ".join(repr(ref) for ref in unpinned)
-                        raise ValueError(
-                            f"{rel_label} has unpinned image ref(s): {refs}; pin an @sha256:<digest> or pass --dangerously-allow-unpinned-containers"
-                        )
+                ensure_refs_pinned(
+                    dockerfile_unpinned_refs_text(df_text),
+                    label=rel_label,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                )
         finally:
             os.close(stage_fd)
 

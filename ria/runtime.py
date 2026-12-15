@@ -241,11 +241,6 @@ def write_reward_atomic(path: Path, payload: Mapping[str, float]) -> None:
     )
 
 
-def lookup_uid_gid(uid: int) -> tuple[int, int]:
-    pw = pwd.getpwuid(uid)
-    return pw.pw_uid, pw.pw_gid
-
-
 def assert_no_supplementary_gid_zero(user_name: str, primary_gid: int) -> None:
     try:
         groups = os.getgrouplist(user_name, primary_gid)

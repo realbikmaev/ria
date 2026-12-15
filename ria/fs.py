@@ -8,7 +8,7 @@ import secrets
 import stat
 import sys
 import tomllib
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -37,7 +37,6 @@ dotenv_decl_prefix_re = re.compile(r"(?:export|readonly|declare|typeset)(?=[ \t]
 dotenv_flag_re = re.compile(r"-[A-Za-z0-9_-]+(?=[ \t]|$)")
 dotenv_assign_head_re = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
 dotenv_ident_word_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?=[ \t;\n#]|$)")
-dotenv_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 darwin_root_symlinks = frozenset({"var", "tmp"})
 
 
@@ -277,38 +276,6 @@ def open_dir_no_symlinks(
         ):
             raise ValueError(f"untrusted target directory in {context}: /")
         return cur_fd, Path("/", *canonical_parts)
-    except BaseException:
-        os.close(cur_fd)
-        raise
-
-
-def open_sub_dir_checked(
-    base_fd: int,
-    rel_parts: Sequence[str],
-    *,
-    label: str,
-    context: str,
-    allow_create: bool = False,
-    mode: int = exec_mode,
-) -> int:
-    cur_fd = os.dup(base_fd)
-    try:
-        for part in rel_parts:
-            if part in {"", ".", ".."} or "/" in part:
-                raise ValueError(
-                    f"invalid relative path segment in {context}: {part!r}"
-                )
-            if allow_create:
-                try:
-                    os.mkdir(part, mode, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-            next_fd = open_dir_checked(
-                part, label=label, context=context, dir_fd=cur_fd
-            )
-            os.close(cur_fd)
-            cur_fd = next_fd
-        return cur_fd
     except BaseException:
         os.close(cur_fd)
         raise

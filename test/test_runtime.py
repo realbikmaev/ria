@@ -785,9 +785,6 @@ def test_agent_user_gid_zero_supplementary_and_zero_submission_grade_isolation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(KeyError):
-        _ = runtime_mod.lookup_uid_gid(999_999_999)
-
     def fake_sup0_pw(name: str) -> SimpleNamespace:
         return SimpleNamespace(pw_name=name, pw_uid=1003, pw_gid=1003)
 

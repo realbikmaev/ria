@@ -33,17 +33,33 @@ def cmd_build(
     dry_run: bool = False,
     with_hints: bool = False,
     dangerously_allow_unpinned_containers: Annotated[
-        bool, Parameter(negative="")
+        bool,
+        Parameter(
+            negative="",
+            help="Allow tag-only container refs without @sha256 digest pins (prints a stderr warning).",
+        ),
     ] = False,
-    dangerously_allow_raw_dockerfile: Annotated[bool, Parameter(negative="")] = False,
-    dangerously_allow_extra_toml: Annotated[bool, Parameter(negative="")] = False,
+    dangerously_allow_raw_dockerfile: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow image.from_dockerfile(...) inputs (ria hardening layers still apply).",
+        ),
+    ] = False,
+    dangerously_allow_extra_toml: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow non-empty harbor.extra_toml merges within the extra_toml allowlist (prints a stderr warning).",
+        ),
+    ] = False,
     into: Path | None = None,
     overrides: Annotated[
         tuple[str, ...],
         Parameter(name="--set", negative=""),
     ] = (),
 ) -> None:
-    """Generate vanilla Harbor task directories from a `ria.task` template."""
+    """Generate standard Harbor task directories from a `ria.task` template."""
     result = build_tasks(
         target,
         into=into,
@@ -74,14 +90,33 @@ def cmd_run(
     model: Annotated[str | None, Parameter(name=["--model", "-m"])] = None,
     effort: str | None = None,
     into: Path | None = None,
-    root: Path | None = None,
+    root: Annotated[
+        Path | None,
+        Parameter(help="Explicit project root directory for ria.toml, .env, and job/."),
+    ] = None,
     qa: bool = False,
     dry_run: bool = False,
     dangerously_allow_unpinned_containers: Annotated[
-        bool, Parameter(negative="")
+        bool,
+        Parameter(
+            negative="",
+            help="Allow tag-only container refs without @sha256 digest pins in Dockerfiles, task.toml, and Compose.",
+        ),
     ] = False,
-    dangerously_allow_vanilla_tasks: Annotated[bool, Parameter(negative="")] = False,
-    dangerously_allow_modal_compose: Annotated[bool, Parameter(negative="")] = False,
+    dangerously_allow_vanilla_tasks: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Relax strict ria task invariants for external Harbor tasks (cannot combine with --qa).",
+        ),
+    ] = False,
+    dangerously_allow_modal_compose: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow Compose sidecars on -e modal despite Harbor 0.27.0 _ModalDinD network and bridge caveats.",
+        ),
+    ] = False,
 ) -> None:
     """Run a built Harbor task using a `ria.toml` preset into `./job/<id>-<date>/`."""
     res = run_task(
@@ -115,12 +150,31 @@ def cmd_test(
     env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
     jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
-    root: Path | None = None,
+    root: Annotated[
+        Path | None,
+        Parameter(help="Explicit project root directory for ria.toml, .env, and job/."),
+    ] = None,
     dangerously_allow_unpinned_containers: Annotated[
-        bool, Parameter(negative="")
+        bool,
+        Parameter(
+            negative="",
+            help="Allow tag-only container refs without @sha256 digest pins in Dockerfiles, task.toml, and Compose.",
+        ),
     ] = False,
-    dangerously_allow_vanilla_tasks: Annotated[bool, Parameter(negative="")] = False,
-    dangerously_allow_modal_compose: Annotated[bool, Parameter(negative="")] = False,
+    dangerously_allow_vanilla_tasks: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Relax strict ria task invariants for external Harbor tasks.",
+        ),
+    ] = False,
+    dangerously_allow_modal_compose: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow Compose sidecars on -e modal despite Harbor 0.27.0 _ModalDinD network and bridge caveats.",
+        ),
+    ] = False,
 ) -> None:
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
     suite = run_tests(

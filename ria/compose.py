@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import PurePosixPath
 from typing import cast
 
-from ria.container import is_digest_pinned_ref
+from ria.container import ensure_refs_pinned, is_digest_pinned_ref
 from ria.fs import open_dir_checked, read_regular_text
 from ria.harbor import (
     has_control_chars,
@@ -62,7 +62,7 @@ yaml_ambiguous_num_re = re.compile(
     r"^(?:[+-]?0[0-9_]+|[+-]?0[xXoObB][0-9A-Fa-f_]+|\+[0-9][0-9_]*(?:\.[0-9_]*)?|[+-]?[0-9][0-9_]*_[0-9_]*(?:\.[0-9_]*)?|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+|[+-]?\.[0-9]+|[+-]?\.(?:inf|nan))$",
     re.IGNORECASE,
 )
-compose_remote_context_prefixes = ("github.com/", "gitlab.com/", "bitbucket.org/")
+compose_path_segment_re = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
 
 def split_yaml_lines_strict(text: str) -> list[str]:
@@ -753,27 +753,18 @@ def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, obj
 
 
 def validate_compose_local_path(raw: str, *, filename: str, label: str) -> str:
-    cleaned = strip_yaml_ascii(raw)
-    lowered = cleaned.lower()
-    if (
-        not cleaned
-        or cleaned != raw
-        or has_control_chars(cleaned)
-        or any(ch.isspace() and ch != " " for ch in cleaned)
-        or cleaned.startswith(("/", "~", "-"))
-        or lowered.startswith(compose_remote_context_prefixes)
-        or lowered.endswith(".git")
-        or any(ch in cleaned for ch in ("\\", ":", "$", "@", "#"))
-    ):
+    if raw == ".":
+        return raw
+    if not raw or raw != strip_yaml_ascii(raw):
         raise ValueError(f"{filename} {label} must stay inside task directory: {raw!r}")
-    parts = cleaned.split("/")
-    if (
-        ".." in parts
-        or "~" in parts
-        or any(part.lower().endswith(".git") for part in parts)
-    ):
+    parts = raw.split("/")
+    if any(part.lower().endswith(".git") for part in parts) or ".." in parts:
         raise ValueError(f"{filename} {label} cannot escape task directory: {raw!r}")
-    return cleaned
+    if any(not compose_path_segment_re.fullmatch(part) for part in parts):
+        raise ValueError(f"{filename} {label} must stay inside task directory: {raw!r}")
+    if len(parts) >= 2 and "." in parts[0]:
+        raise ValueError(f"{filename} {label} must stay inside task directory: {raw!r}")
+    return raw
 
 
 def validate_compose_service_build(
@@ -1159,11 +1150,11 @@ def validate_compose_manifest(
                 raise ValueError(
                     f"{filename} service {service_name!r} image must be a literal OCI ref without '$': {raw_img!r}"
                 )
-            if not dangerously_allow_unpinned_containers and not is_digest_pinned_ref(
-                raw_img
-            ):
-                raise ValueError(
-                    f"{filename} image {raw_img!r} is unpinned; pin an @sha256:<digest>"
+            if not is_digest_pinned_ref(raw_img):
+                ensure_refs_pinned(
+                    (raw_img,),
+                    label=f"{filename} image",
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                 )
             canonical_svc["image"] = raw_img
         else:

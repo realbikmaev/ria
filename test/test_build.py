@@ -363,13 +363,16 @@ def test_unpinned_images_fail_closed_by_default_and_opt_in_warns(
     with pytest.raises(ValueError, match="agent base image.*unpinned"):
         _ = build_tasks(str(base_unpinned), into=out_base, lint=False)
 
-    with pytest.warns(UserWarning, match="unpinned"):
-        _ = build_tasks(
-            str(base_unpinned),
-            into=out_base,
-            lint=False,
-            dangerously_allow_unpinned_containers=True,
-        )
+    _ = capsys.readouterr()
+    _ = build_tasks(
+        str(base_unpinned),
+        into=out_base,
+        lint=False,
+        dangerously_allow_unpinned_containers=True,
+    )
+    unpinned_err = capsys.readouterr().err
+    assert "WARNING:" in unpinned_err
+    assert "unpinned" in unpinned_err
 
     sidecar_unpinned = write_sdpa_project(
         tmp_path / "case_sidecar", with_sidecar=True, unpinned_sidecar=True

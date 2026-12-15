@@ -30,7 +30,12 @@ from ria.compose import (
     read_compose_relative_text,
     validate_compose_manifest,
 )
-from ria.container import dockerfile_unpinned_refs_text, max_port, min_port
+from ria.container import (
+    dockerfile_unpinned_refs_text,
+    ensure_refs_pinned,
+    max_port,
+    min_port,
+)
 from ria.fs import (
     has_unsafe_write_mode,
     is_env_secret_filename,
@@ -253,7 +258,6 @@ max_test_jobs = 16
 max_test_dir_entries = 1024
 max_test_scripts = 128
 max_total_test_script_bytes = 4 * 1024 * 1024
-safe_overwrite_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 job_timestamp_format = "%Y%m%d-%H%M%S"
 ignored_project_dirs = frozenset({"job", "tasks", "dist", "build"})
 
@@ -836,68 +840,19 @@ def select_harbor_host_env(
     }
 
 
-def extract_compose_interpolated_vars(text: str) -> set[str]:
-    found: set[str] = set()
-    idx = 0
-    length = len(text)
-    while idx < length:
-        if text[idx] != "$":
-            idx += 1
-            continue
-        if idx + 1 < length and text[idx + 1] == "$":
-            idx += 2
-            continue
-        if idx + 1 < length and text[idx + 1] == "{":
-            idx += 2
-            match = env_ident_re.match(text, idx)
-            if match is not None:
-                found.add(match.group(0))
-                idx = match.end()
-            continue
-        match = env_ident_re.match(text, idx + 1)
-        if match is not None:
-            found.add(match.group(0))
-            idx = match.end()
-            continue
-        idx += 1
-    return found
-
-
 def write_canonical_compose_pinned(
     dir_fd: int, filename: str, canonical_doc: Mapping[str, object], *, label: str
 ) -> None:
     rendered = (
         json.dumps(canonical_doc, indent=2, allow_nan=False, ensure_ascii=False) + "\n"
     )
-    fd = os.open(filename, safe_overwrite_flags, dir_fd=dir_fd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(
-                f"special file refused while staging canonical Compose: {label}"
-            )
-        with os.fdopen(fd, "w", encoding="utf-8") as writer:
-            fd = -1
-            _ = writer.write(rendered)
-    finally:
-        if fd >= 0:
-            os.close(fd)
-
-
-def inspect_compose_manifest(
-    compose_text: str,
-    *,
-    filename: str,
-    allowed_vars: frozenset[str],
-    dangerously_allow_unpinned_containers: bool = False,
-    dangerously_allow_vanilla_tasks: bool = False,
-) -> tuple[dict[str, object], list[tuple[str, str]]]:
-    return validate_compose_manifest(
-        compose_text,
-        filename=filename,
-        allowed_vars=allowed_vars,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+    write_regular_text_pinned(
+        dir_fd,
+        filename,
+        rendered,
+        overwrite=True,
+        label=label,
+        context="canonical Compose",
     )
 
 
@@ -966,6 +921,7 @@ def check_custom_compose_dockerfile_pinned(
     subdir_label: str,
     context_rel: str,
     dockerfile_rel: str,
+    dangerously_allow_unpinned_containers: bool = False,
 ) -> None:
     df_text = read_compose_relative_text(
         base_dir_fd,
@@ -974,15 +930,14 @@ def check_custom_compose_dockerfile_pinned(
         dockerfile_rel=dockerfile_rel,
     )
     rel_path = PurePosixPath(context_rel) / PurePosixPath(dockerfile_rel)
-    unpinned = dockerfile_unpinned_refs_text(df_text)
-    if unpinned:
-        refs = ", ".join(repr(ref) for ref in unpinned)
-        raise ValueError(
-            f"{subdir_label}/{rel_path.as_posix()} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
-        )
+    ensure_refs_pinned(
+        dockerfile_unpinned_refs_text(df_text),
+        label=f"{subdir_label}/{rel_path.as_posix()}",
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+    )
 
 
-def reject_compose_env_exposure(
+def validate_and_stage_canonical_compose_manifests(
     task_dir: Path,
     *,
     allowed_vars: frozenset[str],
@@ -1025,7 +980,7 @@ def reject_compose_env_exposure(
                     context=rel_label,
                     dir_fd=dir_fd,
                 )
-                canonical_doc, custom_dfs = inspect_compose_manifest(
+                canonical_doc, custom_dfs = validate_compose_manifest(
                     compose_text,
                     filename=rel_label,
                     allowed_vars=allowed_vars,
@@ -1033,20 +988,13 @@ def reject_compose_env_exposure(
                     dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                 )
                 for ctx_rel, df_rel in custom_dfs:
-                    if not dangerously_allow_unpinned_containers:
-                        check_custom_compose_dockerfile_pinned(
-                            dir_fd,
-                            subdir_label=subdir_label,
-                            context_rel=ctx_rel,
-                            dockerfile_rel=df_rel,
-                        )
-                    else:
-                        _ = read_compose_relative_text(
-                            dir_fd,
-                            subdir_label=subdir_label,
-                            context_rel=ctx_rel,
-                            dockerfile_rel=df_rel,
-                        )
+                    check_custom_compose_dockerfile_pinned(
+                        dir_fd,
+                        subdir_label=subdir_label,
+                        context_rel=ctx_rel,
+                        dockerfile_rel=df_rel,
+                        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    )
                 write_canonical_compose_pinned(
                     dir_fd, filename, canonical_doc, label=rel_label
                 )
@@ -1986,7 +1934,7 @@ def validate_task_before_harbor(
             resolved_model=resolved_model,
             shared_env_templates=shared_env_templates,
         )
-    reject_compose_env_exposure(
+    validate_and_stage_canonical_compose_manifests(
         target,
         allowed_vars=allowed_vars,
         env_backend=env_backend,

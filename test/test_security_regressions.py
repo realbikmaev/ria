@@ -39,13 +39,13 @@ from ria.codegen import (
     apply_harbor_overrides,
     copy_optional_solve_script,
     copy_venv_files,
-    package_root_for,
     render_agent_setup_command,
     render_compose,
     render_verifier_test_sh,
     resolve_task_class,
     run_harbor_lint,
     stage_image_steps,
+    verified_package_root_for,
 )
 from ria.compose import parse_compose_manifest, validate_compose_local_path
 from ria.container import (
@@ -73,7 +73,6 @@ from ria.run import (
     collect_test_scripts,
     discover_tests_dir,
     expand_env,
-    extract_compose_interpolated_vars,
     extract_toml_interpolated_vars,
     find_project_root,
     is_trusted_config_dir,
@@ -626,10 +625,11 @@ class raw_demo(task):
         _ = build_tasks(str(pkg / "task.py"), into=tmp_path / "out-sym", lint=False)
 
 
-def test_package_root_for_stops_at_world_writable_parent(
+def test_verified_package_root_for_stops_at_untrusted_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    uid = os.geteuid()
     shared_parent = tmp_path / "shared"
     shared_parent.mkdir()
     os.chmod(shared_parent, 0o777)
@@ -640,10 +640,9 @@ def test_package_root_for_stops_at_world_writable_parent(
     pkg_init = pkg / "__init__.py"
     _ = pkg_init.write_text("", encoding="utf-8")
     os.chmod(pkg_init, 0o644)
-    task_file = pkg / "task.py"
-    _ = task_file.write_text("", encoding="utf-8")
 
-    assert package_root_for(task_file) == pkg
+    with pytest.raises(ValueError, match="untrusted ancestor"):
+        _ = verified_package_root_for(pkg.resolve(), expected_uid=uid)
 
     grp_parent = tmp_path / "grp_shared"
     grp_parent.mkdir()
@@ -655,8 +654,6 @@ def test_package_root_for_stops_at_world_writable_parent(
     grp_init = grp_pkg / "__init__.py"
     _ = grp_init.write_text("", encoding="utf-8")
     os.chmod(grp_init, 0o644)
-    grp_task = grp_pkg / "task.py"
-    _ = grp_task.write_text("", encoding="utf-8")
 
     def fake_non_upg(_: os.stat_result) -> bool:
         return False
@@ -666,10 +663,14 @@ def test_package_root_for_stops_at_world_writable_parent(
 
     with monkeypatch.context() as mp:
         mp.setattr("ria.fs.is_user_private_group", fake_non_upg)
-        assert package_root_for(grp_task) == grp_pkg
+        with pytest.raises(ValueError, match="untrusted ancestor"):
+            _ = verified_package_root_for(grp_pkg.resolve(), expected_uid=uid)
 
         mp.setattr("ria.fs.is_user_private_group", fake_upg)
-        assert package_root_for(grp_task) == grp_parent
+        assert (
+            verified_package_root_for(grp_pkg.resolve(), expected_uid=uid)
+            == grp_parent.resolve()
+        )
 
     hijack_parent = tmp_path / "sticky_parent"
     hijack_parent.mkdir()
@@ -763,15 +764,20 @@ class safe_demo(task):
         mp.setattr("ria.fs.grp.getgrgid", fake_upg_grgid)
         mp.setattr("ria.fs.pwd.getpwall", fake_pwall_solo)
         mp.setattr("ria.fs.grp.getgrall", fake_grall_solo)
-        assert package_root_for(upg_task) == upg_pkg
+        assert (
+            verified_package_root_for(upg_pkg.resolve(), expected_uid=uid)
+            == upg_pkg.resolve()
+        )
 
         mp.setattr("ria.fs.pwd.getpwall", fake_pwall_peer)
-        assert package_root_for(upg_task) is None
+        with pytest.raises(ValueError, match="untrusted task package"):
+            _ = verified_package_root_for(upg_pkg.resolve(), expected_uid=uid)
 
         mp.setattr("ria.fs.pwd.getpwall", fake_pwall_solo)
         mp.setattr("ria.fs.grp.getgrgid", fake_shared_grgid)
         mp.setattr("ria.fs.grp.getgrall", fake_grall_shared)
-        assert package_root_for(upg_task) is None
+        with pytest.raises(ValueError, match="untrusted task package"):
+            _ = verified_package_root_for(upg_pkg.resolve(), expected_uid=uid)
 
 
 def test_runtime_custody_grades_agent_workdir_handles_surrogates_and_checks_gid_zero(
@@ -1406,10 +1412,6 @@ def test_run_blocks_nested_compose_passthrough_dotenv_task_toml_and_symlinks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert extract_compose_interpolated_vars(
-        "${UNSET:-${MODAL_TOKEN_SECRET}} ${A:-$OPENAI_API_KEY} $$LITERAL"
-    ) == {"UNSET", "MODAL_TOKEN_SECRET", "A", "OPENAI_API_KEY"}
-
     project = init_project("sdpa", into=tmp_path)
     _ = (project / ".env").write_text(
         "EXPERIENTIAL_LABS_TOKEN=xpl-secret\n", encoding="utf-8"
@@ -2947,6 +2949,35 @@ class mounted_sdpa_task(task):
         _ = validate_compose_local_path(
             "sub/repo.git/", filename="docker-compose.yaml", label="build.context"
         )
+    assert (
+        validate_compose_local_path(
+            ".", filename="docker-compose.yaml", label="build.context"
+        )
+        == "."
+    )
+    assert (
+        validate_compose_local_path(
+            "Dockerfile.judge", filename="docker-compose.yaml", label="build.dockerfile"
+        )
+        == "Dockerfile.judge"
+    )
+    assert (
+        validate_compose_local_path(
+            "sidecar/judge", filename="docker-compose.yaml", label="build.context"
+        )
+        == "sidecar/judge"
+    )
+    for bad_remote in (
+        "evil.example/org/repo",
+        "1.2.3.4/repo",
+        ".env",
+        "sidecar/judge/",
+        "a b/c",
+    ):
+        with pytest.raises(ValueError, match="must stay inside task directory"):
+            _ = validate_compose_local_path(
+                bad_remote, filename="docker-compose.yaml", label="build.context"
+            )
     open_braces = '{"a":' * 40
     close_braces = "}" * 40
     deep_json = f"{open_braces}1{close_braces}"
@@ -5019,7 +5050,6 @@ def test_fs_build_private_task_root_finder_and_nested_json(
     import sys
 
     import ria.codegen as codegen_mod
-    from ria.codegen import verified_package_root_for
     from ria.fs import load_json_object
 
     project = init_project("priv_demo", into=tmp_path)
