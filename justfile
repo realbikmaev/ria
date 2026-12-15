@@ -2,12 +2,15 @@ _default:
     @just --list
 
 tidy:
-    ruff format ria test
-    ruff check --fix ria test
+    ruff format ria test tools
+    ruff check --fix ria test tools
     uv run python -m ria.slop
-    ty check ria test
-    basedpyright ria test
+    ty check ria test tools
+    basedpyright ria test tools
     uv run pytest -q
+
+bump-agents *args:
+    uv run python tools/bump_agents.py {{args}}
 
 e2e:
     uv run pytest -m docker -v
