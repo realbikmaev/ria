@@ -827,15 +827,98 @@ def copy_tree_checked(
         os.close(root_fd)
 
 
+dotenv_word_stop_chars = frozenset({" ", "\t", "\n", ";", "&", "|", "(", ")", "{", "}"})
+
+
+def read_ansi_c_quoted(text: str, idx: int) -> tuple[str, int]:
+    n = len(text)
+    out: list[str] = []
+    while idx < n:
+        ch = text[idx]
+        if ch == "'":
+            return "".join(out), idx + 1
+        if ch == "\\" and idx + 1 < n:
+            nxt = text[idx + 1]
+            idx += 2
+            match nxt:
+                case "n":
+                    out.append("\n")
+                case "r":
+                    out.append("\r")
+                case "t":
+                    out.append("\t")
+                case "a":
+                    out.append("\a")
+                case "b":
+                    out.append("\b")
+                case "e" | "E":
+                    out.append("\x1b")
+                case "f":
+                    out.append("\f")
+                case "v":
+                    out.append("\v")
+                case "'" | '"' | "\\" | "?":
+                    out.append(nxt)
+                case "x":
+                    hex_end = idx
+                    while (
+                        hex_end < n
+                        and hex_end - idx < 2
+                        and text[hex_end] in "0123456789abcdefABCDEF"
+                    ):
+                        hex_end += 1
+                    if hex_end > idx:
+                        out.append(chr(int(text[idx:hex_end], 16)))
+                        idx = hex_end
+                    else:
+                        out.append("\\x")
+                case "u" | "U":
+                    max_hex = 4 if nxt == "u" else 8
+                    hex_end = idx
+                    while (
+                        hex_end < n
+                        and hex_end - idx < max_hex
+                        and text[hex_end] in "0123456789abcdefABCDEF"
+                    ):
+                        hex_end += 1
+                    if hex_end > idx:
+                        code = int(text[idx:hex_end], 16)
+                        if 0 <= code <= 0x10FFFF:
+                            out.append(chr(code))
+                        idx = hex_end
+                    else:
+                        out.append("\\" + nxt)
+                case _ if nxt in "01234567":
+                    oct_digits = [nxt]
+                    while len(oct_digits) < 3 and idx < n and text[idx] in "01234567":
+                        oct_digits.append(text[idx])
+                        idx += 1
+                    out.append(chr(int("".join(oct_digits), 8) & 0xFF))
+                case _:
+                    out.append("\\")
+                    out.append(nxt)
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out), n
+
+
 def read_dotenv_shell_word(text: str, idx: int) -> tuple[str, int]:
     n = len(text)
     out: list[str] = []
     while idx < n:
         ch = text[idx]
-        if ch in {" ", "\t", "\n", ";"}:
+        if ch in dotenv_word_stop_chars:
             break
         if ch == "#" and not out:
             break
+        if ch == "$" and idx + 1 < n and text[idx + 1] == "'":
+            seg, idx = read_ansi_c_quoted(text, idx + 2)
+            out.append(seg)
+            continue
+        if ch == "$" and idx + 1 < n and text[idx + 1] == '"':
+            idx += 1
+            ch = '"'
         if ch == "'":
             idx += 1
             end = text.find("'", idx)
@@ -876,9 +959,13 @@ def read_dotenv_shell_word(text: str, idx: int) -> tuple[str, int]:
         if ch == "\\":
             if idx + 1 < n:
                 nxt = text[idx + 1]
-                if nxt != "\n":
-                    out.append(nxt)
                 idx += 2
+                if nxt == "\n":
+                    if not out:
+                        while idx < n and text[idx] in {" ", "\t"}:
+                            idx += 1
+                else:
+                    out.append(nxt)
             else:
                 idx += 1
             continue
@@ -897,20 +984,22 @@ def strip_unquoted_dotenv_comment(raw: str) -> str:
 def first_word_has_quote_or_escape(text: str, idx: int) -> bool:
     n = len(text)
     pos = idx
-    while pos < n and text[pos] not in {" ", "\t", "\n", ";"}:
+    while pos < n and text[pos] not in dotenv_word_stop_chars:
         if text[pos] in {'"', "'", "\\"}:
+            return True
+        if text[pos] == "$" and pos + 1 < n and text[pos + 1] in {"'", '"'}:
             return True
         pos += 1
     return False
 
 
 def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
-    clean = text.removeprefix("\ufeff").replace("\r\n", "\n")
+    clean = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     n = len(clean)
     idx = 0
     entries: list[tuple[str, str]] = []
     while idx < n:
-        while idx < n and clean[idx] in {" ", "\t", "\n", ";"}:
+        while idx < n and clean[idx] in dotenv_word_stop_chars:
             idx += 1
         if idx >= n:
             break
@@ -935,7 +1024,7 @@ def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
         while idx < n:
             while idx < n and clean[idx] in {" ", "\t"}:
                 idx += 1
-            if idx >= n or clean[idx] in {"\n", ";"}:
+            if idx >= n or clean[idx] in {"\n", ";", "&", "|", "(", ")", "{", "}"}:
                 break
             if clean[idx] == "#":
                 nl = clean.find("\n", idx)
@@ -948,8 +1037,8 @@ def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
                     if ident_match is not None:
                         idx = ident_match.end()
                         continue
-                nl = clean.find("\n", idx)
-                idx = n if nl == -1 else nl
+                _, next_idx = read_dotenv_shell_word(clean, idx)
+                idx = next_idx if next_idx > idx else idx + 1
                 break
             key = head_match.group(1)
             idx = head_match.end()

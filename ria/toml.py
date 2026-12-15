@@ -1,3 +1,4 @@
+import datetime
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -7,12 +8,43 @@ bare_key_re = re.compile(r"[A-Za-z0-9_-]+")
 yaml_bare_key_re = re.compile(r"[A-Za-z0-9_.-]+")
 yaml_reserved_keys = frozenset({"true", "false", "null", "yes", "no", "on", "off", "~"})
 yaml_indent_step = 2
+toml_ascii_space = 0x20
+toml_ascii_del = 0x7F
+toml_surrogate_low = 0xD800
+toml_surrogate_high = 0xDFFF
+toml_char_escapes: dict[str, str] = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\b": "\\b",
+    "\t": "\\t",
+    "\n": "\\n",
+    "\f": "\\f",
+    "\r": "\\r",
+}
+
+
+def format_toml_string(value: str) -> str:
+    out: list[str] = ['"']
+    for ch in value:
+        escaped = toml_char_escapes.get(ch)
+        if escaped is not None:
+            out.append(escaped)
+            continue
+        code = ord(ch)
+        if toml_surrogate_low <= code <= toml_surrogate_high:
+            raise ValueError("TOML string cannot contain UTF-16 surrogate code point")
+        if code < toml_ascii_space or code == toml_ascii_del:
+            out.append(f"\\u{code:04x}")
+            continue
+        out.append(ch)
+    out.append('"')
+    return "".join(out)
 
 
 def format_toml_key(key: str) -> str:
     if bare_key_re.fullmatch(key):
         return key
-    return json.dumps(key)
+    return format_toml_string(key)
 
 
 def format_toml_value(value: object) -> str:
@@ -24,7 +56,9 @@ def format_toml_value(value: object) -> str:
         case float():
             return repr(value)
         case str():
-            return json.dumps(value)
+            return format_toml_string(value)
+        case datetime.datetime() | datetime.date() | datetime.time():
+            return value.isoformat()
         case list() | tuple():
             seq = cast(Sequence[object], value)
             items = ", ".join(format_toml_value(item) for item in seq)

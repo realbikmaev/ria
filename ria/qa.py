@@ -3,7 +3,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import tempfile
 import urllib.parse
@@ -38,6 +37,7 @@ from ria.fs import (
     max_metadata_file_bytes,
     open_dir_checked,
     open_dir_no_symlinks,
+    open_regular_file_checked,
     parse_dotenv_entries,
     private_dir_mode,
     read_regular_text,
@@ -56,8 +56,17 @@ max_task_tree_bytes = 256 * 1024 * 1024
 max_total_dotenv_bytes = 1024 * 1024
 max_secret_automaton_nodes = 200_000
 min_secret_scan_len = 4
+min_b64_shifted_len = 5
+compound_secret_len_threshold = 512
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+shell_fallback_re = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^}\n\r]+)\}")
+quoted_secret_substr_re = re.compile(r'"([^"\n\r]{4,})"|\'([^\'\n\r]{4,})\'')
+secret_cmd_flag_re = re.compile(
+    r"^--?[A-Za-z0-9_.-]*(?:key|token|secret|pass|pwd|auth|cred|bearer|cookie|sig)[A-Za-z0-9_.-]*$",
+    re.IGNORECASE,
+)
+bearer_secret_re = re.compile(r"(?i)\b(bearer\s+)(\S+)")
 percent_hex_re = re.compile(r"%[0-9A-F]{2}")
 dockerfile_env_or_arg_re = re.compile(
     r"^[ \t\x0b\x0c\r]*(ONBUILD[ \t\x0b\x0c\r]+)?(ENV|ARG)(?:[ \t\x0b\x0c\r]+(.*))?$",
@@ -157,13 +166,17 @@ def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
                     f"QA dotenv secret scan exceeds total byte cap ({max_total_dotenv_bytes})"
                 )
             parsed_entries = parse_dotenv_entries(text)
-            if parsed_entries:
-                for key, value in parsed_entries:
-                    if len(value) >= min_secret_scan_len:
-                        found.append((key, value))
-            elif in_secret_dir:
+            for key, value in parsed_entries:
+                if len(value) >= min_secret_scan_len:
+                    found.append((key, value))
+            if in_secret_dir:
                 rel_label = (rel_base / name).as_posix()
-                for raw_line in text.removeprefix("\ufeff").splitlines():
+                for raw_line in (
+                    text.removeprefix("\ufeff")
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                    .split("\n")
+                ):
                     cleaned = raw_line.strip()
                     if (
                         cleaned
@@ -208,9 +221,21 @@ def build_secret_automaton(needles: Sequence[tuple[str, bytes]]) -> list[ac_node
     return nodes
 
 
-def scan_file_for_secrets(file_path: Path, automaton: list[ac_node]) -> str | None:
+def scan_file_fd_for_secrets(
+    parent_fd: int,
+    name: str,
+    *,
+    label: str,
+    automaton: list[ac_node],
+) -> str | None:
     state = 0
-    with file_path.open("rb") as handle:
+    with open_regular_file_checked(
+        name,
+        max_bytes=max_task_tree_bytes,
+        label=label,
+        context="QA secret scan",
+        dir_fd=parent_fd,
+    ) as (handle, _):
         while chunk := handle.read(copy_chunk_bytes):
             for byte in chunk:
                 while state and byte not in automaton[state].edges:
@@ -219,6 +244,44 @@ def scan_file_for_secrets(file_path: Path, automaton: list[ac_node]) -> str | No
                 hit = automaton[state].hit_key
                 if hit is not None:
                     return hit
+    return None
+
+
+def scan_dir_fd_for_secrets(
+    dir_fd: int,
+    *,
+    rel_prefix: PurePosixPath,
+    automaton: list[ac_node],
+) -> tuple[str, str] | None:
+    with os.scandir(dir_fd) as scanner:
+        names = sorted(entry.name for entry in scanner)
+    for name in names:
+        rel = rel_prefix / name
+        rel_str = rel.as_posix()
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"symlink refused in QA snapshot: {rel_str}")
+        if stat.S_ISDIR(st.st_mode):
+            child_fd = open_dir_checked(
+                name, label=rel_str, context="QA secret scan", dir_fd=dir_fd
+            )
+            try:
+                hit = scan_dir_fd_for_secrets(
+                    child_fd, rel_prefix=rel, automaton=automaton
+                )
+            finally:
+                os.close(child_fd)
+            if hit is not None:
+                return hit
+            continue
+        if stat.S_ISREG(st.st_mode):
+            leaked_key = scan_file_fd_for_secrets(
+                dir_fd, name, label=rel_str, automaton=automaton
+            )
+            if leaked_key is not None:
+                return leaked_key, rel_str
+            continue
+        raise ValueError(f"special file refused in QA snapshot: {rel_str}")
     return None
 
 
@@ -236,20 +299,54 @@ def collect_json_secret_leaves(node: object, add: Callable[[str], None]) -> None
             pass
 
 
+def encode_secret_candidate(candidate: str) -> list[bytes]:
+    raw_bytes = candidate.encode("utf-8")
+    b64_std = base64.b64encode(raw_bytes)
+    b64_url = base64.urlsafe_b64encode(raw_bytes)
+    hex_low = raw_bytes.hex().encode("ascii")
+    url_enc = urllib.parse.quote(candidate, safe="")
+    variants = [
+        raw_bytes,
+        json.dumps(candidate, ensure_ascii=True)[1:-1].encode("utf-8"),
+        json.dumps(candidate, ensure_ascii=False)[1:-1].encode("utf-8"),
+        b64_std,
+        b64_std.rstrip(b"="),
+        b64_url,
+        b64_url.rstrip(b"="),
+        candidate.encode("utf-16-le"),
+        candidate.encode("utf-16-be"),
+        hex_low,
+        hex_low.upper(),
+        url_enc.encode("ascii"),
+    ]
+    if len(raw_bytes) >= min_b64_shifted_len:
+        for shift in (1, 2):
+            end = ((shift + len(raw_bytes)) // 3) * 4
+            if end > 4:
+                padded = (b"\x00" * shift) + raw_bytes
+                variants.append(base64.b64encode(padded)[4:end])
+                variants.append(base64.urlsafe_b64encode(padded)[4:end])
+    if "%" in url_enc:
+        lowered_url = percent_hex_re.sub(lambda m: m.group(0).lower(), url_enc).encode(
+            "ascii"
+        )
+        variants.append(lowered_url)
+    return variants
+
+
 def expand_secret_needles(val: str) -> list[bytes]:
-    candidates: list[str] = []
+    sub_candidates: list[str] = []
     seen_str: set[str] = set()
 
-    def add_candidate(item: str) -> None:
-        if len(item) >= min_secret_scan_len and item not in seen_str:
+    def add_sub(item: str) -> None:
+        if item != val and len(item) >= min_secret_scan_len and item not in seen_str:
             seen_str.add(item)
-            candidates.append(item)
+            sub_candidates.append(item)
 
-    add_candidate(val)
     if "\n" in val or "\r" in val:
-        for line in val.splitlines():
-            add_candidate(line)
-            add_candidate(line.strip())
+        for line in val.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+            add_sub(line)
+            add_sub(line.strip())
     stripped_val = val.strip()
     if stripped_val.startswith(("{", "[")):
         try:
@@ -257,33 +354,26 @@ def expand_secret_needles(val: str) -> list[bytes]:
         except (json.JSONDecodeError, RecursionError):
             parsed_json = None
         if parsed_json is not None:
-            collect_json_secret_leaves(parsed_json, add_candidate)
+            collect_json_secret_leaves(parsed_json, add_sub)
+    for quoted_match in quoted_secret_substr_re.finditer(val):
+        inner = quoted_match.group(1) or quoted_match.group(2)
+        if inner:
+            add_sub(inner)
+    for fallback_match in shell_fallback_re.finditer(val):
+        fallback_val = fallback_match.group(1).strip()
+        add_sub(fallback_val)
+        add_sub(unquote_scalar_literal(fallback_val))
 
     patterns: list[bytes] = []
-    for candidate in candidates:
-        raw_bytes = candidate.encode("utf-8")
-        b64_std = base64.b64encode(raw_bytes)
-        b64_url = base64.urlsafe_b64encode(raw_bytes)
-        hex_low = raw_bytes.hex().encode("ascii")
-        url_enc = urllib.parse.quote(candidate, safe="")
-        variants = [
-            raw_bytes,
-            json.dumps(candidate, ensure_ascii=True)[1:-1].encode("utf-8"),
-            json.dumps(candidate, ensure_ascii=False)[1:-1].encode("utf-8"),
-            b64_std,
-            b64_std.rstrip(b"="),
-            b64_url,
-            b64_url.rstrip(b"="),
-            hex_low,
-            hex_low.upper(),
-            url_enc.encode("ascii"),
-        ]
-        if "%" in url_enc:
-            lowered_url = percent_hex_re.sub(
-                lambda m: m.group(0).lower(), url_enc
-            ).encode("ascii")
-            variants.append(lowered_url)
-        patterns.extend(variants)
+    if len(val) > compound_secret_len_threshold and sub_candidates:
+        patterns.append(val.encode("utf-8"))
+    elif len(val) >= min_secret_scan_len:
+        patterns.extend(encode_secret_candidate(val))
+    for candidate in sub_candidates:
+        if len(candidate) > compound_secret_len_threshold:
+            patterns.append(candidate.encode("utf-8"))
+        else:
+            patterns.extend(encode_secret_candidate(candidate))
     return patterns
 
 
@@ -308,17 +398,20 @@ def verify_no_setup_secrets_leaked(
         return
 
     automaton = build_secret_automaton(needles)
-    for root, dirnames, filenames in os.walk(snapshot_dir, followlinks=False):
-        dirnames.sort()
-        base = Path(root)
-        for name in sorted(filenames):
-            file_path = base / name
-            leaked_key = scan_file_for_secrets(file_path, automaton)
-            if leaked_key is not None:
-                rel = file_path.relative_to(snapshot_dir).as_posix()
-                raise ValueError(
-                    f"QA snapshot leaks setup secret {leaked_key!r} in {rel}; load setup secrets from os.environ instead of hardcoding literals in task files"
-                )
+    snap_fd = open_dir_checked(
+        snapshot_dir, label=str(snapshot_dir), context="QA secret scan"
+    )
+    try:
+        hit = scan_dir_fd_for_secrets(
+            snap_fd, rel_prefix=PurePosixPath(), automaton=automaton
+        )
+    finally:
+        os.close(snap_fd)
+    if hit is not None:
+        leaked_key, rel = hit
+        raise ValueError(
+            f"QA snapshot leaks setup secret {leaked_key!r} in {rel}; load setup secrets from os.environ instead of hardcoding literals in task files"
+        )
 
 
 def discover_mirror_stage_dirs(
@@ -352,16 +445,44 @@ def is_verifier_stage_dir(stage_dir: Path) -> bool:
 
 
 def is_dotenv_copy_line(line: str) -> bool:
-    tokens = line.strip().split()
-    if tokens and tokens[0].upper() == "ONBUILD":
-        tokens = tokens[1:]
-    if not tokens or tokens[0].upper() not in {"COPY", "ADD"}:
+    stripped = line.lstrip(buildkit_ws)
+    parts = stripped.split(None, 1)
+    if not parts:
         return False
-    for tok in tokens[1:]:
-        cleaned = tok.strip("[]\",'")
-        if not cleaned or cleaned.startswith("--"):
+    opcode = parts[0].upper()
+    rest = parts[1].lstrip(buildkit_ws) if len(parts) > 1 else ""
+    if opcode == "ONBUILD":
+        sub = rest.split(None, 1)
+        if not sub:
+            return False
+        opcode = sub[0].upper()
+        rest = sub[1].lstrip(buildkit_ws) if len(sub) > 1 else ""
+    if opcode not in {"COPY", "ADD"} or not rest:
+        return False
+    raw_tokens: list[str] = []
+    body = rest
+    while body.startswith("--"):
+        flag_parts = body.split(None, 1)
+        body = flag_parts[1].lstrip(buildkit_ws) if len(flag_parts) > 1 else ""
+    if body.startswith("["):
+        try:
+            parsed = cast(object, json.loads(body))
+        except (json.JSONDecodeError, RecursionError):
+            parsed = None
+        if isinstance(parsed, list):
+            for item in cast(list[object], parsed):
+                if isinstance(item, str):
+                    raw_tokens.append(item)
+        else:
+            raw_tokens.extend(
+                tok.strip("[]\",'") for tok in body.replace(",", " ").split()
+            )
+    else:
+        raw_tokens.extend(tok.strip("[]\",'") for tok in body.split())
+    for tok in raw_tokens:
+        if not tok or tok.startswith("--"):
             continue
-        if is_env_secret_filename(PurePosixPath(cleaned).name):
+        if any(is_env_secret_filename(part) for part in PurePosixPath(tok).parts):
             return True
     return False
 
@@ -382,44 +503,140 @@ def write_regular_text_pinned(
             os.close(fd)
 
 
+def redact_command_secret_args(
+    cmd: list[object],
+    *,
+    label: str,
+    redacted: list[tuple[str, str]],
+) -> bool:
+    changed = False
+    idx = 0
+    while idx < len(cmd):
+        item = cmd[idx]
+        if not isinstance(item, str):
+            idx += 1
+            continue
+        if "=" in item:
+            flag, raw_val = item.split("=", 1)
+            if (
+                secret_cmd_flag_re.fullmatch(flag)
+                and raw_val
+                and raw_val != redacted_placeholder
+                and not placeholder_env_re.fullmatch(raw_val.strip())
+            ):
+                if len(raw_val) >= min_secret_scan_len:
+                    redacted.append((f"{label}.{flag}", raw_val))
+                cmd[idx] = f"{flag}={redacted_placeholder}"
+                changed = True
+                idx += 1
+                continue
+        if secret_cmd_flag_re.fullmatch(item) and idx + 1 < len(cmd):
+            nxt = cmd[idx + 1]
+            if (
+                isinstance(nxt, str)
+                and nxt
+                and nxt != redacted_placeholder
+                and not placeholder_env_re.fullmatch(nxt.strip())
+            ):
+                if len(nxt) >= min_secret_scan_len:
+                    redacted.append((f"{label}.{item}", nxt))
+                cmd[idx + 1] = redacted_placeholder
+                changed = True
+                idx += 2
+                continue
+        bearer_match = bearer_secret_re.search(item)
+        if bearer_match is not None:
+            secret_tok = bearer_match.group(2)
+            if secret_tok != redacted_placeholder and not placeholder_env_re.fullmatch(
+                secret_tok.strip()
+            ):
+                if len(secret_tok) >= min_secret_scan_len:
+                    redacted.append((f"{label}.bearer", secret_tok))
+                cmd[idx] = bearer_secret_re.sub(
+                    lambda m: f"{m.group(1)}{redacted_placeholder}", item
+                )
+                changed = True
+        idx += 1
+    return changed
+
+
 def redact_toml_secret_node(
     node: object,
     path: str,
     redacted: list[tuple[str, str]],
+    *,
+    in_secret_map: bool = False,
 ) -> bool:
     changed = False
-    if isinstance(node, dict):
-        mapping = cast(dict[str, object], node)
-        for key, value in list(mapping.items()):
-            child_path = f"{path}.{key}" if path else key
-            if key in {"env", "headers"} and isinstance(value, dict):
-                env_dict = cast(dict[str, object], value)
-                for env_key, raw_val in list(env_dict.items()):
-                    match raw_val:
-                        case None | bool():
-                            continue
-                        case str():
-                            if not placeholder_env_re.fullmatch(raw_val.strip()):
-                                if len(raw_val) >= min_secret_scan_len:
-                                    redacted.append(
-                                        (f"{child_path}.{env_key}", raw_val)
-                                    )
-                                env_dict[env_key] = redacted_placeholder
-                                changed = True
-                        case int() | float():
-                            val_str = str(raw_val)
-                            if len(val_str) >= min_secret_scan_len:
-                                redacted.append((f"{child_path}.{env_key}", val_str))
-                            env_dict[env_key] = redacted_placeholder
+    match node:
+        case dict():
+            mapping = cast(dict[str, object], node)
+            for key, value in list(mapping.items()):
+                child_path = f"{path}.{key}" if path else str(key)
+                if in_secret_map:
+                    if isinstance(value, (dict, list)):
+                        if redact_toml_secret_node(
+                            cast(object, value),
+                            child_path,
+                            redacted,
+                            in_secret_map=True,
+                        ):
                             changed = True
-                        case _:
-                            continue
-            elif redact_toml_secret_node(value, child_path, redacted):
-                changed = True
-    elif isinstance(node, list):
-        for idx, elem in enumerate(cast(list[object], node)):
-            if redact_toml_secret_node(elem, f"{path}[{idx}]", redacted):
-                changed = True
+                    else:
+                        new_val, val_changed = redact_scalar_override_secret(
+                            value, label=child_path, redacted=redacted
+                        )
+                        if val_changed:
+                            mapping[key] = new_val
+                            changed = True
+                    continue
+                if str(key).lower() in {"env", "headers"}:
+                    if isinstance(value, (dict, list)):
+                        if redact_toml_secret_node(
+                            cast(object, value),
+                            child_path,
+                            redacted,
+                            in_secret_map=True,
+                        ):
+                            changed = True
+                    else:
+                        new_val, val_changed = redact_scalar_override_secret(
+                            value, label=child_path, redacted=redacted
+                        )
+                        if val_changed:
+                            mapping[key] = new_val
+                            changed = True
+                    continue
+                if redact_toml_secret_node(
+                    value, child_path, redacted, in_secret_map=False
+                ):
+                    changed = True
+        case list():
+            items = cast(list[object], node)
+            for idx, elem in enumerate(items):
+                elem_path = f"{path}[{idx}]"
+                if in_secret_map:
+                    if isinstance(elem, (dict, list)):
+                        if redact_toml_secret_node(
+                            cast(object, elem),
+                            elem_path,
+                            redacted,
+                            in_secret_map=True,
+                        ):
+                            changed = True
+                    else:
+                        new_val, val_changed = redact_scalar_override_secret(
+                            elem, label=elem_path, redacted=redacted
+                        )
+                        if val_changed:
+                            items[idx] = new_val
+                            changed = True
+                elif redact_toml_secret_node(
+                    elem, elem_path, redacted, in_secret_map=False
+                ):
+                    changed = True
+        case _:
+            pass
     return changed
 
 
@@ -433,7 +650,11 @@ def redact_scalar_override_secret(
         case None | bool():
             return raw_val, False
         case str():
-            if not raw_val or placeholder_env_re.fullmatch(raw_val.strip()):
+            if (
+                not raw_val
+                or raw_val == redacted_placeholder
+                or placeholder_env_re.fullmatch(raw_val.strip())
+            ):
                 return raw_val, False
             if len(raw_val) >= min_secret_scan_len:
                 redacted.append((label, raw_val))
@@ -476,7 +697,6 @@ def redact_config_override_node(
                         if val_changed:
                             args_list[1] = new_val
                             changed = True
-                    return changed
             for key, value in list(mapping.items()):
                 child_path = f"{path}.{key}"
                 if in_secret_map:
@@ -499,12 +719,28 @@ def redact_config_override_node(
                     continue
                 lower_key = str(key).lower()
                 if lower_key in {"env", "headers"}:
-                    if redact_config_override_node(
-                        value,
-                        path=child_path,
+                    if isinstance(value, (dict, list)):
+                        if redact_config_override_node(
+                            cast(object, value),
+                            path=child_path,
+                            redacted=redacted,
+                            in_secret_map=True,
+                            in_image_secret=in_image_secret,
+                        ):
+                            changed = True
+                    else:
+                        new_val, val_changed = redact_scalar_override_secret(
+                            value, label=child_path, redacted=redacted
+                        )
+                        if val_changed:
+                            mapping[key] = new_val
+                            changed = True
+                    continue
+                if lower_key in {"command", "entrypoint"} and isinstance(value, list):
+                    if redact_command_secret_args(
+                        cast(list[object], value),
+                        label=child_path,
                         redacted=redacted,
-                        in_secret_map=True,
-                        in_image_secret=in_image_secret,
                     ):
                         changed = True
                     continue
@@ -583,6 +819,12 @@ def redact_config_overrides_dict(
                     overrides[key] = new_val
                     changed = True
             continue
+        if "command" in parts or "entrypoint" in parts:
+            if isinstance(value, list) and redact_command_secret_args(
+                cast(list[object], value), label=child_path, redacted=redacted
+            ):
+                changed = True
+            continue
         in_img_secret = "verifier" in parts or "sidecars" in parts
         if redact_config_override_node(
             value,
@@ -638,17 +880,50 @@ def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str
                     if not isinstance(parsed, dict):
                         continue
                     parsed_map = cast(dict[str, object], parsed)
-                    raw_overrides = parsed_map.get("overrides")
-                    if not isinstance(raw_overrides, dict):
-                        continue
-                    overrides_map = cast(dict[str, object], raw_overrides)
-                    if redact_config_overrides_dict(
-                        overrides_map, rel_label=rel_label, redacted=redacted
-                    ):
+                    file_changed = False
+                    for top_key, top_val in list(parsed_map.items()):
+                        lower_top = str(top_key).lower()
+                        if lower_top == "overrides" and isinstance(top_val, dict):
+                            if redact_config_overrides_dict(
+                                cast(dict[str, object], top_val),
+                                rel_label=rel_label,
+                                redacted=redacted,
+                            ):
+                                file_changed = True
+                            continue
+                        if lower_top in {"env", "headers"}:
+                            if isinstance(top_val, (dict, list)):
+                                if redact_config_override_node(
+                                    cast(object, top_val),
+                                    path=f"{rel_label}.{top_key}",
+                                    redacted=redacted,
+                                    in_secret_map=True,
+                                    in_image_secret=True,
+                                ):
+                                    file_changed = True
+                            else:
+                                new_val, val_changed = redact_scalar_override_secret(
+                                    top_val,
+                                    label=f"{rel_label}.{top_key}",
+                                    redacted=redacted,
+                                )
+                                if val_changed:
+                                    parsed_map[top_key] = new_val
+                                    file_changed = True
+                            continue
+                        if redact_config_override_node(
+                            top_val,
+                            path=f"{rel_label}.{top_key}",
+                            redacted=redacted,
+                            in_secret_map=False,
+                            in_image_secret=lower_top in {"verifier", "sidecars"},
+                        ):
+                            file_changed = True
+                    if file_changed:
                         write_regular_text_pinned(
                             ria_fd,
                             name,
-                            json.dumps(parsed_map, indent=2) + "\n",
+                            json.dumps(parsed_map, indent=2, ensure_ascii=False) + "\n",
                             label=rel_label,
                         )
             finally:
@@ -659,14 +934,25 @@ def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str
 
 
 def redact_mirror_task_toml_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
-    toml_path = snapshot_dir / "task.toml"
-    if not toml_path.is_file():
-        return []
-    data = load_task_toml(snapshot_dir)
-    redacted: list[tuple[str, str]] = []
-    if redact_toml_secret_node(data, "", redacted):
-        _ = toml_path.write_text(dump_toml(data), encoding="utf-8")
-    return redacted
+    snap_fd = open_dir_checked(
+        snapshot_dir, label=str(snapshot_dir), context="QA mirror"
+    )
+    try:
+        try:
+            toml_st = os.stat("task.toml", dir_fd=snap_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return []
+        if not stat.S_ISREG(toml_st.st_mode):
+            return []
+        data = load_task_toml(snapshot_dir)
+        redacted: list[tuple[str, str]] = []
+        _ = redact_toml_secret_node(data, "", redacted)
+        write_regular_text_pinned(
+            snap_fd, "task.toml", dump_toml(data), label=str(snapshot_dir / "task.toml")
+        )
+        return redacted
+    finally:
+        os.close(snap_fd)
 
 
 def render_qa_instruction(
@@ -746,6 +1032,10 @@ def check_existing_qa_leaf(parent_fd: int, leaf: str, *, label: Path) -> None:
         return
     if stat.S_ISLNK(dst_st.st_mode):
         raise ValueError(f"QA staging destination cannot be a symlink: {label}")
+    if not stat.S_ISDIR(dst_st.st_mode):
+        raise ValueError(
+            f"QA staging destination must be a directory (not a file): {label}"
+        )
     if dst_st.st_uid != os.geteuid():
         raise ValueError(f"QA staging destination is foreign-owned: {label}")
 
@@ -754,6 +1044,45 @@ def is_skipped_qa_mirror_dir(rel: PurePosixPath) -> bool:
     return rel == qa_mirror_rel_dir or any(
         is_env_secret_filename(part) for part in rel.parts
     )
+
+
+def unescape_legacy_dockerfile_value(raw: str, *, escape_char: str) -> str:
+    out: list[str] = []
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        ch = raw[idx]
+        if ch == escape_char and idx + 1 < n:
+            out.append(raw[idx + 1])
+            idx += 2
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def record_heredoc_dotenv_secrets(
+    heredoc_lines: Sequence[str],
+    *,
+    heredoc_unclosed: bool,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> None:
+    body_lines = heredoc_lines if heredoc_unclosed else heredoc_lines[:-1]
+    if not body_lines:
+        return
+    body_text = "\n".join(body_lines)
+    for key, value in parse_dotenv_entries(body_text):
+        if len(value) >= min_secret_scan_len:
+            redacted.append((f"{rel_label}.heredoc.{key}", value))
+    for line in body_lines:
+        cleaned = line.strip()
+        if (
+            cleaned
+            and not cleaned.startswith("#")
+            and len(cleaned) >= min_secret_scan_len
+        ):
+            redacted.append((f"{rel_label}.heredoc", cleaned))
 
 
 def unquote_scalar_literal(raw: str) -> str:
@@ -966,11 +1295,11 @@ def redact_dockerfile_env_or_arg_line(
         return f"# {redacted_placeholder}", True
     key, raw_val = legacy.groups()
     val = unquote_scalar_literal(raw_val)
+    unescaped = unescape_legacy_dockerfile_value(raw_val, escape_char=escape_char)
     if key != "PATH" and val and not placeholder_env_re.fullmatch(val.strip()):
-        if len(val) >= min_secret_scan_len:
-            redacted.append((f"{rel_label}.ENV.{key}", val))
-        if raw_val != val and len(raw_val) >= min_secret_scan_len:
-            redacted.append((f"{rel_label}.ENV.{key}", raw_val))
+        for candidate in (val, raw_val, unescaped):
+            if len(candidate) >= min_secret_scan_len:
+                redacted.append((f"{rel_label}.ENV.{key}", candidate))
         return f'{prefix}ENV {key}="{redacted_placeholder}"', True
     return logical_line, False
 
@@ -991,6 +1320,13 @@ def sanitize_dockerfile_text(
             out_lines.extend(entry.raw_lines)
             continue
         if strip_dotenv_copy and is_dotenv_copy_line(entry.logical_line):
+            if entry.heredoc_lines:
+                record_heredoc_dotenv_secrets(
+                    entry.heredoc_lines,
+                    heredoc_unclosed=entry.heredoc_unclosed,
+                    rel_label=rel_label,
+                    redacted=redacted,
+                )
             changed = True
             continue
         if redact_env:
@@ -1103,14 +1439,16 @@ def redact_compose_build_value(
     if not isinstance(value, dict):
         raise TypeError(f"{rel_label} build directive must be a path or mapping")
     build_map = cast(dict[str, object], value)
-    raw_ctx = build_map.get("context", ".")
+    key_lookup = {str(k).lower(): k for k in build_map}
+    raw_ctx = build_map[key_lookup["context"]] if "context" in key_lookup else "."
     if not isinstance(raw_ctx, str):
         raise TypeError(f"{rel_label} build.context must be a string path")
     ctx = validate_compose_local_path(
         raw_ctx, filename=rel_label, label="build.context"
     )
-    raw_df = build_map.get("dockerfile")
-    raw_inline = build_map.get("dockerfile_inline")
+    raw_df = build_map[key_lookup["dockerfile"]] if "dockerfile" in key_lookup else None
+    inline_key = key_lookup.get("dockerfile_inline")
+    raw_inline = build_map[inline_key] if inline_key is not None else None
     if raw_df is not None:
         if not isinstance(raw_df, str):
             raise TypeError(f"{rel_label} build.dockerfile must be a string path")
@@ -1118,16 +1456,17 @@ def redact_compose_build_value(
             raw_df, filename=rel_label, label="build.dockerfile"
         )
         custom_dockerfiles.append((stage_dir, ctx, df_rel, True))
-    elif raw_inline is None and ctx != ".":
+    elif raw_inline is None:
         custom_dockerfiles.append((stage_dir, ctx, "Dockerfile", True))
 
     changed = False
-    raw_args = build_map.get("args")
+    args_key = key_lookup.get("args")
+    raw_args = build_map[args_key] if args_key is not None else None
     if raw_args is not None and redact_compose_environment_value(
         raw_args, rel_label=f"{rel_label}.build.args", redacted=redacted
     ):
         changed = True
-    if raw_inline is not None:
+    if raw_inline is not None and inline_key is not None:
         if not isinstance(raw_inline, str):
             raise TypeError(f"{rel_label} build.dockerfile_inline must be a string")
         updated_inline, inline_changed = sanitize_dockerfile_text(
@@ -1138,7 +1477,7 @@ def redact_compose_build_value(
             redacted=redacted,
         )
         if inline_changed:
-            build_map["dockerfile_inline"] = updated_inline
+            build_map[inline_key] = updated_inline
             changed = True
     return changed
 
@@ -1157,9 +1496,21 @@ def redact_compose_ast_node(
             mapping = cast(dict[str, object], node)
             for key, value in list(mapping.items()):
                 lower_key = str(key).lower()
+                if lower_key in {"env_file", "secrets", "configs"}:
+                    raise ValueError(
+                        f"{rel_label} uses forbidden Compose directive {key!r} during QA staging"
+                    )
                 if lower_key == "environment":
                     if redact_compose_environment_value(
                         value, rel_label=rel_label, redacted=redacted
+                    ):
+                        changed = True
+                    continue
+                if lower_key in {"command", "entrypoint"} and isinstance(value, list):
+                    if redact_command_secret_args(
+                        cast(list[object], value),
+                        label=f"{rel_label}.{key}",
+                        redacted=redacted,
                     ):
                         changed = True
                     continue
@@ -1219,22 +1570,19 @@ def redact_mirror_compose_secrets(
                     dir_fd=stage_fd,
                 )
                 parsed = parse_compose_manifest(text, filename=rel_label)
-                changed = redact_compose_ast_node(
+                _ = redact_compose_ast_node(
                     parsed,
                     stage_dir=stage_dir,
                     rel_label=rel_label,
                     redacted=redacted,
                     custom_dockerfiles=custom_dockerfiles,
                 )
-                if changed:
-                    rendered = (
-                        json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
-                        if try_extract_json_compose_body(text) is not None
-                        else dump_yaml(parsed, preserve_null=True)
-                    )
-                    write_regular_text_pinned(
-                        stage_fd, filename, rendered, label=rel_label
-                    )
+                rendered = (
+                    json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
+                    if try_extract_json_compose_body(text) is not None
+                    else dump_yaml(parsed, preserve_null=True)
+                )
+                write_regular_text_pinned(stage_fd, filename, rendered, label=rel_label)
         finally:
             os.close(stage_fd)
     return redacted, custom_dockerfiles
@@ -1366,8 +1714,14 @@ def sanitize_mirror_dockerfiles(
 
 def mirror_task_without_secrets(resolved_dst: Path) -> Path:
     snapshot_dir = resolved_dst / "environment" / "task"
-    if snapshot_dir.exists():
-        shutil.rmtree(snapshot_dir)
+    try:
+        _ = os.lstat(snapshot_dir)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError(
+            "task source cannot contain pre-existing environment/task during QA staging"
+        )
     copy_task_tree_safe(
         resolved_dst,
         snapshot_dir,
@@ -1407,6 +1761,13 @@ def append_qa_layers_to_dockerfile(
         max_bytes=max_metadata_file_bytes,
         context="Dockerfile",
     ).rstrip()
+    parsed_prod = parse_dockerfile(prod_dockerfile)
+    if parsed_prod.trailing_continuation or any(
+        entry.heredoc_unclosed for entry in parsed_prod.entries
+    ):
+        raise ValueError(
+            "environment/Dockerfile cannot end with an active line continuation or unclosed heredoc during QA staging"
+        )
     qa_lines = [
         "USER root",
         f"COPY task/ {container_task_path}/",
@@ -1428,18 +1789,18 @@ def append_qa_layers_to_dockerfile(
     )
 
 
-def artifact_entry_matches(entry: object, target: str) -> bool:
+def main_artifact_source(entry: object) -> PurePosixPath | None:
     match entry:
         case str():
-            return entry == target
+            return PurePosixPath(entry)
         case Mapping():
             entry_map = cast(Mapping[object, object], entry)
-            return entry_map.get("source") == target and entry_map.get("service") in {
-                None,
-                "main",
-            }
+            raw_src = entry_map.get("source")
+            if isinstance(raw_src, str) and entry_map.get("service") in {None, "main"}:
+                return PurePosixPath(raw_src)
+            return None
         case _:
-            return False
+            return None
 
 
 def write_qa_task_toml(
@@ -1455,18 +1816,30 @@ def write_qa_task_toml(
     qa_toml["metadata"] = meta
 
     qa_artifact = PurePosixPath(workdir, "qa").as_posix()
+    qa_artifact_path = PurePosixPath(qa_artifact)
     raw_artifacts = qa_toml.get("artifacts")
     artifacts = (
         list(cast(list[object], raw_artifacts))
         if isinstance(raw_artifacts, list)
         else []
     )
-    if not any(artifact_entry_matches(entry, qa_artifact) for entry in artifacts):
-        if any(isinstance(entry, Mapping) for entry in artifacts):
-            artifacts.append({"source": qa_artifact})
+    use_mapping_entries = any(isinstance(entry, Mapping) for entry in artifacts)
+    filtered: list[object] = []
+    has_qa_root = False
+    for entry in artifacts:
+        src_path = main_artifact_source(entry)
+        if src_path is not None and src_path.is_relative_to(qa_artifact_path):
+            if src_path == qa_artifact_path:
+                has_qa_root = True
+                filtered.append(entry)
+            continue
+        filtered.append(entry)
+    if not has_qa_root:
+        if use_mapping_entries:
+            filtered.append({"source": qa_artifact})
         else:
-            artifacts.append(qa_artifact)
-    qa_toml["artifacts"] = artifacts
+            filtered.append(qa_artifact)
+    qa_toml["artifacts"] = filtered
     _ = (resolved_dst / "task.toml").write_text(dump_toml(qa_toml), encoding="utf-8")
 
 
@@ -1574,7 +1947,7 @@ def stage_qa_task(task_dir: Path, dst: Path) -> Path:
 
 
 def stage_qa_task_in_tempdir(task_dir: Path, task_id: str, tmp_root: str) -> Path:
-    root_path = Path(tmp_root).resolve()
+    root_path = Path(tmp_root)
     safe_id = validate_task_id(task_id)
     dst = root_path / safe_id
     if dst.parent != root_path:

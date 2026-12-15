@@ -1,4 +1,5 @@
 import os
+import shutil
 import tomllib
 from pathlib import Path
 from typing import cast
@@ -188,19 +189,19 @@ task_id = "{victim}"
     _ = host_secret.write_text("top-secret-host-data", encoding="utf-8")
 
     symlink_task = tmp_path / "symlink-task"
-    _ = stage_qa_task(prod_dir, symlink_task)
+    _ = shutil.copytree(prod_dir, symlink_task)
     os.symlink(host_secret, symlink_task / "environment" / "leak.txt")
     with pytest.raises(ValueError, match="symlink refused"):
         _ = stage_qa_task(symlink_task, tmp_path / "staged-sym")
 
     hardlink_task = tmp_path / "hardlink-task"
-    _ = stage_qa_task(prod_dir, hardlink_task)
+    _ = shutil.copytree(prod_dir, hardlink_task)
     os.link(host_secret, hardlink_task / "environment" / "hard.txt")
     with pytest.raises(ValueError, match="hardlink refused"):
         _ = stage_qa_task(hardlink_task, tmp_path / "staged-hard")
 
     leak_task = tmp_path / "leak-task"
-    _ = stage_qa_task(prod_dir, leak_task)
+    _ = shutil.copytree(prod_dir, leak_task)
     _ = (leak_task / "environment" / "ria" / ".env").write_text(
         'HF_TOKEN="hardcoded-secret-literal"\n',
         encoding="utf-8",
