@@ -23,7 +23,13 @@ from typing import ClassVar, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ria.agent import parse_baked_agent_specs
+from ria.agent import (
+    agent_lock,
+    agent_name,
+    antigravity_binary_sha256,
+    parse_baked_agent_specs,
+    render_agent_attestation_dockerfile_layers,
+)
 from ria.compose import (
     compose_filenames,
     parse_compose_manifest,
@@ -35,6 +41,7 @@ from ria.container import (
     ensure_refs_pinned,
     max_port,
     min_port,
+    parse_dockerfile,
 )
 from ria.fs import (
     has_unsafe_write_mode,
@@ -72,6 +79,7 @@ from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
 from ria.validate import (
     collect_strict_task_violations,
     emit_vanilla_warning_banner,
+    parse_canonical_healthcheck_command,
     validate_task_hard_invariants,
 )
 
@@ -1442,6 +1450,7 @@ def build_harbor_command(
     resolve_endpoints: bool = False,
     adapter_parent_dir: Path | None = None,
     referenced_shared_keys: frozenset[str] | None = None,
+    strict_agy_attest: bool = False,
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     expanded_shared = expand_env(shared_env or {}, lookup_env)
     expanded_preset = expand_env(preset.env, lookup_env)
@@ -1500,6 +1509,11 @@ def build_harbor_command(
     adapter_env: dict[str, str] = {}
     if oauth_token_path is not None:
         adapter_env["RIA_AGY_OAUTH_TOKEN_PATH"] = str(oauth_token_path)
+        if strict_agy_attest:
+            adapter_env["RIA_AGY_BINARY_SHA256"] = ",".join(
+                f"{arch}:{libc}={sha}"
+                for (arch, libc), sha in antigravity_binary_sha256.items()
+            )
         if adapter_parent_dir is not None:
             adapter_dir = stage_agy_oauth_adapter(adapter_parent_dir)
             adapter_env["PYTHONPATH"] = str(adapter_dir)
@@ -1889,25 +1903,120 @@ def validate_agent_preset_against_task(
         )
     if dangerously_allow_vanilla_tasks:
         return
-    requested_ver = preset.kwargs.get("version")
     if baked is None:
-        if requested_ver is not None:
-            raise ValueError(
-                f"agent {preset.agent!r} cannot specify kwargs.version in strict mode without baked metadata.ria.agents"
-            )
-        return
+        raise ValueError(
+            f"agent {preset.agent!r} requires baked [metadata.ria].agents in strict mode; rebuild the task with its builder on image.from_base(...) or pass --dangerously-allow-vanilla-tasks"
+        )
     if preset.agent not in baked:
         baked_text = ", ".join(sorted(baked)) if baked else "none"
         raise ValueError(
             f"agent {preset.agent!r} is not baked into this task image (baked: {baked_text}); add its builder on image.from_base(...)"
         )
     baked_ver = baked[preset.agent]
+    valid_agent_names = {item.value for item in agent_name}
+    locked_spec = (
+        agent_lock[agent_name(preset.agent)]
+        if preset.agent in valid_agent_names
+        else None
+    )
+    if locked_spec is not None and locked_spec.binary is not None:
+        if preset.kwargs.get("skip_install") is not True:
+            raise ValueError(
+                f"agent {preset.agent!r} requires kwargs.skip_install = true in strict mode so Harbor executes the baked verified CLI"
+            )
+        if baked_ver != locked_spec.version:
+            raise ValueError(
+                f"task [metadata.ria].agents pins {preset.agent!r}@{baked_ver!r}, which does not match locked version {locked_spec.version!r}; rebuild the task or pass --dangerously-allow-vanilla-tasks"
+            )
+    requested_ver = preset.kwargs.get("version")
     if requested_ver is not None and (
         baked_ver is None or str(requested_ver) != baked_ver
     ):
         raise ValueError(
             f"agent {preset.agent!r} preset version {requested_ver!r} does not match baked version {baked_ver!r}; omit kwargs.version from ria.toml"
         )
+
+
+def append_agent_attestation_to_dockerfile(
+    target: Path,
+    *,
+    task_toml: Mapping[str, object],
+    preset: agent_preset,
+) -> None:
+    if preset.agent in builtin_agents:
+        return
+    valid_names = {item.value for item in agent_name}
+    if preset.agent not in valid_names:
+        return
+    target_agent = agent_name(preset.agent)
+    if agent_lock[target_agent].binary is None:
+        return
+
+    match (
+        task_toml.get("agent"),
+        task_toml.get("environment"),
+        task_toml.get("metadata"),
+    ):
+        case (Mapping(), Mapping(), Mapping()):
+            agent_map = cast(Mapping[str, object], task_toml["agent"])
+            env_map = cast(Mapping[str, object], task_toml["environment"])
+            meta_map = cast(Mapping[str, object], task_toml["metadata"])
+        case _:
+            raise ValueError("cannot attest agent binary: incomplete strict task.toml")
+    hc_table = env_map.get("healthcheck")
+    raw_hc_cmd = (
+        cast(Mapping[str, object], hc_table).get("command")
+        if isinstance(hc_table, Mapping)
+        else None
+    )
+    match (agent_map.get("user"), meta_map.get("task_id"), raw_hc_cmd):
+        case (str() as agent_user, str() as task_id, str() as hc_cmd):
+            pass
+        case _:
+            raise ValueError(
+                "cannot attest agent binary: missing agent.user or healthcheck.command"
+            )
+    parsed_hc = parse_canonical_healthcheck_command(hc_cmd, task_id=task_id)
+    if parsed_hc is None:
+        raise ValueError(
+            "cannot attest agent binary: non-canonical healthcheck.command"
+        )
+    hc_ria_bin = parsed_hc[0]
+
+    env_dir_fd = open_dir_checked(
+        target / "environment",
+        label="environment",
+        context="agent attestation",
+    )
+    try:
+        df_text = read_regular_text(
+            "Dockerfile",
+            max_bytes=max_metadata_file_bytes,
+            label="environment/Dockerfile",
+            context="agent attestation",
+            dir_fd=env_dir_fd,
+        )
+        parsed_df = parse_dockerfile(df_text)
+        if parsed_df.trailing_continuation or any(
+            entry.heredoc_unclosed for entry in parsed_df.entries
+        ):
+            raise ValueError(
+                "environment/Dockerfile cannot end with an active line continuation or unclosed heredoc"
+            )
+        attest_layers = render_agent_attestation_dockerfile_layers(
+            target_agent, agent_user=agent_user, hc_ria_bin=hc_ria_bin
+        )
+        updated = df_text.rstrip() + "\n" + "\n".join(attest_layers) + "\n"
+        write_regular_text_pinned(
+            env_dir_fd,
+            "Dockerfile",
+            updated,
+            overwrite=True,
+            label="environment/Dockerfile",
+            context="agent attestation",
+        )
+    finally:
+        os.close(env_dir_fd)
 
 
 def validate_task_before_harbor(
@@ -2004,6 +2113,7 @@ def run_task(
             resolve_endpoints=not dry_run,
             adapter_parent_dir=harbor_cwd,
             referenced_shared_keys=referenced_shared,
+            strict_agy_attest=not dangerously_allow_vanilla_tasks,
         )
         allowed_compose_vars = frozenset(cfg.env.keys())
         validate_task_before_harbor(
@@ -2019,6 +2129,10 @@ def run_task(
             shared_env_templates=cfg.env,
             display_task_dir=resolved_task,
         )
+        if not dangerously_allow_vanilla_tasks:
+            append_agent_attestation_to_dockerfile(
+                target, task_toml=task_toml, preset=preset
+            )
         if dry_run:
             return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
         assert harbor_cwd is not None

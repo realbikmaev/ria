@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import sys
+import tarfile
 import tempfile
 import time
 import tokenize
@@ -15,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, cast, override
 
@@ -78,8 +79,10 @@ lock_assignment_names: tuple[str, ...] = (
     "claude_code_sha256",
     "codex_version",
     "codex_sha256",
+    "codex_binary_sha256",
     "antigravity_version",
     "antigravity_sha256",
+    "antigravity_binary_sha256",
 )
 
 
@@ -87,6 +90,8 @@ lock_assignment_names: tuple[str, ...] = (
 class agent_release:
     version: str
     digests: dict[str, str]
+    binary_digests: dict[str, str] = field(default_factory=dict)
+    download_urls: dict[str, str] = field(default_factory=dict)
 
 
 def validate_https_url(url: str, *, allow_redirect_hosts: bool = False) -> str:
@@ -294,6 +299,79 @@ def fetch_sha256(
     return hasher.hexdigest()
 
 
+def fetch_verified_tarball_member_sha256(
+    url: str,
+    *,
+    expected_tarball_sha256: str,
+    member_name: str,
+    label: str,
+    max_bytes: int = max_binary_bytes,
+    total_timeout_sec: float = max_binary_total_sec,
+) -> str:
+    req = build_request(url)
+    opener = build_strict_opener()
+    deadline = time.monotonic() + total_timeout_sec
+    tar_hasher = hashlib.sha256()
+    total = 0
+    open_timeout = min(request_timeout_sec, max(0.001, deadline - time.monotonic()))
+    with tempfile.TemporaryFile() as tmp_tar:
+        with cast(
+            http.client.HTTPResponse,
+            opener.open(req, timeout=open_timeout),
+        ) as resp:
+            check_content_length(resp, max_bytes=max_bytes, url=url)
+            while True:
+                chunk = read_chunk_within_deadline(
+                    resp,
+                    deadline=deadline,
+                    url=url,
+                    total_timeout_sec=total_timeout_sec,
+                )
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"download from {url} exceeded {max_bytes} bytes")
+                tar_hasher.update(chunk)
+                _ = tmp_tar.write(chunk)
+        actual_tar_sha = tar_hasher.hexdigest()
+        if actual_tar_sha != expected_tarball_sha256:
+            raise ValueError(
+                f"{label} tarball sha256 mismatch: expected {expected_tarball_sha256}, got {actual_tar_sha}"
+            )
+        _ = tmp_tar.seek(0)
+        with tarfile.open(fileobj=tmp_tar, mode="r:gz") as archive:
+            members = archive.getmembers()
+            if len(members) != 1:
+                raise ValueError(
+                    f"{label} tarball must contain exactly 1 member, got {len(members)}"
+                )
+            member = members[0]
+            if not member.isfile() or member.name != member_name:
+                raise ValueError(
+                    f"{label} tarball member mismatch: expected regular file {member_name!r}, got {member.name!r}"
+                )
+            if member.size > max_bytes:
+                raise ValueError(
+                    f"{label} extracted binary exceeds cap ({member.size} > {max_bytes})"
+                )
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise ValueError(
+                    f"{label} failed to read tarball member {member_name!r}"
+                )
+            bin_hasher = hashlib.sha256()
+            extracted_bytes = 0
+            while chunk := extracted.read(stream_chunk_bytes):
+                extracted_bytes += len(chunk)
+                if extracted_bytes > max_bytes:
+                    raise ValueError(
+                        f"{label} extracted binary exceeded {max_bytes} bytes"
+                    )
+                bin_hasher.update(chunk)
+            return bin_hasher.hexdigest()
+
+
 def parse_claude_manifest(payload: Mapping[str, object]) -> dict[str, str]:
     raw_platforms = payload.get("platforms")
     match raw_platforms:
@@ -444,7 +522,11 @@ def fetch_github_agent_release(
         digests[key] = validate_sha256(
             fetch_sha256(asset_url), label=f"{label} {filename}"
         )
-    return agent_release(version=version, digests=digests)
+    return agent_release(
+        version=version,
+        digests=digests,
+        download_urls=download_urls,
+    )
 
 
 def assignment_target_name(stmt: ast.stmt) -> str | None:
@@ -492,17 +574,42 @@ def extract_current_lock(source: str) -> dict[str, agent_release]:
         arch: validate_sha256(sha, label=f"codex {arch}")
         for arch, sha in raw_codex_map.items()
     }
+    raw_codex_bin_map = cast(Mapping[str, str], values["codex_binary_sha256"])
+    codex_bin_digests = {
+        arch: validate_sha256(sha, label=f"codex binary {arch}")
+        for arch, sha in raw_codex_bin_map.items()
+    }
 
     raw_agy_map = cast(Mapping[object, object], values["antigravity_sha256"])
     agy_digests: dict[str, str] = {}
     for pair in raw_agy_map.values():
         target, sha = cast(tuple[str, str], pair)
         agy_digests[target] = validate_sha256(sha, label=f"antigravity-cli {target}")
+    raw_agy_bin_map = cast(Mapping[object, object], values["antigravity_binary_sha256"])
+    agy_bin_digests: dict[str, str] = {}
+    for arch, libc, target, _ in agy_targets:
+        match raw_agy_bin_map.get((arch, libc)):
+            case str() as raw_bin:
+                agy_bin_digests[target] = validate_sha256(
+                    raw_bin, label=f"antigravity-cli binary {target}"
+                )
+            case _:
+                raise ValueError(
+                    f"ria/agent.py missing antigravity_binary_sha256 for {(arch, libc)!r}"
+                )
 
     return {
         "claude-code": agent_release(version=claude_ver, digests=claude_digests),
-        "codex": agent_release(version=codex_ver, digests=codex_digests),
-        "antigravity-cli": agent_release(version=agy_ver, digests=agy_digests),
+        "codex": agent_release(
+            version=codex_ver,
+            digests=codex_digests,
+            binary_digests=codex_bin_digests,
+        ),
+        "antigravity-cli": agent_release(
+            version=agy_ver,
+            digests=agy_digests,
+            binary_digests=agy_bin_digests,
+        ),
     }
 
 
@@ -567,11 +674,22 @@ def render_lock_section(
         f'    "{arch}": "{validate_sha256(codex.digests[arch], label=f"codex {arch}")}",'
         for arch, _ in codex_targets
     )
+    codex_bin_entries = "\n".join(
+        f'    "{arch}": "{validate_sha256(codex.binary_digests[arch], label=f"codex binary {arch}")}",'
+        for arch, _ in codex_targets
+    )
     agy_entries = "\n".join(
         f'''    ("{arch}", "{libc}"): (
         "{target}",
         "{validate_sha256(agy.digests[target], label=f"antigravity-cli {target}")}",
     ),'''
+        for arch, libc, target, _ in agy_targets
+    )
+    agy_bin_entries = "\n".join(
+        f'''    (
+        "{arch}",
+        "{libc}",
+    ): "{validate_sha256(agy.binary_digests[target], label=f"antigravity-cli binary {target}")}",'''
         for arch, libc, target, _ in agy_targets
     )
     return f'''claude_code_version = "{claude_ver}"
@@ -583,10 +701,16 @@ codex_version = "{codex_ver}"
 codex_sha256: dict[str, str] = {{
 {codex_entries}
 }}
+codex_binary_sha256: dict[str, str] = {{
+{codex_bin_entries}
+}}
 
 antigravity_version = "{agy_ver}"
 antigravity_sha256: dict[tuple[str, str], tuple[str, str]] = {{
 {agy_entries}
+}}
+antigravity_binary_sha256: dict[tuple[str, str], str] = {{
+{agy_bin_entries}
 }}'''
 
 
@@ -706,6 +830,63 @@ def fetch_latest_releases(
     return claude, codex, agy
 
 
+def populate_tarball_binary_digests(
+    rel: agent_release,
+    *,
+    current_rel: agent_release,
+    member_for_key: Mapping[str, str],
+    label: str,
+) -> agent_release:
+    if rel.binary_digests:
+        return rel
+    if rel.version == current_rel.version and rel.digests == current_rel.digests:
+        return agent_release(
+            version=rel.version,
+            digests=dict(rel.digests),
+            binary_digests=dict(current_rel.binary_digests),
+            download_urls=dict(rel.download_urls),
+        )
+    bin_digests: dict[str, str] = {}
+    for key, member_name in member_for_key.items():
+        asset_url = rel.download_urls.get(key)
+        if asset_url is None:
+            raise ValueError(
+                f"{label} release {rel.version} missing download URL for {key!r}"
+            )
+        bin_digests[key] = fetch_verified_tarball_member_sha256(
+            asset_url,
+            expected_tarball_sha256=rel.digests[key],
+            member_name=member_name,
+            label=f"{label} {key}",
+        )
+    return agent_release(
+        version=rel.version,
+        digests=dict(rel.digests),
+        binary_digests=bin_digests,
+        download_urls=dict(rel.download_urls),
+    )
+
+
+def has_release_changes(
+    current: Mapping[str, agent_release],
+    *,
+    claude: agent_release,
+    codex: agent_release,
+    agy: agent_release,
+) -> bool:
+    for key, rel in (
+        ("claude-code", claude),
+        ("codex", codex),
+        ("antigravity-cli", agy),
+    ):
+        old_rel = current[key]
+        if rel.version != old_rel.version or rel.digests != old_rel.digests:
+            return True
+        if rel.binary_digests and rel.binary_digests != old_rel.binary_digests:
+            return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Update pinned agent CLI versions and SHA-256 digests in ria/agent.py."
@@ -755,16 +936,35 @@ def main(argv: list[str] | None = None) -> int:
             allow_downgrade=allow_downgrade,
             allow_repin=allow_repin,
         )
-        updated_source = update_agent_lock_source(
-            current_source, claude=claude, codex=codex, agy=agy
-        )
         summary = f"claude-code={claude.version} codex={codex.version} antigravity-cli={agy.version}"
+        if check_only:
+            if not has_release_changes(
+                current_lock, claude=claude, codex=codex, agy=agy
+            ):
+                print(f"up to date ({summary})")
+                return 0
+            print(f"updates available ({summary})")
+            return 1
+        codex_full = populate_tarball_binary_digests(
+            codex,
+            current_rel=current_lock["codex"],
+            member_for_key={
+                arch: f"codex-{arch}-unknown-linux-musl" for arch, _ in codex_targets
+            },
+            label="codex",
+        )
+        agy_full = populate_tarball_binary_digests(
+            agy,
+            current_rel=current_lock["antigravity-cli"],
+            member_for_key={target: "antigravity" for _, _, target, _ in agy_targets},
+            label="antigravity-cli",
+        )
+        updated_source = update_agent_lock_source(
+            current_source, claude=claude, codex=codex_full, agy=agy_full
+        )
         if updated_source == current_source:
             print(f"up to date ({summary})")
             return 0
-        if check_only:
-            print(f"updates available ({summary})")
-            return 1
         atomic_write_text(agent_file, updated_source)
         print(f"updated {agent_file} ({summary})")
         return 0

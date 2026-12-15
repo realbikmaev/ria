@@ -1,3 +1,4 @@
+import json
 import shlex
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -51,6 +52,10 @@ codex_sha256: dict[str, str] = {
     "x86_64": "a2342a8f7f68f088be30620ccfe9cb84162c93a6b56177855961cda3ed6be392",
     "aarch64": "0b99526c185a4425fe96a2214fb7b6a6a7f7c1471883b7afbebe97e15e83e79e",
 }
+codex_binary_sha256: dict[str, str] = {
+    "x86_64": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d",
+    "aarch64": "28c24ad7fb3bf29c95cd66a12e72d2219f06170efefae8b02002ceb50e2866b9",
+}
 
 antigravity_version = "1.5.24"
 antigravity_sha256: dict[tuple[str, str], tuple[str, str]] = {
@@ -70,6 +75,24 @@ antigravity_sha256: dict[tuple[str, str], tuple[str, str]] = {
         "arm64_musl",
         "8e7544c22c1d2f48dddc4ea8a29d5ee6372d034fd65fe598c7e22960e398cd40",
     ),
+}
+antigravity_binary_sha256: dict[tuple[str, str], str] = {
+    (
+        "x86_64",
+        "glibc",
+    ): "4ac9bb6eb4814e0e9ecaa24b0b053214274cf17913e0395b288ed787f7fb29b9",
+    (
+        "aarch64",
+        "glibc",
+    ): "0c313e59b08766591c8a4d08d5559a138091df92d129950c51e3bdfd55464701",
+    (
+        "x86_64",
+        "musl",
+    ): "dde9c640b0b77fc5baa6bed4c66adb8a36fb8ddd6553b94614c72f04e2922b67",
+    (
+        "aarch64",
+        "musl",
+    ): "45e92688302e5faa4048505b5b41d09f6fd8501df5249fbe4c45785cd98e42c9",
 }
 
 agent_lock: dict[agent_name, agent_spec] = {
@@ -115,13 +138,25 @@ def format_baked_agent_spec(name: agent_name) -> str:
 
 def parse_baked_agent_specs(entries: Sequence[str]) -> dict[str, str | None]:
     baked: dict[str, str | None] = {}
+    valid_names = {item.value for item in agent_name}
     for entry in entries:
         cleaned = entry.strip()
         if not cleaned:
             raise ValueError("empty entry in metadata.ria.agents")
         name, sep, version = cleaned.partition("@")
-        if not name or (sep and not version):
+        if not name or (sep and not version) or name not in valid_names:
             raise ValueError(f"invalid metadata.ria.agents entry: {entry!r}")
+        if name in baked:
+            raise ValueError(f"duplicate agent in metadata.ria.agents: {name!r}")
+        spec = agent_lock[agent_name(name)]
+        if spec.version is None and sep:
+            raise ValueError(
+                f"agent {name!r} in metadata.ria.agents cannot declare a version: {entry!r}"
+            )
+        if spec.version is not None and not sep:
+            raise ValueError(
+                f"agent {name!r} in metadata.ria.agents must pin a version: {entry!r}"
+            )
         baked[name] = version if sep else None
     return baked
 
@@ -160,7 +195,10 @@ def render_claude_code_fetch_run() -> str:
 
 
 def render_codex_fetch_run() -> str:
-    cases = " ".join(f'{arch}) sha="{sha}" ;;' for arch, sha in codex_sha256.items())
+    cases = " ".join(
+        f'{arch}) sha="{sha}"; bin_sha="{codex_binary_sha256[arch]}" ;;'
+        for arch, sha in codex_sha256.items()
+    )
     member = "codex-${arch}-unknown-linux-musl"
     url = f"https://github.com/openai/codex/releases/download/rust-v{codex_version}/{member}.tar.gz"
     steps = [
@@ -170,6 +208,7 @@ def render_codex_fetch_run() -> str:
         f'curl -fsSL "{url}" -o /tmp/codex.tar.gz',
         "printf '%s  %s\\n' \"$sha\" /tmp/codex.tar.gz | sha256sum -c -",
         f'tar -xzf /tmp/codex.tar.gz -C /tmp "{member}"',
+        f'printf \'%s  %s\\n\' "$bin_sha" "/tmp/{member}" | sha256sum -c -',
         f'install -m 0755 "/tmp/{member}" {agent_stage_bin_dir}/codex',
         f'rm -f /tmp/codex.tar.gz "/tmp/{member}"',
     ]
@@ -178,7 +217,7 @@ def render_codex_fetch_run() -> str:
 
 def render_antigravity_fetch_run() -> str:
     cases = " ".join(
-        f'{arch}:{libc}) target="{target}"; sha="{sha}" ;;'
+        f'{arch}:{libc}) target="{target}"; sha="{sha}"; bin_sha="{antigravity_binary_sha256[(arch, libc)]}" ;;'
         for (arch, libc), (target, sha) in antigravity_sha256.items()
     )
     url = f"https://github.com/google-antigravity/antigravity-cli/releases/download/{antigravity_version}/agy_cli_linux_${{target}}.tar.gz"
@@ -189,6 +228,7 @@ def render_antigravity_fetch_run() -> str:
         f'curl -fsSL "{url}" -o /tmp/agy.tar.gz',
         "printf '%s  %s\\n' \"$sha\" /tmp/agy.tar.gz | sha256sum -c -",
         "tar -xzf /tmp/agy.tar.gz -C /tmp antigravity",
+        "printf '%s  %s\\n' \"$bin_sha\" /tmp/antigravity | sha256sum -c -",
         f"install -m 0755 /tmp/antigravity {agent_stage_bin_dir}/agy",
         "rm -f /tmp/agy.tar.gz /tmp/antigravity",
     ]
@@ -265,3 +305,138 @@ def render_agent_post_user_layers(
         'chown -h "$ria_uid:$ria_gid" "$ria_home/.local" "$ria_home/.local/bin" "$ria_home/.local/bin/agy"',
     ]
     return ["RUN " + "; ".join(steps)]
+
+
+def render_agent_binary_attestation_script(
+    name: agent_name,
+    *,
+    agent_user: str,
+    hc_ria_bin: str,
+) -> str:
+    spec = agent_lock[name]
+    if spec.binary is None:
+        raise ValueError(f"agent {name!r} has no native binary to attest")
+    bin_name = spec.binary
+    bin_path = f"{runtime_bin_dir}/{bin_name}"
+    quoted_user = shlex.quote(agent_user)
+    quoted_hb = shlex.quote(hc_ria_bin)
+
+    match name:
+        case agent_name.claude_code:
+            sha_cases = " ".join(
+                f'{arch}:{libc}) sha="{sha}" ;;'
+                for (arch, libc), (_, sha) in claude_code_sha256.items()
+            )
+            sha_switch = f'case "${{arch}}:${{libc}}" in {sha_cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac'
+            hook_check = 'test ! -e "$ria_home/.local/bin/claude" && test ! -L "$ria_home/.local/bin/claude"'
+        case agent_name.codex:
+            sha_cases = " ".join(
+                f'{arch}) sha="{sha}" ;;' for arch, sha in codex_binary_sha256.items()
+            )
+            sha_switch = f'case "$arch" in {sha_cases} *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac'
+            hook_check = 'test ! -e "$ria_home/.local/bin/codex" && test ! -L "$ria_home/.local/bin/codex" && test ! -e "$ria_home/.nvm/nvm.sh" && test ! -L "$ria_home/.nvm/nvm.sh"'
+        case agent_name.antigravity_cli:
+            sha_cases = " ".join(
+                f'{arch}:{libc}) sha="{sha}" ;;'
+                for (arch, libc), sha in antigravity_binary_sha256.items()
+            )
+            sha_switch = f'case "${{arch}}:${{libc}}" in {sha_cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac'
+            hook_check = f'test -L "$ria_home/.local/bin/agy" && test "$(readlink "$ria_home/.local/bin/agy")" = "{bin_path}"'
+        case agent_name.terminus_2:
+            raise ValueError("terminus-2 has no native binary to attest")
+
+    return f"""set -eu
+check_root_dir() {{
+  d="$1"
+  test -d "$d" && test ! -L "$d"
+  st="$(stat -c '%u %a' "$d")"
+  du="${{st%% *}}"
+  dm="${{st#* }}"
+  test "$du" -eq 0
+  test $((0$dm & 022)) -eq 0
+}}
+check_root_path_dir() {{
+  d="$1"
+  if [ -L "$d" ]; then
+    test "$(stat -c '%u' "$d")" -eq 0
+  fi
+  test -d "$d"
+  st="$(stat -L -c '%u %a' "$d")"
+  du="${{st%% *}}"
+  dm="${{st#* }}"
+  test "$du" -eq 0
+  test $((0$dm & 022)) -eq 0
+}}
+check_root_file() {{
+  f="$1"
+  test -f "$f" && test ! -L "$f"
+  st="$(stat -c '%u %g %a %h' "$f")"
+  set -- $st
+  test "$1" -eq 0 && test "$2" -eq 0 && test "$3" = "755" && test "$4" -eq 1
+}}
+check_root_dir /
+check_root_dir /usr
+check_root_dir /usr/local
+check_root_dir /usr/local/bin
+check_root_file {shlex.quote(bin_path)}
+check_root_file {quoted_hb}
+hb_anc="{hc_ria_bin.rsplit("/", 1)[0]}"
+while [ "$hb_anc" != "/" ] && [ -n "$hb_anc" ]; do
+  check_root_dir "$hb_anc"
+  hb_anc="${{hb_anc%/*}}"
+  [ -n "$hb_anc" ] || hb_anc="/"
+done
+{detect_arch_libc_sh}
+{sha_switch}
+printf '%s  %s\\n' "$sha" {shlex.quote(bin_path)} | sha256sum -c -
+ria_pw="$(getent passwd {quoted_user} 2>/dev/null || awk -F: -v u={quoted_user} '$1==u{{print;exit}}' /etc/passwd)"
+test -n "$ria_pw"
+ria_uid="$(printf '%s' "$ria_pw" | cut -d: -f3)"
+ria_gid="$(printf '%s' "$ria_pw" | cut -d: -f4)"
+ria_home="$(printf '%s' "$ria_pw" | cut -d: -f6)"
+test "$ria_uid" -ge 1000 && test "$ria_uid" -ne 65534 && test "$ria_gid" -ne 0
+case " $(id -G {quoted_user}) " in *" 0 "*) exit 1 ;; esac
+case "$ria_home" in /*) ;; *) exit 1 ;; esac
+test "$ria_home" != "/" && test "$ria_home" != "/nonexistent" && test -d "$ria_home" && test ! -L "$ria_home"
+{hook_check}
+test -n "${{PATH:-}}"
+case ":$PATH:" in *::*) exit 1 ;; esac
+seen_bin=0
+old_ifs="$IFS"
+IFS=":"
+set -f
+for seg in $PATH; do
+  case "$seg" in /*) ;; *) exit 1 ;; esac
+  if [ "$seg" = "/usr/local/bin" ]; then
+    seen_bin=1
+    continue
+  fi
+  if [ "$seen_bin" -eq 0 ]; then
+    test ! -e "$seg/{bin_name}" && test ! -L "$seg/{bin_name}"
+    anc="$seg"
+    while [ "$anc" != "/" ] && [ ! -e "$anc" ] && [ ! -L "$anc" ]; do
+      anc="${{anc%/*}}"
+      [ -n "$anc" ] || anc="/"
+    done
+    check_root_path_dir "$anc"
+  fi
+done
+set +f
+IFS="$old_ifs"
+test "$seen_bin" -eq 1
+test "$(command -v {bin_name})" = {shlex.quote(bin_path)}"""
+
+
+def render_agent_attestation_dockerfile_layers(
+    name: agent_name,
+    *,
+    agent_user: str,
+    hc_ria_bin: str,
+) -> list[str]:
+    script = render_agent_binary_attestation_script(
+        name, agent_user=agent_user, hc_ria_bin=hc_ria_bin
+    )
+    return [
+        "USER root",
+        f"RUN {json.dumps(['/bin/sh', '-ec', script])}",
+    ]

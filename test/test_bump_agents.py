@@ -9,10 +9,12 @@ from typing import Self, cast
 import pytest
 
 from ria.agent import (
+    antigravity_binary_sha256,
     antigravity_sha256,
     antigravity_version,
     claude_code_sha256,
     claude_code_version,
+    codex_binary_sha256,
     codex_sha256,
     codex_version,
 )
@@ -73,12 +75,21 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
 
     agent_py = Path(__file__).resolve().parents[1] / "ria" / "agent.py"
     original = agent_py.read_text(encoding="utf-8")
+    agy_bin_digests = {
+        target: antigravity_binary_sha256[pair]
+        for pair, (target, _) in antigravity_sha256.items()
+    }
     current_releases = (
         bump_agents.agent_release(version=claude_code_version, digests=claude_digests),
-        bump_agents.agent_release(version=codex_version, digests=dict(codex_sha256)),
+        bump_agents.agent_release(
+            version=codex_version,
+            digests=dict(codex_sha256),
+            binary_digests=dict(codex_binary_sha256),
+        ),
         bump_agents.agent_release(
             version=antigravity_version,
             digests={target: sha for _, (target, sha) in antigravity_sha256.items()},
+            binary_digests=dict(agy_bin_digests),
         ),
     )
     round_tripped = bump_agents.update_agent_lock_source(
@@ -97,10 +108,14 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
         bump_agents.agent_release(
             version="0.180.0",
             digests={"x86_64": "d" * 64, "aarch64": "e" * 64},
+            binary_digests={"x86_64": "1" * 64, "aarch64": "2" * 64},
         ),
         bump_agents.agent_release(
             version="1.6.0",
             digests={target: "f" * 64 for _, (target, _) in antigravity_sha256.items()},
+            binary_digests={
+                target: "3" * 64 for _, (target, _) in antigravity_sha256.items()
+            },
         ),
     )
     copy_agent = tmp_path / "agent.py"
@@ -200,13 +215,22 @@ def test_bump_agents_security_redirects_rollback_ast_tofu_and_exit_codes(
     copy_agent = tmp_path / "agent.py"
     _ = copy_agent.write_text(original, encoding="utf-8")
 
+    agy_bin_digests = {
+        target: antigravity_binary_sha256[pair]
+        for pair, (target, _) in antigravity_sha256.items()
+    }
     claude_digests = {plat: sha for _, (plat, sha) in claude_code_sha256.items()}
     downgrade_releases = (
         bump_agents.agent_release(version="0.0.1", digests=claude_digests),
-        bump_agents.agent_release(version=codex_version, digests=dict(codex_sha256)),
+        bump_agents.agent_release(
+            version=codex_version,
+            digests=dict(codex_sha256),
+            binary_digests=dict(codex_binary_sha256),
+        ),
         bump_agents.agent_release(
             version=antigravity_version,
             digests={target: sha for _, (target, sha) in antigravity_sha256.items()},
+            binary_digests=dict(agy_bin_digests),
         ),
     )
 
@@ -306,10 +330,15 @@ def test_bump_agents_security_redirects_rollback_ast_tofu_and_exit_codes(
             version=claude_code_version,
             digests={plat: "9" * 64 for plat in claude_digests},
         ),
-        bump_agents.agent_release(version=codex_version, digests=dict(codex_sha256)),
+        bump_agents.agent_release(
+            version=codex_version,
+            digests=dict(codex_sha256),
+            binary_digests=dict(codex_binary_sha256),
+        ),
         bump_agents.agent_release(
             version=antigravity_version,
             digests={target: sha for _, (target, sha) in antigravity_sha256.items()},
+            binary_digests=dict(agy_bin_digests),
         ),
     )
 

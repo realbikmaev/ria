@@ -55,6 +55,50 @@ def render_clean_agy_env_prefix() -> str:
     return " ".join(("env", *(f"-u {name}" for name in agy_unset_env_names)))
 
 
+def parse_expected_agy_binary_sha256(raw: str) -> dict[tuple[str, str], str]:
+    parsed: dict[tuple[str, str], str] = {}
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        target_key, sep, sha = cleaned.partition("=")
+        arch, colon, libc = target_key.partition(":")
+        if (
+            not sep
+            or not colon
+            or arch not in {"x86_64", "aarch64"}
+            or libc not in {"glibc", "musl"}
+            or len(sha) != 64
+            or any(ch not in "0123456789abcdef" for ch in sha)
+        ):
+            raise ValueError(f"invalid RIA_AGY_BINARY_SHA256 entry: {cleaned!r}")
+        parsed[(arch, libc)] = sha
+    return parsed
+
+
+def render_pre_upload_agy_attest_command(
+    expected_sha256: dict[tuple[str, str], str], *, remote_home: str
+) -> str:
+    cases = " ".join(
+        f'{arch}:{libc}) sha="{sha}" ;;'
+        for (arch, libc), sha in expected_sha256.items()
+    )
+    quoted_home = shlex.quote(remote_home.rstrip("/"))
+    return "; ".join(
+        [
+            "set -eu",
+            "test -f /usr/local/bin/agy && test ! -L /usr/local/bin/agy",
+            "st=\"$(stat -c '%u %g %a %h' /usr/local/bin/agy)\"",
+            "set -- $st",
+            'test "$1" -eq 0 && test "$2" -eq 0 && test "$3" = "755" && test "$4" -eq 1',
+            f'test -L {quoted_home}/.local/bin/agy && test "$(readlink {quoted_home}/.local/bin/agy)" = "/usr/local/bin/agy"',
+            'arch="$(uname -m)"; if [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 || true) | grep -qi musl; then libc=musl; else libc=glibc; fi',
+            f'case "${{arch}}:${{libc}}" in {cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac',
+            "printf '%s  %s\\n' \"$sha\" /usr/local/bin/agy | sha256sum -c -",
+        ]
+    )
+
+
 def build_antigravity_oauth_cls() -> type:
     existing = cached_oauth_cls.get("cls")
     if existing is not None:
@@ -161,6 +205,21 @@ def build_antigravity_oauth_cls() -> type:
         _ = await acall_attr(
             self, "exec_as_root", environment, command=f"rm -f {quoted_token}"
         )
+        expected_agy_raw = os.environ.get("RIA_AGY_BINARY_SHA256", "").strip()
+        if expected_agy_raw:
+            expected_agy = parse_expected_agy_binary_sha256(expected_agy_raw)
+            attest_res = await acall_attr(
+                self,
+                "exec_as_root",
+                environment,
+                command=render_pre_upload_agy_attest_command(
+                    expected_agy, remote_home=remote_home
+                ),
+            )
+            if cast(int, read_attr(attest_res, "return_code")) != 0:
+                raise RuntimeError(
+                    "pre-upload attestation of /usr/local/bin/agy failed; refusing to upload OAuth token"
+                )
         marker_created = False
         try:
             _ = await acall_attr(environment, "upload_file", token_path, remote_token)

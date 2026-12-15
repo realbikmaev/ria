@@ -35,6 +35,13 @@ from ria import (
     stage_qa_task,
     task,
 )
+from ria.agent import (
+    agent_name,
+    antigravity_binary_sha256,
+    codex_binary_sha256,
+    format_baked_agent_spec,
+    parse_baked_agent_specs,
+)
 from ria.codegen import (
     apply_harbor_overrides,
     copy_optional_solve_script,
@@ -102,7 +109,11 @@ def fake_which(_: str) -> str:
 
 
 def write_minimal_task(
-    root: Path, task_id: str = "nvfp4", *, with_verifier_context: bool = False
+    root: Path,
+    task_id: str = "nvfp4",
+    *,
+    with_verifier_context: bool = False,
+    include_baked_agents: bool = True,
 ) -> Path:
     task_dir = root / "tasks" / task_id
     task_spec = "/ria/src/sdpa/task.py:sdpa"
@@ -123,12 +134,17 @@ def write_minimal_task(
     )
     (task_dir / "tests").mkdir(parents=True, exist_ok=True)
     _ = (task_dir / "instruction.md").write_text("implement nvfp4\n", encoding="utf-8")
+    baked_block = (
+        f"\n[metadata.ria]\nagents = {json.dumps([format_baked_agent_spec(item) for item in agent_name])}\n"
+        if include_baked_agents
+        else ""
+    )
     _ = (task_dir / "task.toml").write_text(
         f"""schema_version = "1.4"
 
 [metadata]
 task_id = "{task_id}"
-
+{baked_block}
 [environment]
 network_mode = "no-network"
 workdir = "/home/agent"
@@ -4764,6 +4780,7 @@ model = "openrouter/anthropic/claude-opus-5-5"
 [agent.cc_ok]
 agent = "claude-code"
 model = "anthropic/claude-opus-5-5"
+kwargs = { skip_install = true }
 
 [agent.cc_launder]
 agent = "claude-code"
@@ -4789,10 +4806,11 @@ kwargs = { version = "2.1.332", skip_install = false }
     with pytest.raises(ValueError, match="unapproved source 'WANDB_API_KEY'"):
         _ = run_task(task_dir, agent="cc_launder", dry_run=True, root=project)
 
-    with pytest.raises(
-        ValueError, match="cannot specify kwargs.version in strict mode"
-    ):
-        _ = run_task(task_dir, agent="cc_unbaked_ver", dry_run=True, root=project)
+    unbaked_task = write_minimal_task(
+        project, "nvfp4_unbaked", include_baked_agents=False
+    )
+    with pytest.raises(ValueError, match="requires baked \\[metadata.ria\\].agents"):
+        _ = run_task(unbaked_task, agent="cc_unbaked_ver", dry_run=True, root=project)
 
     _ = (project / "ria.toml").write_text(
         """[env]
@@ -5798,3 +5816,112 @@ API_KEY = "sk-nested-toml-9999"
     )
     with pytest.raises(ValueError, match="active line continuation"):
         _ = stage_qa_task(trail_task, tmp_path / "qa_trail")
+
+
+def test_baked_cli_attestation_metadata_skip_install_and_path_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ria.agy_oauth import (
+        parse_expected_agy_binary_sha256,
+        render_pre_upload_agy_attest_command,
+    )
+    from ria.fs import load_task_toml
+    from ria.run import append_agent_attestation_to_dockerfile
+    from ria.validate import validate_agent_dockerfile_env_keys
+
+    project = init_project("sdpa", into=tmp_path)
+    no_meta_task = write_minimal_task(project, "no_meta", include_baked_agents=False)
+    baked_task = write_minimal_task(project, "with_meta", include_baked_agents=True)
+
+    fake_home = tmp_path / "home_attest"
+    tok = fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    tok.parent.mkdir(parents=True)
+    _ = tok.write_text(
+        '{"auth_method": "consumer", "token": {"refresh_token": "dummy-refresh"}}\n',
+        encoding="utf-8",
+    )
+    tok.chmod(0o600)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("EXPERIENTIAL_LABS_TOKEN", "dummy-exp-token")
+
+    for preset_name in ("claude", "codex", "agy", "deepseek"):
+        with pytest.raises(
+            ValueError, match="requires baked \\[metadata.ria\\].agents"
+        ):
+            _ = run_task(no_meta_task, agent=preset_name, dry_run=True, root=project)
+
+    _ = (project / "ria.toml").write_text(
+        """[agent.cc_noskip]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+
+[agent.cx_noskip]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+""",
+        encoding="utf-8",
+    )
+    for preset_name in ("cc_noskip", "cx_noskip"):
+        with pytest.raises(ValueError, match="skip_install"):
+            _ = run_task(baked_task, agent=preset_name, dry_run=True, root=project)
+
+    with pytest.raises(ValueError, match="invalid metadata.ria.agents"):
+        _ = parse_baked_agent_specs(["evil-agent@1.0.0"])
+    with pytest.raises(ValueError, match="duplicate agent"):
+        _ = parse_baked_agent_specs(["codex@0.172.0", "codex@0.172.0"])
+    with pytest.raises(ValueError, match="cannot declare a version"):
+        _ = parse_baked_agent_specs(["terminus-2@1.0.0"])
+    with pytest.raises(ValueError, match="must pin a version"):
+        _ = parse_baked_agent_specs(["codex"])
+
+    validate_agent_dockerfile_env_keys(
+        f'FROM {pinned_image}\nENV PATH="/opt/ria/bin:/usr/local/cuda/bin:${{PATH}}"\nARG PATH\n',
+        label="environment/Dockerfile",
+    )
+    for bad_path in (
+        'ENV PATH="/tmp/shadow:${PATH}"',
+        'ENV PATH=".:/usr/local/bin"',
+        'ENV PATH=":/usr/local/bin"',
+        'ENV PATH="/home/agent/bin:${PATH}"',
+        'ENV PATH="/opt/../tmp/evil:${PATH}"',
+    ):
+        with pytest.raises(ValueError, match="PATH"):
+            validate_agent_dockerfile_env_keys(
+                f"FROM {pinned_image}\n{bad_path}\n",
+                label="environment/Dockerfile",
+            )
+
+    orig_df = (baked_task / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    staged_copy = tmp_path / "staged_attest"
+    _ = shutil.copytree(baked_task, staged_copy)
+    append_agent_attestation_to_dockerfile(
+        staged_copy,
+        task_toml=load_task_toml(staged_copy),
+        preset=agent_preset(
+            agent="codex",
+            model="openai/gpt-6.2-sol",
+            kwargs={"skip_install": True},
+        ),
+    )
+    updated_df = (staged_copy / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert 'USER root\nRUN ["/bin/sh", "-ec",' in updated_df
+    assert codex_binary_sha256["x86_64"] in updated_df
+    assert ".nvm/nvm.sh" in updated_df
+    assert (baked_task / "environment" / "Dockerfile").read_text(
+        encoding="utf-8"
+    ) == orig_df
+
+    raw_map = ",".join(
+        f"{arch}:{libc}={sha}"
+        for (arch, libc), sha in antigravity_binary_sha256.items()
+    )
+    parsed_map = parse_expected_agy_binary_sha256(raw_map)
+    assert parsed_map == antigravity_binary_sha256
+    pre_cmd = render_pre_upload_agy_attest_command(
+        parsed_map, remote_home="/home/agent"
+    )
+    assert antigravity_binary_sha256[("x86_64", "glibc")] in pre_cmd
+    assert "/home/agent/.local/bin/agy" in pre_cmd

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from ria import build_tasks, init_project, load_config, run_task, run_tests
+from ria.agent import agent_name, format_baked_agent_spec
 from ria.codegen import render_agent_setup_command, render_verifier_test_sh
 from ria.ria import ria
 from ria.run import (
@@ -50,11 +51,15 @@ def write_fake_task(
     )
     (task_dir / "tests").mkdir(parents=True, exist_ok=True)
     _ = (task_dir / "instruction.md").write_text("implement nvfp4\n", encoding="utf-8")
+    baked_specs = json.dumps([format_baked_agent_spec(item) for item in agent_name])
     _ = (task_dir / "task.toml").write_text(
         f"""schema_version = "1.4"
 
 [metadata]
 task_id = "{task_id}"
+
+[metadata.ria]
+agents = {baked_specs}
 
 [environment]
 network_mode = "no-network"
