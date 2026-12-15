@@ -246,7 +246,7 @@ def test_docker_sidecar_tcp_probe_and_artifact_handoff(tmp_path: Path) -> None:
         """from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-out = Path("/ria-sidecar/svc/result.txt")
+out = Path("/sidecar/svc/result.txt")
 out.parent.mkdir(parents=True, exist_ok=True)
 
 
@@ -301,7 +301,7 @@ class sidecar_e2e(task):
             image=base.copy({str(serve_py)!r}, "/opt/serve.py"),
             ports=[8080],
             command=["python3", "/opt/serve.py"],
-            artifacts=["/ria-sidecar/svc/result.txt"],
+            artifacts=["/sidecar/svc/result.txt"],
         )
         return harbor(
             agent=stage(container=box, sidecars={{"svc": svc}}),

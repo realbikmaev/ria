@@ -644,7 +644,7 @@ class sidecar_sdpa(task):
             memory_mb=1024,
             ports=[8080],
             command=["python", "/opt/serve.py"],
-            artifacts=["/ria-sidecar/svc/result.json"],
+            artifacts=["/sidecar/svc/result.json"],
         )
         plain_sc = sidecar(
             image=base,
@@ -706,7 +706,7 @@ class sidecar_sdpa(task):
     agent_toml = tomllib.loads((agent_dir / "task.toml").read_text(encoding="utf-8"))
     assert agent_toml["artifacts"] == [
         {"source": "/home/agent/kernel.py"},
-        {"source": "/ria-sidecar/svc/result.json", "service": "svc"},
+        {"source": "/sidecar/svc/result.json", "service": "svc"},
     ]
 
     verifier_dir = by_id["verifier-only"]
@@ -725,7 +725,7 @@ class sidecar_sdpa(task):
     assert (sym_dir / "tests" / "Dockerfile").is_file()
     sym_toml = tomllib.loads((sym_dir / "task.toml").read_text(encoding="utf-8"))
     assert sym_toml["artifacts"] == [
-        {"source": "/ria-sidecar/svc/result.json", "service": "svc"}
+        {"source": "/sidecar/svc/result.json", "service": "svc"}
     ]
 
     raw_dir = by_id["raw-df"]

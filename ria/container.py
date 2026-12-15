@@ -803,10 +803,10 @@ class sidecar(BaseModel):
                 or "\\" in artifact
                 or "$" in artifact
                 or "//" in artifact
-                or not artifact.startswith("/ria-sidecar/")
+                or not artifact.startswith("/sidecar/")
             ):
                 raise ValueError(
-                    f"sidecar artifact must be a clean absolute path under /ria-sidecar/<name>/: {artifact!r}"
+                    f"sidecar artifact must be a clean absolute path under /sidecar/<name>/: {artifact!r}"
                 )
             parts = [part for part in artifact.split("/") if part]
             if "." in parts or ".." in parts:

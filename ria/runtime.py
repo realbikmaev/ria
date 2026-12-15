@@ -44,7 +44,7 @@ from ria.task import phase, task
 
 default_marker_dir = Path("/ria")
 default_reward = Path("/logs/verifier/reward.json")
-default_sidecar_artifact_root = Path("/ria-sidecar")
+default_sidecar_artifact_root = Path("/sidecar")
 sidecar_probe_host = "127.0.0.1"
 sidecar_probe_connect_sec = 0.5
 sidecar_probe_poll_sec = 0.2

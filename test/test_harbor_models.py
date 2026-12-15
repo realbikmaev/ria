@@ -175,7 +175,7 @@ def test_harbor_defaults_submissions_and_root_guard() -> None:
         env={"HF_TOKEN": "${HF_TOKEN}"},
         ports=[8000],
         command=["vllm", "serve", "org/judge"],
-        artifacts=["/ria-sidecar/judge/trace.json"],
+        artifacts=["/sidecar/judge/trace.json"],
     )
 
     spec = harbor(
@@ -332,12 +332,13 @@ def test_sidecar_and_stage_validation() -> None:
 
     for bad_artifact in (
         "relative/path.json",
-        "/ria-sidecar/svc",
-        "/ria-sidecar/other/out.json",
-        "/ria-sidecar/svc/../other/out.json",
-        "/ria-sidecar/svc//out.json",
-        "/ria-sidecar/svc/has space.json",
-        "/ria-sidecar/svc/$VAR.json",
+        "/ria-sidecar/svc/out.json",
+        "/sidecar/svc",
+        "/sidecar/other/out.json",
+        "/sidecar/svc/../other/out.json",
+        "/sidecar/svc//out.json",
+        "/sidecar/svc/has space.json",
+        "/sidecar/svc/$VAR.json",
         "/tmp/out.json",
     ):
         with pytest.raises(ValidationError):
@@ -346,20 +347,24 @@ def test_sidecar_and_stage_validation() -> None:
                 sidecars={"svc": sidecar(image=base, artifacts=[bad_artifact])},
             )
 
+    with pytest.raises(ValidationError, match="protected path"):
+        _ = harbor(
+            agent=stage(container=box, workdir="/sidecar/svc"),
+            verifier=stage(container=box),
+        )
+
     with pytest.raises(ValidationError, match="overlaps"):
         _ = stage(
             container=box,
             sidecars={
                 "svc": sidecar(
                     image=base,
-                    artifacts=["/ria-sidecar/svc/out", "/ria-sidecar/svc/out/a.json"],
+                    artifacts=["/sidecar/svc/out", "/sidecar/svc/out/a.json"],
                 )
             },
         )
 
-    verifier_only_art = sidecar(
-        image=base, artifacts=["/ria-sidecar/judge/report.json"]
-    )
+    verifier_only_art = sidecar(image=base, artifacts=["/sidecar/judge/report.json"])
     with pytest.raises(ValidationError, match="verifier-only sidecar"):
         _ = harbor(
             agent=stage(container=box),
@@ -372,7 +377,7 @@ def test_sidecar_and_stage_validation() -> None:
                 container=box,
                 sidecars={
                     "judge": sidecar(
-                        image=base, artifacts=["/ria-sidecar/judge/report.json"]
+                        image=base, artifacts=["/sidecar/judge/report.json"]
                     )
                 },
             ),

@@ -24,7 +24,7 @@ posix_account_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 hostname_label_re = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 tld_label_re = re.compile(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")
 sidecar_name_re = re.compile(r"[a-z][a-z0-9-]{0,62}")
-sidecar_artifact_root = PurePosixPath("/ria-sidecar")
+sidecar_artifact_root = PurePosixPath("/sidecar")
 
 restricted_ipv4_networks: tuple[ipaddress.IPv4Network, ...] = tuple(
     ipaddress.IPv4Network(cidr)
@@ -261,6 +261,7 @@ reserved_agent_workdir_exact = frozenset(
 
 reserved_agent_workdir_roots = (
     PurePosixPath("/ria"),
+    PurePosixPath("/sidecar"),
     PurePosixPath("/tests"),
     PurePosixPath("/logs"),
     PurePosixPath("/opt"),

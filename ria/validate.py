@@ -25,6 +25,7 @@ from ria.fs import (
 from ria.harbor import (
     has_control_chars,
     is_blocked_host_env_key,
+    sidecar_artifact_root,
     validate_agent_user,
     validate_allowed_hosts,
     validate_sidecar_name,
@@ -36,7 +37,6 @@ strict_network_modes = frozenset({"no-network", "allowlist"})
 canonical_compose_filename = "docker-compose.yaml"
 strict_healthcheck_keys = frozenset({"command", "timeout_sec", "retries"})
 strict_artifact_keys = frozenset({"source", "service"})
-sidecar_artifact_root = PurePosixPath("/ria-sidecar")
 setup_cmd_tokens_len = 8
 
 

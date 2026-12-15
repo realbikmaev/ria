@@ -558,7 +558,7 @@ def test_run_grade_stages_sidecar_artifacts_and_fails_closed(
 ) -> None:
     workdir = tmp_path / "home"
     workdir.mkdir()
-    sidecar_root = tmp_path / "ria-sidecar"
+    sidecar_root = tmp_path / "sidecar"
     grade_log = tmp_path / "grade.log"
     reward_path = tmp_path / "logs" / "reward.json"
 
@@ -593,8 +593,8 @@ class sdpa_sidecar_grade(task):
                     "judge": sidecar(
                         image=base,
                         artifacts=[
-                            "/ria-sidecar/judge/report.json",
-                            "/ria-sidecar/judge/logs",
+                            "/sidecar/judge/report.json",
+                            "/sidecar/judge/logs",
                         ],
                     )
                 }},

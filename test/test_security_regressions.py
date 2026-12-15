@@ -2207,13 +2207,13 @@ def test_compose_blocks_ports_expose_modal_and_enforces_trap_a(tmp_path: Path) -
     )
     _ = (qa_task_dir / "task.toml").write_text(
         (qa_task_dir / "task.toml").read_text(encoding="utf-8")
-        + '\n[[artifacts]]\nsource = "/ria-sidecar/judge/out.json"\nservice = "judge"\n',
+        + '\n[[artifacts]]\nsource = "/sidecar/judge/out.json"\nservice = "judge"\n',
         encoding="utf-8",
     )
     qa_staged = stage_qa_task(qa_task_dir, tmp_path / "qa_sidecar_staged")
     qa_toml = tomllib.loads((qa_staged / "task.toml").read_text(encoding="utf-8"))
     assert qa_toml["artifacts"] == [
-        {"source": "/ria-sidecar/judge/out.json", "service": "judge"},
+        {"source": "/sidecar/judge/out.json", "service": "judge"},
         {"source": "/home/agent/qa"},
     ]
     assert run_task(qa_staged, agent="oracle", dry_run=True).returncode == 0
@@ -2635,11 +2635,13 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
         orig_toml + '\n[environment]\ndocker_image = "ubuntu:latest"\n',
         orig_toml + '\n[verifier]\ncollect = ["/ria"]\n',
         orig_toml
-        + '\n[[artifacts]]\nsource = "/ria-sidecar/ghost/out.json"\nservice = "ghost"\n',
+        + '\n[[artifacts]]\nsource = "/sidecar/ghost/out.json"\nservice = "ghost"\n',
         orig_toml
-        + '\n[[artifacts]]\nsource = "/ria-sidecar/svc/out.json"\nservice = "svc"\ndestination = "home/agent/qa"\n',
+        + '\n[[artifacts]]\nsource = "/sidecar/svc/out.json"\nservice = "svc"\ndestination = "home/agent/qa"\n',
         orig_toml
-        + '\n[[artifacts]]\nsource = "/ria-sidecar/svc/out.json"\nservice = " svc "\n',
+        + '\n[[artifacts]]\nsource = "/sidecar/svc/out.json"\nservice = " svc "\n',
+        orig_toml
+        + '\n[[artifacts]]\nsource = "/ria-sidecar/svc/out.json"\nservice = "svc"\n',
     ):
         if mutated_toml == orig_toml:
             continue
