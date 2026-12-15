@@ -33,6 +33,7 @@ agy_unset_env_names: tuple[str, ...] = (
     "all_proxy",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
 )
 
 cached_oauth_cls: dict[str, type] = {}

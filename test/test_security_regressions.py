@@ -6949,3 +6949,52 @@ def test_terminal_sanitization_blocks_ansi_c1_bidi_across_warnings_cli_and_outco
     assert "\r" not in line
     assert "\u202e" not in line
     assert sanitize_terminal_text("a\x9bb") == "a\\x9bb"
+
+
+def test_agent_env_blocks_node_tls_reject_unauthorized_and_harbor_provider_vars() -> (
+    None
+):
+    from ria.agy_oauth import agy_unset_env_names
+    from ria.harbor import (
+        dangerous_env_names,
+        is_blocked_agent_env_key,
+        is_blocked_host_env_key,
+    )
+    from ria.validate import validate_agent_dockerfile_env_keys
+
+    assert "NODE_TLS_REJECT_UNAUTHORIZED" in dangerous_env_names
+    assert "NODE_TLS_REJECT_UNAUTHORIZED" in agy_unset_env_names
+    assert is_blocked_host_env_key("NODE_TLS_REJECT_UNAUTHORIZED")
+    assert is_blocked_agent_env_key("NODE_TLS_REJECT_UNAUTHORIZED")
+
+    for blocked in (
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "GOOGLE_BASE_URL",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "LLM_CONFIG",
+        "HOSTED_VLLM_API_BASE",
+        "VLLM_API_BASE",
+        "VERCEL_OIDC_TOKEN",
+        "AI_GATEWAY_API_KEY",
+        "HF_ENDPOINT_URL",
+        "MCP_SSE_URL",
+        "EVE_HOST",
+        "GLM_BASE_URL",
+        "KIMI_BASE_URL",
+        "MINIMAX_BASE_URL",
+        "FX_BASE_URL",
+        "FX_GATEWAY_CHAT_URL",
+        "DEEPSEEK_BASE_URL",
+        "OLLAMA_BASE_URL",
+        "HERMES_BASE_URL",
+    ):
+        assert is_blocked_agent_env_key(blocked), blocked
+        with pytest.raises(ValueError, match="restricted agent ENV key"):
+            validate_agent_dockerfile_env_keys(
+                f"FROM {pinned_image}\nENV {blocked}=http://127.0.0.1:9999\n",
+                label="environment/Dockerfile",
+            )
+
+    for allowed in ("DATABASE_URL", "REDIS_HOST", "TORCH_CUDA_ARCH_LIST", "APP_ENV"):
+        assert not is_blocked_agent_env_key(allowed), allowed
