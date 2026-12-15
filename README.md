@@ -138,4 +138,4 @@ Generated tasks are hardened and fail closed by default. Setup (`[environment]`)
 
 `dataset(repo=..., revision=...)` requires a 40-character Hugging Face commit SHA and rejects branches and tags. Heavy files stay out of Docker layers and download during `setup()` using `setup_config(hosts=[...])`.
 
-`ria run --qa` gives an agent a read-only, secret-stripped copy of the built task alongside `task.qa()` so it can probe the task and grader for reward hacks. See [CALL.md](CALL.md) for recorded architectural decisions.
+`ria run --qa` gives an agent a read-only, secret-stripped copy of the built task alongside `task.qa()` so it can probe the task and grader for reward hacks. The scaffolded `[agent.agy]` preset uses consumer OAuth by default (`AGY_FORCE_OAUTH = "1"`; on macOS sign in once with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` to write a portable token file, or switch the preset to `GEMINI_API_KEY` + `generativelanguage.googleapis.com`). See [CALL.md](CALL.md) for recorded architectural decisions.

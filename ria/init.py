@@ -51,8 +51,8 @@ kwargs = { skip_install = true, disable_web_search = true }
 agent = "antigravity-cli"
 model = "google/gemini-4-neon"
 effort = "xhigh"
-allow_hosts = ["generativelanguage.googleapis.com"]
-env = { GEMINI_API_KEY = "${GEMINI_API_KEY}" }
+allow_hosts = ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com", "aicode.googleapis.com", "oauth2.googleapis.com", "www.googleapis.com"]
+env = { AGY_FORCE_OAUTH = "1" }
 kwargs = { skip_install = true, disable_web_search = false }
 
 [agent.deepseek]

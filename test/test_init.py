@@ -35,8 +35,14 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     assert agents["agy"]["agent"] == "antigravity-cli"
     assert agents["agy"]["model"] == "google/gemini-4-neon"
     assert agents["agy"]["effort"] == "xhigh"
-    assert agents["agy"]["allow_hosts"] == ["generativelanguage.googleapis.com"]
-    assert agents["agy"]["env"] == {"GEMINI_API_KEY": "${GEMINI_API_KEY}"}
+    assert agents["agy"]["allow_hosts"] == [
+        "daily-cloudcode-pa.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "aicode.googleapis.com",
+        "oauth2.googleapis.com",
+        "www.googleapis.com",
+    ]
+    assert agents["agy"]["env"] == {"AGY_FORCE_OAUTH": "1"}
     assert "version" not in agy_kw
     assert agy_kw["skip_install"] is True
     assert agy_kw["disable_web_search"] is False

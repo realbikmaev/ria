@@ -385,14 +385,22 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     assert "disable_web_search=true" in codex.command
     assert "chatgpt.com" in codex.command
 
-    monkeypatch.setenv("GEMINI_API_KEY", "gem-test-key")
+    fake_home = tmp_path / "agy_home"
+    tok_path = fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    tok_path.parent.mkdir(parents=True)
+    _ = tok_path.write_text(
+        '{"auth_method": "consumer", "token": {"access_token": "dummy-oauth-access"}}\n',
+        encoding="utf-8",
+    )
+    tok_path.chmod(0o600)
+    monkeypatch.setenv("HOME", str(fake_home))
     agy = run_task(task_dir, agent="agy", dry_run=True, root=project)
     assert agy.returncode == 0
-    assert "antigravity-cli" in agy.command
-    assert "generativelanguage.googleapis.com" in agy.command
+    assert "ria_agy_oauth:AntigravityOAuthCli" in agy.command
+    assert "daily-cloudcode-pa.googleapis.com" in agy.command
     assert "skip_install=true" in agy.command
     assert "disable_web_search=false" in agy.command
-    assert agy.env_keys == ("GEMINI_API_KEY",)
+    assert agy.env_keys == ("RIA_AGY_OAUTH_TOKEN_PATH",)
 
     oracle = run_task(task_dir, agent="oracle", dry_run=True, root=project)
     assert oracle.command[oracle.command.index("-a") + 1] == "oracle"
@@ -575,6 +583,15 @@ def test_run_preflight_enforces_baked_agents_and_agy_skip_install(
     built = build_tasks(str(pkg / "task.py"), into=project / "tasks", lint=False)
     full_task = built.written[0]
 
+    fake_home = tmp_path / "agy_home_pf"
+    tok_path = fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    tok_path.parent.mkdir(parents=True)
+    _ = tok_path.write_text(
+        '{"auth_method": "consumer", "token": {"refresh_token": "dummy-refresh"}}\n',
+        encoding="utf-8",
+    )
+    tok_path.chmod(0o600)
+    monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("GEMINI_API_KEY", "gem-key")
     ok_agy = run_task(full_task, agent="agy", dry_run=True, root=project)
     assert ok_agy.returncode == 0

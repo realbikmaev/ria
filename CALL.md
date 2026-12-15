@@ -96,14 +96,14 @@
   - For `.antigravity()`: bake `ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"` and emit a post-`render_non_root_user_layer` step creating `$HOME/.local/bin/agy -> /usr/local/bin/agy` for the stage user's passwd home (fail build if a numeric UID has no passwd home).
 - **`ria init` presets and starter (`ria/init.py`).**
   - Drop `version` from `codex`, `claude`, and `agy` presets and set `skip_install = true` on those 3 only (the baked image is the single version source of truth; never pass `skip_install` to `terminus-2`).
-  - `[agent.agy]` uses `GEMINI_API_KEY` (verified live on `agy 1.5.24`):
+  - `[agent.agy]` uses consumer OAuth by default via `ria`'s private `AntigravityOAuthCli` Harbor adapter (verified live on `agy 1.5.24`; `GEMINI_API_KEY` + `allow_hosts = ["generativelanguage.googleapis.com"]` remains supported as an API-key alternative):
     ```toml
     [agent.agy]
     agent = "antigravity-cli"
     model = "google/gemini-4-neon"
     effort = "xhigh"
-    allow_hosts = ["generativelanguage.googleapis.com"]
-    env = { GEMINI_API_KEY = "${GEMINI_API_KEY}" }
+    allow_hosts = ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com", "aicode.googleapis.com", "oauth2.googleapis.com", "www.googleapis.com"]
+    env = { AGY_FORCE_OAUTH = "1" }
     kwargs = { skip_install = true, disable_web_search = false }
     ```
   - `[agent.deepseek]` omits `allow_hosts` so the `terminus-2` container runs 100% `no-network` (LiteLLM executes on the host per `harbor/trial/trial.py:315-317`; verify in live QA smoke).
@@ -302,7 +302,7 @@ Owner ruling (2026-12-15, overruling `clone-carbon-c8`'s closed-schema vanilla M
   1. **Post-agent egress reopen (`#8`):** Harbor reopens container egress to `[environment].network_mode` after agent execution finishes.
   2. **`_ModalDinD` build-policy timing (`modal.py:748, 811`):** outer sandbox applies `[environment].network_mode` before `docker compose build` pulls base layers; CPU VM Compose also lacks a shared-netns loopback mode matching Docker egress control (`modal.py:592-593, 1064-1068`).
   3. **`AntigravityCli` offline install (`antigravity_cli.py:127, 396-463, 1648, 1687`):** `install()` skips `is_requested_version_installed()` and curls unconditionally without `skip_install=true`; `run()` hardcodes `$HOME/.local/bin/agy`.
-  4. **`AntigravityCli` consumer OAuth (`antigravity_cli.py:139-143, 490-516`):** no headless consumer OAuth uploader comparable to `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_AUTH_JSON_PATH`.
+  4. **`AntigravityCli` consumer OAuth (`antigravity_cli.py:139-143, 490-516`):** no headless consumer OAuth uploader comparable to `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_AUTH_JSON_PATH`. `ria` temporarily bridges this via a compact `ria_agy_oauth:AntigravityOAuthCli` adapter staged into a private `0700` `PYTHONPATH` dir when `AGY_FORCE_OAUTH` or `AGY_OAUTH_TOKEN_PATH` is set (validating the host `StoredToken` JSON symlink-free before staging; on macOS run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` to write a portable token file).
   5. **Top-level artifact symlink dereference as `root` (`artifact_handler.py:332-336`, `modal.py:1584,1612`, `tar_transfer.py:194`, `docker_unix.py:292,304`):** `service_is_dir` (`test -d`), Modal `sandbox.filesystem.copy_to_local`, `tar -C <source_dir> .`, and `docker compose cp <dir>/.` run as `root` and follow top-level symlinks, allowing an unprivileged agent to exfiltrate root-only container files and bypass verifier symlink custody checks. Fix requires descriptor-pinned `O_NOFOLLOW` collection as the agent user before host export.
   6. **Modal numeric `int` `user` collapses to `uid=0(root)` (`modal.py:349-354`):** when `isinstance(user, int)`, Harbor builds `su $(getent passwd {user} | cut -d: -f1) -s /bin/bash -c ...`; for any passwd-absent UID, the command substitution expands to empty string so `su -s /bin/bash -c ...` executes as `root` (`uid=0(root) gid=0(root)`). `ria` forbids numeric and `user:group` `agent.user` values across authoring, strict mode, and vanilla `-e modal`.
   7. **Sidecar DNS re-resolution TOCTOU on inference endpoints (`trial.py:318-350`):** `ria` validates `socket.getaddrinfo` records before spawning Harbor on live runs, but Harbor's egress sidecar re-resolves endpoint hostnames independently; a DNS-rebinding domain could return a global IP during preflight and a link-local/private IP to the sidecar. Upstream Harbor must enforce non-global IP filtering inside the egress proxy after DNS resolution.
