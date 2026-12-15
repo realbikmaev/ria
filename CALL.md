@@ -249,6 +249,26 @@
 
 ---
 
+## Call 7 — Inference Endpoint Base URLs and Strict Preset Env Allowlists (`#28`)
+
+Owner ruling (2026-12-15, approving `clone-fable-c7`'s recommendation under generalized Call 5 closed allowlists).
+
+**Problem.** Harbor `0.27.0` (`Trial._network_plan`) promotes inference endpoint env var hostnames into the container egress allowlist even on `no-network` tasks, while `terminus-2` dials them directly from the host process. Suffix-only key detection can miss new provider env names, `http://` and IP literals weaken transport/identity checks, and public-looking DNS names (such as `169.254.169.254.nip.io`) can resolve to non-global IPs.
+
+### Ruling
+- **One endpoint rule for all agents (in-container and `terminus-2`, zero private-endpoint opt-out flags):**
+  - Closed allowlist of endpoint URL keys (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`, `AGY_LLM_GATEWAY_URL`, `OPENAI_API_BASE`, `ANTHROPIC_API_BASE`, `OPENROUTER_API_BASE`) plus known provider `*_HOST` keys in vanilla mode.
+  - Value-based detection: in `[agent.<preset>].env`, reject any non-endpoint key whose value contains `://` or matches an IP/`host[:port]`/hostname shape as an unknown endpoint var; in `[env]`, validate any value starting with `http://` or `https://` (or matching an allowlisted endpoint key) through the same gate while preserving non-HTTP sidecar DSNs (`postgres://`, `redis://`).
+  - Endpoint values must be **`https://` only** (rejecting `http://`), **hostname only** (rejecting all IPv4/IPv6 literals, including global IPs), credential-free, and valid under `validate_allowed_host`.
+  - On live runs (`not dry_run`), resolve each endpoint hostname with `socket.getaddrinfo(hostname, None)` via `resolve_public_endpoint_host` and fail closed if DNS fails or any A/AAAA record is non-global.
+- **Strict per-agent preset allowlists (`ria/run.py`):** in strict mode (`dangerously_allow_vanilla_tasks=False`), close `preset.agent`, `preset.kwargs`, and `[agent.<preset>].env` to explicit per-agent positive allowlists.
+
+### Evidence and overrule lever
+- **Evidence:** `harbor/trial/trial.py:308-350`; `ria/init.py:61` (public HTTPS Experiential Labs endpoint); `clone-fable-c7` (`#344`).
+- **Overrule lever:** If a concrete local-model eval needs `127.0.0.1` / Tailscale vLLM through host-side `terminus-2`, add a `terminus-2`-only `--dangerously-allow-private-endpoint HOST` flag rather than relaxing in-container agents.
+
+---
+
 ## Call 8 — Unconditional Ban on `mcp_servers` (`#43`)
 
 Owner ruling (2026-12-15, overruling `clone-carbon-c8`'s closed-schema vanilla MCP allowlist in favor of simplest/most-secure YAGNI).
@@ -284,3 +304,4 @@ Owner ruling (2026-12-15, overruling `clone-carbon-c8`'s closed-schema vanilla M
   4. **`AntigravityCli` consumer OAuth (`antigravity_cli.py:139-143, 490-516`):** no headless consumer OAuth uploader comparable to `CLAUDE_CODE_OAUTH_TOKEN` or `CODEX_AUTH_JSON_PATH`.
   5. **Top-level artifact symlink dereference as `root` (`artifact_handler.py:332-336`, `modal.py:1584,1612`, `tar_transfer.py:194`, `docker_unix.py:292,304`):** `service_is_dir` (`test -d`), Modal `sandbox.filesystem.copy_to_local`, `tar -C <source_dir> .`, and `docker compose cp <dir>/.` run as `root` and follow top-level symlinks, allowing an unprivileged agent to exfiltrate root-only container files and bypass verifier symlink custody checks. Fix requires descriptor-pinned `O_NOFOLLOW` collection as the agent user before host export.
   6. **Modal numeric `int` `user` collapses to `uid=0(root)` (`modal.py:349-354`):** when `isinstance(user, int)`, Harbor builds `su $(getent passwd {user} | cut -d: -f1) -s /bin/bash -c ...`; for any passwd-absent UID, the command substitution expands to empty string so `su -s /bin/bash -c ...` executes as `root` (`uid=0(root) gid=0(root)`). `ria` forbids numeric and `user:group` `agent.user` values across authoring, strict mode, and vanilla `-e modal`.
+  7. **Sidecar DNS re-resolution TOCTOU on inference endpoints (`trial.py:318-350`):** `ria` validates `socket.getaddrinfo` records before spawning Harbor on live runs, but Harbor's egress sidecar re-resolves endpoint hostnames independently; a DNS-rebinding domain could return a global IP during preflight and a link-local/private IP to the sidecar. Upstream Harbor must enforce non-global IP filtering inside the egress proxy after DNS resolution.

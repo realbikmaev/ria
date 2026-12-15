@@ -1,8 +1,10 @@
 import errno
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -25,7 +27,7 @@ from ria.compose import (
     read_compose_relative_text,
     validate_compose_manifest,
 )
-from ria.container import dockerfile_unpinned_refs_text
+from ria.container import dockerfile_unpinned_refs_text, max_port, min_port
 from ria.fs import (
     has_unsafe_write_mode,
     is_env_secret_filename,
@@ -46,8 +48,14 @@ from ria.fs import (
     write_executable,
 )
 from ria.harbor import (
+    blocked_allowlist_hosts,
+    blocked_allowlist_suffixes,
     has_control_chars,
+    hostname_label_re,
     is_blocked_host_env_key,
+    is_restricted_ip_address,
+    min_hostname_labels,
+    tld_label_re,
     validate_allowed_host,
     validate_allowed_hosts,
 )
@@ -108,6 +116,58 @@ strict_agent_allowed_kwargs: dict[str, frozenset[str]] = {
         }
     ),
 }
+strict_agent_allowed_env: dict[str, frozenset[str]] = {
+    "oracle": frozenset(),
+    "nop": frozenset(),
+    "claude-code": frozenset(
+        {
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_BASE",
+        }
+    ),
+    "codex": frozenset(
+        {
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT_ID",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+        }
+    ),
+    "antigravity-cli": frozenset(
+        {
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "AGY_ADC_AUTH",
+            "AGY_LLM_GATEWAY_URL",
+            "AGY_LLM_GATEWAY_API_KEY",
+            "AGY_LLM_GATEWAY_KEY",
+        }
+    ),
+    "terminus-2": frozenset(
+        {
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_BASE",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_API_BASE",
+            "DEEPSEEK_API_KEY",
+            "EXPERIENTIAL_LABS_TOKEN",
+            "HF_TOKEN",
+        }
+    ),
+}
 blocked_agent_names = frozenset({"acp"})
 blocked_agent_kwarg_names = frozenset(
     {
@@ -149,15 +209,16 @@ blocked_agent_kwarg_suffixes = (
     "_descriptor",
     "_api_key_env",
 )
-endpoint_env_url_suffixes = (
-    "_BASE_URL",
-    "_API_BASE",
-    "_GATEWAY_URL",
-    "_ENDPOINT",
-    "_ENDPOINT_URL",
-    "_API_URL",
-    "_CHAT_URL",
-    "_SERVER_URL",
+endpoint_env_url_names = frozenset(
+    {
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+        "AGY_LLM_GATEWAY_URL",
+        "OPENAI_API_BASE",
+        "ANTHROPIC_API_BASE",
+        "OPENROUTER_API_BASE",
+    }
 )
 endpoint_env_host_names = frozenset(
     {
@@ -307,43 +368,196 @@ def validate_agent_kwarg(key: str, value: str | float | bool) -> None:
                     break
 
 
-def validate_endpoint_env_values(env_map: Mapping[str, str]) -> None:
-    for key, raw_val in env_map.items():
-        upper = key.upper()
-        is_host_var = upper in endpoint_env_host_names
-        if not is_host_var and not upper.endswith(endpoint_env_url_suffixes):
-            continue
-        if (
-            not raw_val
-            or raw_val != raw_val.strip()
-            or has_control_chars(raw_val)
-            or any(ch.isspace() for ch in raw_val)
-        ):
-            raise ValueError(f"invalid endpoint URL in env var {key!r}: {raw_val!r}")
-        parse_target = (
-            f"https://{raw_val}" if is_host_var and "://" not in raw_val else raw_val
+def looks_like_endpoint_value(raw_val: str) -> bool:
+    val = raw_val.strip()
+    if not val:
+        return False
+    if "://" in val:
+        return True
+    if any(ch.isspace() for ch in val) or "/" in val:
+        return False
+    host_part = val
+    if val.startswith("["):
+        bracket_end = val.find("]")
+        if bracket_end <= 1:
+            return False
+        host_part = val[1:bracket_end]
+        rest = val[bracket_end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return False
+        try:
+            _ = ipaddress.ip_address(host_part)
+        except ValueError:
+            return False
+        return True
+    has_port = False
+    if ":" in val:
+        left, sep, right = val.rpartition(":")
+        if sep and right.isdigit():
+            port_num = int(right)
+            if min_port <= port_num <= max_port:
+                host_part = left
+                has_port = True
+            else:
+                return False
+        else:
+            try:
+                _ = ipaddress.ip_address(val)
+            except ValueError:
+                return False
+            return True
+    try:
+        _ = ipaddress.ip_address(host_part)
+    except ValueError:
+        pass
+    else:
+        return True
+    lower = host_part.lower().rstrip(".")
+    if not lower:
+        return False
+    if lower in blocked_allowlist_hosts or lower.endswith(blocked_allowlist_suffixes):
+        return True
+    if has_port:
+        labels = lower.split(".")
+        return all(hostname_label_re.fullmatch(label) for label in labels)
+    if host_part != lower:
+        return False
+    labels = lower.split(".")
+    return (
+        len(labels) >= min_hostname_labels
+        and all(hostname_label_re.fullmatch(label) for label in labels)
+        and tld_label_re.fullmatch(labels[-1]) is not None
+    )
+
+
+def resolve_public_endpoint_host(hostname: str, *, env_key: str) -> None:
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError as err:
+        raise ValueError(
+            f"endpoint host {hostname!r} in env var {env_key!r} failed DNS resolution: {err}"
+        ) from err
+    if not infos:
+        raise ValueError(
+            f"endpoint host {hostname!r} in env var {env_key!r} resolved to no IP addresses"
         )
-        parsed = urllib.parse.urlsplit(parse_target)
-        if parsed.scheme not in {"http", "https"}:
+    for family, _, _, _, sockaddr in infos:
+        if family not in (socket.AF_INET, socket.AF_INET6):
             raise ValueError(
-                f"endpoint URL in env var {key!r} must use http or https: {raw_val!r}"
+                f"endpoint host {hostname!r} in env var {env_key!r} resolved to unsupported address family {family}"
             )
-        if parsed.username is not None or parsed.password is not None:
+        raw_ip = str(sockaddr[0])
+        if "%" in raw_ip:
             raise ValueError(
-                f"endpoint URL in env var {key!r} cannot contain embedded credentials"
+                f"endpoint host {hostname!r} in env var {env_key!r} resolved to scoped address {raw_ip!r}"
             )
         try:
-            _ = parsed.port
+            addr = ipaddress.ip_address(raw_ip)
         except ValueError as err:
             raise ValueError(
-                f"invalid endpoint port in env var {key!r}: {raw_val!r}"
+                f"endpoint host {hostname!r} in env var {env_key!r} resolved to invalid IP {raw_ip!r}"
             ) from err
-        hostname = parsed.hostname
-        if not hostname:
+        if is_restricted_ip_address(addr):
             raise ValueError(
-                f"endpoint URL in env var {key!r} missing hostname: {raw_val!r}"
+                f"endpoint host {hostname!r} in env var {env_key!r} resolved to non-global IP {raw_ip!r}"
             )
-        _ = validate_allowed_host(hostname)
+
+
+def validate_public_endpoint_url(
+    key: str,
+    raw_val: str,
+    *,
+    allow_bare_host: bool,
+    resolve_dns: bool,
+) -> None:
+    if (
+        not raw_val
+        or raw_val != raw_val.strip()
+        or has_control_chars(raw_val)
+        or any(ch.isspace() for ch in raw_val)
+        or "\\" in raw_val
+    ):
+        raise ValueError(f"invalid endpoint URL in env var {key!r}: {raw_val!r}")
+    parse_target = (
+        f"https://{raw_val}" if allow_bare_host and "://" not in raw_val else raw_val
+    )
+    parsed = urllib.parse.urlsplit(parse_target)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"endpoint URL in env var {key!r} must use https: {raw_val!r}")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise ValueError(
+            f"endpoint URL in env var {key!r} cannot contain embedded credentials"
+        )
+    if parsed.netloc.endswith(":"):
+        raise ValueError(
+            f"endpoint URL in env var {key!r} cannot have an empty port: {raw_val!r}"
+        )
+    try:
+        port = parsed.port
+    except ValueError as err:
+        raise ValueError(
+            f"invalid endpoint port in env var {key!r}: {raw_val!r}"
+        ) from err
+    if port is not None and (port < min_port or port > max_port):
+        raise ValueError(f"invalid endpoint port in env var {key!r}: {raw_val!r}")
+    hostname = parsed.hostname
+    if not hostname or "*" in hostname or "[" in parsed.netloc or "]" in parsed.netloc:
+        raise ValueError(
+            f"endpoint URL in env var {key!r} must specify a valid hostname: {raw_val!r}"
+        )
+    try:
+        _ = ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(
+            f"endpoint URL in env var {key!r} must use a hostname, not an IP literal: {raw_val!r}"
+        )
+    _ = validate_allowed_host(hostname)
+    if resolve_dns:
+        resolve_public_endpoint_host(hostname, env_key=key)
+
+
+def validate_endpoint_env_values(
+    shared_env: Mapping[str, str],
+    preset_env: Mapping[str, str] | None = None,
+    *,
+    resolve_dns: bool = False,
+) -> None:
+    for key, raw_val in shared_env.items():
+        upper = key.upper()
+        if upper in endpoint_env_url_names:
+            validate_public_endpoint_url(
+                key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
+            )
+        elif upper in endpoint_env_host_names:
+            validate_public_endpoint_url(
+                key, raw_val, allow_bare_host=True, resolve_dns=resolve_dns
+            )
+        elif raw_val.strip().lower().startswith(("http://", "https://")):
+            validate_public_endpoint_url(
+                key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
+            )
+    if preset_env is None:
+        return
+    for key, raw_val in preset_env.items():
+        upper = key.upper()
+        if upper in endpoint_env_url_names:
+            validate_public_endpoint_url(
+                key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
+            )
+        elif upper in endpoint_env_host_names:
+            validate_public_endpoint_url(
+                key, raw_val, allow_bare_host=True, resolve_dns=resolve_dns
+            )
+        elif looks_like_endpoint_value(raw_val):
+            raise ValueError(
+                f"unknown endpoint env var {key!r} in preset env; value looks like a URL or host[:port]"
+            )
 
 
 class agent_preset(BaseModel):
@@ -1016,6 +1230,7 @@ def build_harbor_command(
     effort: str | None,
     lookup_env: Mapping[str, str],
     shared_env: Mapping[str, str] | None = None,
+    resolve_endpoints: bool = False,
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     cmd = base_harbor_command(
         task_dir, job_dir, agent=preset.agent, env_backend=env_backend
@@ -1039,7 +1254,9 @@ def build_harbor_command(
         ("[env]", expanded_shared),
         (f"[agent.{preset.agent}].env", expanded_preset),
     )
-    validate_endpoint_env_values(explicit_env)
+    validate_endpoint_env_values(
+        expanded_shared, expanded_preset, resolve_dns=resolve_endpoints
+    )
     host_env = select_harbor_host_env(env_backend, os.environ)
     child_env = merge_disjoint_env_maps(
         ("host_env", host_env),
@@ -1339,6 +1556,13 @@ def validate_strict_agent_preset(preset: agent_preset) -> None:
             raise ValueError(
                 f"agent kwarg {key!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_text}); pass --dangerously-allow-vanilla-tasks for custom kwargs"
             )
+    allowed_env = strict_agent_allowed_env[preset.agent]
+    for key in preset.env:
+        if key not in allowed_env:
+            allowed_env_text = ", ".join(sorted(allowed_env)) if allowed_env else "none"
+            raise ValueError(
+                f"agent env var {key!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_env_text}); pass --dangerously-allow-vanilla-tasks to override"
+            )
 
 
 def validate_agent_preset_against_task(
@@ -1501,6 +1725,7 @@ def run_task(
             effort=effort,
             lookup_env=lookup_env,
             shared_env=cfg.env,
+            resolve_endpoints=True,
         )
         allowed_compose_vars = frozenset(cfg.env.keys())
         validate_task_before_harbor(
@@ -1909,7 +2134,7 @@ def run_tests(
     cfg = load_config(config_root) if config_root is not None else ria_config()
     lookup_env = load_env_lookup(config_root)
     expanded_shared = expand_env(cfg.env, lookup_env)
-    validate_endpoint_env_values(expanded_shared)
+    validate_endpoint_env_values(expanded_shared, resolve_dns=True)
     allowed_compose_vars = frozenset(expanded_shared.keys())
     child_env = merge_disjoint_env_maps(
         ("host_env", select_harbor_host_env(env, os.environ)),
