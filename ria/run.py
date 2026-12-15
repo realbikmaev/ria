@@ -112,9 +112,24 @@ endpoint_env_url_suffixes = (
     "_API_BASE",
     "_GATEWAY_URL",
     "_ENDPOINT",
+    "_ENDPOINT_URL",
     "_API_URL",
+    "_CHAT_URL",
+    "_SERVER_URL",
 )
-endpoint_env_host_names = frozenset({"DATABRICKS_HOST", "TETRATE_HOST"})
+endpoint_env_host_names = frozenset(
+    {
+        "DATABRICKS_HOST",
+        "TETRATE_HOST",
+        "OPENAI_HOST",
+        "ANTHROPIC_HOST",
+        "GOOGLE_HOST",
+        "OPENROUTER_HOST",
+        "OLLAMA_HOST",
+        "SNOWFLAKE_HOST",
+        "LANGFUSE_HOST",
+    }
+)
 max_json_kwarg_unwrap_depth = 4
 default_test_jobs = 4
 max_test_jobs = 16
@@ -1248,6 +1263,25 @@ def enter_isolated_harbor_cwd(stack: ExitStack) -> Path:
     return Path(cwd_root)
 
 
+def read_baked_agents_map(
+    task_toml: Mapping[str, object],
+) -> dict[str, str | None] | None:
+    meta = task_toml.get("metadata")
+    if not isinstance(meta, Mapping):
+        return None
+    ria_meta = cast(Mapping[str, object], meta).get("ria")
+    if not isinstance(ria_meta, Mapping):
+        return None
+    raw_agents = cast(Mapping[str, object], ria_meta).get("agents")
+    if raw_agents is None:
+        return None
+    if not isinstance(raw_agents, list) or not all(
+        isinstance(entry, str) for entry in cast(list[object], raw_agents)
+    ):
+        raise ValueError("task.toml metadata.ria.agents must be a list of strings")
+    return parse_baked_agent_specs(cast(list[str], raw_agents))
+
+
 def validate_agent_preset_against_task(
     task_toml: Mapping[str, object],
     *,
@@ -1270,33 +1304,24 @@ def validate_agent_preset_against_task(
             "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network' or 'allowlist'"
         )
 
-    if dangerously_allow_vanilla_tasks or preset.agent in builtin_agents:
+    if preset.agent in builtin_agents:
         return
-    meta = task_toml.get("metadata")
-    if not isinstance(meta, Mapping):
-        return
-    ria_meta = cast(Mapping[str, object], meta).get("ria")
-    if not isinstance(ria_meta, Mapping):
-        return
-    raw_agents = cast(Mapping[str, object], ria_meta).get("agents")
-    if raw_agents is None:
-        return
-    if not isinstance(raw_agents, list) or not all(
-        isinstance(entry, str) for entry in cast(list[object], raw_agents)
-    ):
-        raise ValueError("task.toml metadata.ria.agents must be a list of strings")
-    baked = parse_baked_agent_specs(cast(list[str], raw_agents))
-    if preset.agent not in baked:
-        baked_text = ", ".join(sorted(baked)) if baked else "none"
-        raise ValueError(
-            f"agent {preset.agent!r} is not baked into this task image (baked: {baked_text}); add its builder on image.from_base(...)"
-        )
+    baked = read_baked_agents_map(task_toml)
     if (
         preset.agent == "antigravity-cli"
+        and baked is not None
+        and "antigravity-cli" in baked
         and preset.kwargs.get("skip_install") is not True
     ):
         raise ValueError(
             "antigravity-cli requires kwargs.skip_install = true when baked into the task image"
+        )
+    if dangerously_allow_vanilla_tasks or baked is None:
+        return
+    if preset.agent not in baked:
+        baked_text = ", ".join(sorted(baked)) if baked else "none"
+        raise ValueError(
+            f"agent {preset.agent!r} is not baked into this task image (baked: {baked_text}); add its builder on image.from_base(...)"
         )
     baked_ver = baked[preset.agent]
     requested_ver = preset.kwargs.get("version")

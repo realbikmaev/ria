@@ -3565,6 +3565,12 @@ def test_host_runner_env_url_backend_mcp_agy_tests_job_and_trial_hardening(
         {"AGY_LLM_GATEWAY_URL": "https://metadata.google.internal/v1"},
         {"OPENAI_BASE_URL": "http://127.0.0.1:8000/v1"},
         {"OPENAI_BASE_URL": "https://user:pass@api.openai.com/v1"},
+        {"OPENAI_HOST": "http://169.254.169.254/v1"},
+        {"ANTHROPIC_HOST": "http://169.254.169.254"},
+        {"FX_GATEWAY_CHAT_URL": "http://127.0.0.1:8080"},
+        {"DEVIN_API_SERVER_URL": "http://host.docker.internal:9000"},
+        {"HF_ENDPOINT_URL": "http://169.254.169.254"},
+        {"OLLAMA_HOST": "127.0.0.1:11434"},
     ):
         bad_preset = agent_preset(agent="codex", env=bad_url_env)
         with pytest.raises(ValueError):
@@ -3650,6 +3656,26 @@ env = { GEMINI_API_KEY = "dummy-key" }
     )
     with pytest.raises(ValueError, match="skip_install"):
         _ = run_task(allow_task, agent="agy_noskip", dry_run=True, root=project)
+
+    pub_task = tmp_path / "agy_pub"
+    _ = shutil.copytree(task_dir, pub_task)
+    pub_toml = pub_task / "task.toml"
+    _ = pub_toml.write_text(
+        pub_toml.read_text(encoding="utf-8").replace(
+            'network_mode = "no-network"\nworkdir = "/home/agent"',
+            'network_mode = "public"\nworkdir = "/home/agent"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="skip_install"):
+        _ = run_task(
+            pub_task,
+            agent="agy_noskip",
+            dry_run=True,
+            root=project,
+            dangerously_allow_vanilla_tasks=True,
+        )
 
     ww_tests = tmp_path / "ww_tests"
     (ww_tests / "pass").mkdir(parents=True)
