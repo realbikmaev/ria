@@ -45,6 +45,7 @@ from ria.container import (
     max_port,
     min_port,
     parse_dockerfile,
+    validate_env_key,
 )
 from ria.fs import (
     has_unsafe_write_mode,
@@ -243,7 +244,57 @@ agy_oauth_conflict_keys = frozenset(
 )
 agy_oauth_truthy_values = frozenset({"1", "true"})
 agy_oauth_falsy_values = frozenset({"0", "false", ""})
-blocked_agent_names = frozenset({"acp"})
+native_locked_binary_agents = frozenset({"claude-code", "codex", "antigravity-cli"})
+strict_model_name_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+vanilla_allowed_agents = frozenset(
+    {
+        "oracle",
+        "nop",
+        "claude-code",
+        "cline-cli",
+        "cortex-code",
+        "terminus-2",
+        "aider",
+        "codex",
+        "cursor-cli",
+        "gemini-cli",
+        "antigravity-cli",
+        "rovodev-cli",
+        "goose",
+        "grok-build",
+        "hermes",
+        "junie",
+        "mini-swe-agent",
+        "nemo-agent",
+        "swe-agent",
+        "opencode",
+        "openclaw",
+        "openhands",
+        "openhands-sdk",
+        "antigravity-sdk",
+        "kimi-code",
+        "kimi-cli",
+        "langgraph",
+        "deerflow",
+        "mimo",
+        "mcode",
+        "pi",
+        "qwen-coder",
+        "copilot-cli",
+        "code-puppy",
+        "devin",
+        "trae-agent",
+        "computer-1",
+        "eve",
+        "fx",
+        "fx-dev",
+        "vibe",
+        "muse-code",
+        "strands",
+        "fabric",
+        "opencode-v2",
+    }
+)
 endpoint_env_url_names = frozenset(
     {
         "OPENAI_BASE_URL",
@@ -334,11 +385,11 @@ def validate_agent_identifier(agent: str) -> str:
     if (
         not agent
         or not agent_name_re.fullmatch(agent)
-        or agent in blocked_agent_names
+        or agent not in vanilla_allowed_agents
         or ".." in agent
     ):
         raise ValueError(
-            f"invalid Harbor agent identifier {agent!r}: import paths and registry shorthands are not allowed"
+            f"invalid Harbor agent identifier {agent!r}: only audited container-isolated Harbor agents are allowed"
         )
     return agent
 
@@ -362,6 +413,30 @@ def validate_cli_scalar(value: str, *, label: str) -> str:
     ):
         raise ValueError(f"invalid {label}: {value!r}")
     return value
+
+
+def validate_model_name(value: str) -> str:
+    cleaned = validate_cli_scalar(value, label="agent model")
+    if not strict_model_name_re.fullmatch(cleaned) or ".." in cleaned:
+        raise ValueError(
+            f"invalid agent model {value!r}: contains disallowed characters or '..'"
+        )
+    segments = cleaned.split("/")
+    if any(seg in {"", ".", ".."} for seg in segments):
+        raise ValueError(
+            f"invalid agent model {value!r}: empty or traversal path segment"
+        )
+    return cleaned
+
+
+def validate_effort_value(value: str) -> str:
+    cleaned = validate_cli_scalar(value, label="agent effort")
+    if cleaned not in allowed_reasoning_efforts:
+        allowed = ", ".join(sorted(allowed_reasoning_efforts))
+        raise ValueError(
+            f"invalid agent effort {value!r}: must be one of {{{allowed}}}"
+        )
+    return cleaned
 
 
 def validate_kwarg_value(key: str, value: str | float | bool, kind: kwarg_kind) -> None:
@@ -634,10 +709,12 @@ class agent_preset(BaseModel):
     def check_preset(self) -> Self:
         _ = validate_agent_identifier(self.agent)
         if self.model is not None:
-            _ = validate_cli_scalar(self.model, label="agent model")
+            _ = validate_model_name(self.model)
         if self.effort is not None:
-            _ = validate_cli_scalar(self.effort, label="agent effort")
+            _ = validate_effort_value(self.effort)
         _ = validate_allowed_hosts(self.allow_hosts)
+        for key in self.env:
+            _ = validate_env_key(key, label="agent preset env var")
         for key, value in self.kwargs.items():
             validate_agent_kwarg(self.agent, key, value)
         return self
@@ -651,6 +728,8 @@ class ria_config(BaseModel):
 
     @model_validator(mode="after")
     def reject_builtin_agent_overrides(self) -> Self:
+        for key in self.env:
+            _ = validate_env_key(key, label="ria.toml [env] var")
         shadowed = sorted(name for name in self.agent if name in builtin_agents)
         if shadowed:
             joined = ", ".join(shadowed)
@@ -1135,6 +1214,7 @@ def validate_task_toml_and_dockerfiles(
 
 
 def expand_env_value(key: str, template: str, base_env: Mapping[str, str]) -> str:
+    _ = validate_env_key(key, label="ria.toml env var")
     if is_blocked_host_env_key(key):
         raise ValueError(
             f"ria.toml env cannot set restricted host control variable: {key!r}"
@@ -1510,12 +1590,10 @@ def build_harbor_command(
     )
     resolved_model = model if model is not None else preset.model
     if resolved_model is not None:
-        cmd.extend(["-m", validate_cli_scalar(resolved_model, label="agent model")])
+        cmd.extend(["-m", validate_model_name(resolved_model)])
     resolved_effort = effort if effort is not None else preset.effort
     if resolved_effort is not None:
-        cmd.extend(
-            ["--effort", validate_cli_scalar(resolved_effort, label="agent effort")]
-        )
+        cmd.extend(["--effort", validate_effort_value(resolved_effort)])
     if resolve_endpoints and preset.allow_hosts:
         resolve_allowed_hosts_dns(preset.allow_hosts, label="preset.allow_hosts")
     for host in preset.allow_hosts:
@@ -1909,13 +1987,15 @@ def validate_strict_agent_preset(
                         f"ria.toml [env].{key} cannot alias host env var {src_name!r} in strict mode; use identity passthrough ${{{key}}}"
                     )
     effective_model = resolved_model if resolved_model is not None else preset.model
-    if (
-        effective_model is not None
-        and "/" in effective_model
-        and policy.model_providers
-    ):
-        provider = effective_model.split("/", 1)[0].lower()
-        if provider not in policy.model_providers:
+    if effective_model is not None and policy.model_providers:
+        _ = validate_model_name(effective_model)
+        if "/" not in effective_model:
+            allowed_prov = ", ".join(sorted(policy.model_providers))
+            raise ValueError(
+                f"model {effective_model!r} must use explicit 'provider/model' format for {preset.agent!r} in strict mode (allowed providers: {allowed_prov}); pass --dangerously-allow-vanilla-tasks to override"
+            )
+        provider, _, model_suffix = effective_model.partition("/")
+        if provider.lower() not in policy.model_providers or not model_suffix:
             allowed_prov = ", ".join(sorted(policy.model_providers))
             raise ValueError(
                 f"model provider {provider!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_prov}); pass --dangerously-allow-vanilla-tasks to override"
@@ -1939,11 +2019,11 @@ def validate_agent_preset_against_task(
     if (
         isinstance(env_net, str)
         and env_net.strip().lower() in {"no-network", "allowlist"}
-        and preset.agent == "antigravity-cli"
+        and preset.agent in native_locked_binary_agents
         and preset.kwargs.get("skip_install") is not True
     ):
         raise ValueError(
-            "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network' or 'allowlist'"
+            f"{preset.agent} requires kwargs.skip_install = true when [environment].network_mode is 'no-network' or 'allowlist'"
         )
 
     if not dangerously_allow_vanilla_tasks:
@@ -1956,13 +2036,13 @@ def validate_agent_preset_against_task(
         return
     baked = read_baked_agents_map(task_toml)
     if (
-        preset.agent == "antigravity-cli"
+        preset.agent in native_locked_binary_agents
         and baked is not None
-        and "antigravity-cli" in baked
+        and preset.agent in baked
         and preset.kwargs.get("skip_install") is not True
     ):
         raise ValueError(
-            "antigravity-cli requires kwargs.skip_install = true when baked into the task image"
+            f"{preset.agent} requires kwargs.skip_install = true when baked into the task image"
         )
     if dangerously_allow_vanilla_tasks:
         return

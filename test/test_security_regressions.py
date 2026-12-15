@@ -1398,7 +1398,10 @@ HIJACK = "1"
         "SSH_ASKPASS",
         "SSH_AUTH_SOCK",
     ):
-        with pytest.raises(ValueError, match="restricted host control variable"):
+        with pytest.raises(
+            ValueError,
+            match="restricted host control variable|invalid ria.toml env var",
+        ):
             _ = expand_env({bad_env: "x"}, {})
 
     project = init_project("sdpa", into=tmp_path / "proj")
@@ -3630,7 +3633,10 @@ def test_host_runner_env_url_backend_mcp_agy_tests_job_and_trial_hardening(
         "SWEAGENT_COMPLETION_KWARGS",
         "AGY_CLI_DISABLE_AUTO_UPDATE",
     ):
-        with pytest.raises(ValueError, match="restricted host control variable"):
+        with pytest.raises(
+            ValueError,
+            match="restricted host control variable|invalid ria.toml env var",
+        ):
             _ = expand_env({bad_env: "x"}, {})
 
     with pytest.raises(ValidationError, match="not allowed for 'swe-agent'"):
@@ -4815,6 +4821,7 @@ UNREFERENCED_VAR = "alpha"
 [agent.cc_bad_provider]
 agent = "claude-code"
 model = "openrouter/anthropic/claude-opus-5-5"
+kwargs = { skip_install = true }
 
 [agent.cc_ok]
 agent = "claude-code"
@@ -4825,11 +4832,12 @@ kwargs = { skip_install = true }
 agent = "claude-code"
 model = "anthropic/claude-opus-5-5"
 env = { ANTHROPIC_API_KEY = "${WANDB_API_KEY}" }
+kwargs = { skip_install = true }
 
 [agent.cc_unbaked_ver]
 agent = "claude-code"
 model = "anthropic/claude-opus-5-5"
-kwargs = { version = "2.1.332", skip_install = false }
+kwargs = { version = "2.1.332", skip_install = true }
 """,
         encoding="utf-8",
     )
@@ -6998,3 +7006,82 @@ def test_agent_env_blocks_node_tls_reject_unauthorized_and_harbor_provider_vars(
 
     for allowed in ("DATABASE_URL", "REDIS_HOST", "TORCH_CUDA_ARCH_LIST", "APP_ENV"):
         assert not is_blocked_agent_env_key(allowed), allowed
+
+
+def test_strict_slashless_models_env_keys_agent_allowlist_effort_and_vanilla_skip_install(
+    tmp_path: Path,
+) -> None:
+    from ria.run import expand_env_value, ria_config
+
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_minimal_task(project, "allowlist_task")
+
+    for bad_agent in ("acp", "dspy-rlm", "terminus", "terminus-1", "unknown-future"):
+        with pytest.raises(ValidationError):
+            _ = agent_preset(agent=bad_agent)
+
+    for bad_key in ("X\nLD_PRELOAD", " LD_PRELOAD", "PATH ", "\x1b[1AFAKE"):
+        with pytest.raises(ValidationError):
+            _ = ria_config(env={bad_key: "1"})
+        with pytest.raises(ValidationError):
+            _ = agent_preset(agent="oracle", env={bad_key: "1"})
+        with pytest.raises(ValueError, match="invalid ria.toml env var"):
+            _ = expand_env_value(bad_key, "1", {})
+
+    for bad_model in (
+        "gemini/../../evil_path?injected=1#frag",
+        "openai/gpt-5?foo=bar",
+        "openai/gpt-5#frag",
+        "openai//gpt-5",
+        "openai/gpt-5/",
+        "/openai/gpt-5",
+        "openai/gpt;id",
+        "openai/gpt'quote",
+    ):
+        with pytest.raises(ValidationError):
+            _ = agent_preset(agent="codex", model=bad_model)
+        with pytest.raises(ValueError, match="invalid agent model"):
+            _ = run_task(
+                task_dir, agent="codex", model=bad_model, dry_run=True, root=project
+            )
+
+    with pytest.raises(ValidationError):
+        _ = agent_preset(agent="codex", effort="ultra;id")
+    with pytest.raises(ValueError, match="invalid agent effort"):
+        _ = run_task(
+            task_dir, agent="codex", effort="turbo", dry_run=True, root=project
+        )
+
+    _ = (project / "ria.toml").write_text(
+        """[agent.term_slashless]
+agent = "terminus-2"
+model = "command-r-08-2024"
+
+[agent.cc_slashless]
+agent = "claude-code"
+model = "gpt-4o"
+kwargs = { skip_install = true }
+
+[agent.cc_van_noskip]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+
+[agent.cx_van_noskip]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+""",
+        encoding="utf-8",
+    )
+    for preset_name in ("term_slashless", "cc_slashless"):
+        with pytest.raises(ValueError, match="explicit 'provider/model'"):
+            _ = run_task(task_dir, agent=preset_name, dry_run=True, root=project)
+
+    for preset_name in ("cc_van_noskip", "cx_van_noskip"):
+        with pytest.raises(ValueError, match="skip_install"):
+            _ = run_task(
+                task_dir,
+                agent=preset_name,
+                dry_run=True,
+                root=project,
+                dangerously_allow_vanilla_tasks=True,
+            )
