@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from ria.agent import parse_baked_agent_specs
 from ria.codegen import (
     allowed_ria_bins,
     harbor_schema_version,
@@ -22,6 +23,7 @@ from ria.container import (
     is_digest_pinned_ref,
     max_port,
     min_port,
+    validate_env_key,
 )
 from ria.fs import (
     exec_bit_mask,
@@ -45,7 +47,40 @@ from ria.harbor import (
 
 strict_network_modes = frozenset({"no-network", "allowlist"})
 canonical_compose_filename = "docker-compose.yaml"
+strict_root_keys = frozenset(
+    {
+        "schema_version",
+        "metadata",
+        "artifacts",
+        "environment",
+        "agent",
+        "verifier",
+    }
+)
+strict_metadata_ria_keys = frozenset({"agents"})
+strict_resource_keys = frozenset(
+    {"cpus", "gpus", "gpu_types", "memory_mb", "storage_mb"}
+)
+strict_agent_keys = frozenset({"user", "timeout_sec", "network_mode", "allowed_hosts"})
+strict_environment_keys = (
+    frozenset({"network_mode", "allowed_hosts", "workdir", "env", "healthcheck"})
+    | strict_resource_keys
+)
 strict_healthcheck_keys = frozenset({"command", "timeout_sec", "retries"})
+strict_verifier_keys = frozenset(
+    {
+        "environment_mode",
+        "user",
+        "timeout_sec",
+        "network_mode",
+        "allowed_hosts",
+        "env",
+        "environment",
+    }
+)
+strict_verifier_environment_keys = (
+    frozenset({"network_mode", "allowed_hosts", "workdir"}) | strict_resource_keys
+)
 strict_artifact_keys = frozenset({"source", "service"})
 setup_cmd_tokens_len = 8
 max_mcp_servers = 32
@@ -68,6 +103,81 @@ def is_positive_finite_number(value: object) -> bool:
         and math.isfinite(value)
         and value > 0
     )
+
+
+def check_strict_allowed_keys(
+    table: Mapping[str, object],
+    *,
+    allowed: frozenset[str],
+    label: str,
+    violations: list[str],
+    already_reported: frozenset[str] = empty_str_set,
+) -> None:
+    unknown = sorted(
+        key for key in table if key not in allowed and key not in already_reported
+    )
+    if unknown:
+        joined = ", ".join(repr(key) for key in unknown)
+        violations.append(
+            f"task.toml {label} uses unsupported key(s) in strict mode: {joined}"
+        )
+
+
+def check_strict_resource_fields(
+    table: Mapping[str, object], *, label: str, violations: list[str]
+) -> None:
+    if "cpus" in table and not is_positive_finite_number(table["cpus"]):
+        violations.append(f"task.toml [{label}].cpus must be a positive finite number")
+    raw_gpus = table.get("gpus")
+    gpus_val: int | None = None
+    if "gpus" in table:
+        if isinstance(raw_gpus, bool) or not isinstance(raw_gpus, int) or raw_gpus < 0:
+            violations.append(
+                f"task.toml [{label}].gpus must be a non-negative integer"
+            )
+        else:
+            gpus_val = raw_gpus
+    if "gpu_types" in table:
+        raw_types = table["gpu_types"]
+        if not isinstance(raw_types, list) or not all(
+            isinstance(item, str) and bool(item.strip())
+            for item in cast(list[object], raw_types)
+        ):
+            violations.append(
+                f"task.toml [{label}].gpu_types must be a list of non-empty strings"
+            )
+        elif cast(list[object], raw_types) and (gpus_val is None or gpus_val <= 0):
+            violations.append(f"task.toml [{label}].gpu_types requires gpus > 0")
+    for field in ("memory_mb", "storage_mb"):
+        if field in table:
+            val = table[field]
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                violations.append(
+                    f"task.toml [{label}].{field} must be a positive integer"
+                )
+
+
+def check_strict_env_table(
+    table: Mapping[str, object], *, label: str, violations: list[str]
+) -> None:
+    if "env" not in table:
+        return
+    raw_env = table["env"]
+    if not isinstance(raw_env, Mapping):
+        violations.append(f"task.toml [{label}].env must be a table of strings")
+        return
+    for key, val in cast(Mapping[object, object], raw_env).items():
+        if not isinstance(key, str):
+            violations.append(f"task.toml [{label}].env keys must be strings")
+            continue
+        try:
+            _ = validate_env_key(key, label=f"task.toml [{label}].env")
+        except ValueError as err:
+            violations.append(str(err))
+        if not isinstance(val, str):
+            violations.append(
+                f"task.toml [{label}].env[{key!r}] value must be a string"
+            )
 
 
 def paths_overlap(left: PurePosixPath, right: PurePosixPath) -> bool:
@@ -398,6 +508,12 @@ def check_strict_agent_table(
         violations.append("task.toml missing required [agent] table")
         return
     agent_map = cast(Mapping[str, object], agent_table)
+    check_strict_allowed_keys(
+        agent_map,
+        allowed=strict_agent_keys,
+        label="[agent]",
+        violations=violations,
+    )
     agent_user = agent_map.get("user")
     if not isinstance(agent_user, (str, int)):
         violations.append("task.toml [agent].user is required")
@@ -424,6 +540,25 @@ def check_strict_environment_table(
         violations.append("task.toml missing required [environment] table")
         return None, None, None
     env_map = cast(Mapping[str, object], env_table)
+    reported_env_keys: set[str] = set()
+    if env_map.get("docker_image") is not None:
+        violations.append(
+            "task.toml [environment].docker_image is forbidden in strict mode"
+        )
+        reported_env_keys.add("docker_image")
+    raw_mcp = env_map.get("mcp_servers")
+    if raw_mcp is not None and raw_mcp != []:
+        violations.append(
+            "task.toml [environment].mcp_servers is forbidden in strict mode"
+        )
+        reported_env_keys.add("mcp_servers")
+    check_strict_allowed_keys(
+        env_map,
+        allowed=strict_environment_keys,
+        label="[environment]",
+        violations=violations,
+        already_reported=frozenset(reported_env_keys),
+    )
     agent_workdir: PurePosixPath | None = None
     raw_wd = env_map.get("workdir")
     if not isinstance(raw_wd, str) or not raw_wd.strip():
@@ -436,15 +571,8 @@ def check_strict_environment_table(
         except ValueError as err:
             violations.append(f"task.toml [environment].workdir invalid: {err}")
     _ = check_strict_network_fields(env_map, label="environment", violations=violations)
-    if env_map.get("docker_image") is not None:
-        violations.append(
-            "task.toml [environment].docker_image is forbidden in strict mode"
-        )
-    raw_mcp = env_map.get("mcp_servers")
-    if raw_mcp is not None and raw_mcp != []:
-        violations.append(
-            "task.toml [environment].mcp_servers is forbidden in strict mode"
-        )
+    check_strict_resource_fields(env_map, label="environment", violations=violations)
+    check_strict_env_table(env_map, label="environment", violations=violations)
 
     hc_table = env_map.get("healthcheck")
     if not isinstance(hc_table, Mapping):
@@ -485,6 +613,17 @@ def check_strict_verifier_table(
         violations.append("task.toml missing required [verifier] table")
         return None
     verifier_map = cast(Mapping[str, object], verifier_table)
+    reported_v_keys: set[str] = set()
+    if verifier_map.get("collect") is not None:
+        violations.append("task.toml [verifier].collect is forbidden in strict mode")
+        reported_v_keys.add("collect")
+    check_strict_allowed_keys(
+        verifier_map,
+        allowed=strict_verifier_keys,
+        label="[verifier]",
+        violations=violations,
+        already_reported=frozenset(reported_v_keys),
+    )
     if verifier_map.get("environment_mode") != "separate":
         violations.append("task.toml [verifier].environment_mode must be 'separate'")
     verifier_user = verifier_map.get("user")
@@ -502,14 +641,42 @@ def check_strict_verifier_table(
     v_mode, v_hosts = check_strict_network_fields(
         verifier_map, label="verifier", violations=violations
     )
-    if verifier_map.get("collect") is not None:
-        violations.append("task.toml [verifier].collect is forbidden in strict mode")
+    check_strict_env_table(verifier_map, label="verifier", violations=violations)
 
     v_env_table = verifier_map.get("environment")
     if not isinstance(v_env_table, Mapping):
         violations.append("task.toml missing required [verifier.environment] table")
         return None
     v_env_map = cast(Mapping[str, object], v_env_table)
+    reported_ve_keys: set[str] = set()
+    if v_env_map.get("docker_image") is not None:
+        violations.append(
+            "task.toml [verifier.environment].docker_image is forbidden in strict mode"
+        )
+        reported_ve_keys.add("docker_image")
+    if v_env_map.get("env") is not None:
+        violations.append(
+            "task.toml [verifier.environment].env is forbidden in strict mode"
+        )
+        reported_ve_keys.add("env")
+    if v_env_map.get("healthcheck") is not None:
+        violations.append(
+            "task.toml [verifier.environment].healthcheck is forbidden in strict mode"
+        )
+        reported_ve_keys.add("healthcheck")
+    raw_vmcp = v_env_map.get("mcp_servers")
+    if raw_vmcp is not None and raw_vmcp != []:
+        violations.append(
+            "task.toml [verifier.environment].mcp_servers is forbidden in strict mode"
+        )
+        reported_ve_keys.add("mcp_servers")
+    check_strict_allowed_keys(
+        v_env_map,
+        allowed=strict_verifier_environment_keys,
+        label="[verifier.environment]",
+        violations=violations,
+        already_reported=frozenset(reported_ve_keys),
+    )
     verifier_workdir: PurePosixPath | None = None
     raw_vwd = v_env_map.get("workdir")
     if not isinstance(raw_vwd, str) or not raw_vwd.strip():
@@ -534,23 +701,9 @@ def check_strict_verifier_table(
         violations.append(
             "task.toml [verifier.environment].allowed_hosts must match [verifier].allowed_hosts"
         )
-    if v_env_map.get("docker_image") is not None:
-        violations.append(
-            "task.toml [verifier.environment].docker_image is forbidden in strict mode"
-        )
-    if v_env_map.get("env") is not None:
-        violations.append(
-            "task.toml [verifier.environment].env is forbidden in strict mode"
-        )
-    if v_env_map.get("healthcheck") is not None:
-        violations.append(
-            "task.toml [verifier.environment].healthcheck is forbidden in strict mode"
-        )
-    raw_vmcp = v_env_map.get("mcp_servers")
-    if raw_vmcp is not None and raw_vmcp != []:
-        violations.append(
-            "task.toml [verifier.environment].mcp_servers is forbidden in strict mode"
-        )
+    check_strict_resource_fields(
+        v_env_map, label="verifier.environment", violations=violations
+    )
     return verifier_workdir
 
 
@@ -733,30 +886,74 @@ def check_strict_bundle_structure(
         os.close(tests_fd)
 
 
+def check_strict_metadata_table(
+    task_toml: Mapping[str, object], violations: list[str]
+) -> str | None:
+    metadata = task_toml.get("metadata")
+    if not isinstance(metadata, Mapping):
+        violations.append("task.toml missing required [metadata] table")
+        return None
+    meta_map = cast(Mapping[str, object], metadata)
+    if "harbor" in meta_map:
+        violations.append("task.toml [metadata].harbor is forbidden in strict mode")
+    if "ria" in meta_map:
+        raw_ria = meta_map["ria"]
+        if not isinstance(raw_ria, Mapping):
+            violations.append("task.toml [metadata.ria] must be a table")
+        else:
+            ria_map = cast(Mapping[str, object], raw_ria)
+            check_strict_allowed_keys(
+                ria_map,
+                allowed=strict_metadata_ria_keys,
+                label="[metadata.ria]",
+                violations=violations,
+            )
+            if "agents" in ria_map:
+                raw_agents = ria_map["agents"]
+                if not isinstance(raw_agents, list) or not all(
+                    isinstance(entry, str) for entry in cast(list[object], raw_agents)
+                ):
+                    violations.append(
+                        "task.toml [metadata.ria].agents must be a list of strings"
+                    )
+                else:
+                    try:
+                        _ = parse_baked_agent_specs(cast(list[str], raw_agents))
+                    except ValueError as err:
+                        violations.append(
+                            f"task.toml [metadata.ria].agents invalid: {err}"
+                        )
+    raw_id = meta_map.get("task_id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        violations.append("task.toml missing required metadata.task_id")
+        return None
+    try:
+        return validate_task_id(raw_id)
+    except ValueError as err:
+        violations.append(f"task.toml metadata.task_id invalid: {err}")
+        return None
+
+
 def collect_strict_task_violations(
     target: Path, task_toml: Mapping[str, object]
 ) -> list[str]:
     """Return every violated strict `ria` task invariant (empty list means compliant)."""
     violations: list[str] = []
+    reported_root_keys: set[str] = set()
+    if "steps" in task_toml:
+        violations.append("task.toml [[steps]] is forbidden in strict mode")
+        reported_root_keys.add("steps")
+    check_strict_allowed_keys(
+        task_toml,
+        allowed=strict_root_keys,
+        label="root",
+        violations=violations,
+        already_reported=frozenset(reported_root_keys),
+    )
     if task_toml.get("schema_version") != harbor_schema_version:
         violations.append(f"task.toml schema_version must be {harbor_schema_version!r}")
 
-    task_id: str | None = None
-    metadata = task_toml.get("metadata")
-    if not isinstance(metadata, Mapping):
-        violations.append("task.toml missing required [metadata] table")
-    else:
-        raw_id = cast(Mapping[str, object], metadata).get("task_id")
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            violations.append("task.toml missing required metadata.task_id")
-        else:
-            try:
-                task_id = validate_task_id(raw_id)
-            except ValueError as err:
-                violations.append(f"task.toml metadata.task_id invalid: {err}")
-
-    if "steps" in task_toml:
-        violations.append("task.toml [[steps]] is forbidden in strict mode")
+    task_id = check_strict_metadata_table(task_toml, violations)
 
     check_strict_agent_table(task_toml, violations)
     agent_workdir, hc_ria_bin, hc_task_spec = check_strict_environment_table(
