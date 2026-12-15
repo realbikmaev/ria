@@ -18,13 +18,10 @@ sha256_digest_re = re.compile(r"[0-9a-f]{64}")
 env_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 buildkit_ws = " \t\x0b\x0c\r"
 buildkit_ws_set = frozenset(buildkit_ws)
-parser_directive_re = re.compile(
-    r"^[ \t\x0b\x0c\r]*#[ \t\x0b\x0c\r]*([A-Za-z][A-Za-z0-9]*)[ \t\x0b\x0c\r]*=[ \t\x0b\x0c\r]*(.*?)[ \t\x0b\x0c\r]*$"
-)
-c_syntax_directive_re = re.compile(
-    r"^[ \t\x0b\x0c\r]*//[ \t\x0b\x0c\r]*([A-Za-z][A-Za-z0-9]*)[ \t\x0b\x0c\r]*=[ \t\x0b\x0c\r]*(.*?)[ \t\x0b\x0c\r]*$"
-)
+parser_directive_key_re = re.compile(r"^([A-Za-z][A-Za-z0-9]*)\s*=\s*(.*)$")
 valid_dockerfile_directives = frozenset({"syntax", "escape", "check"})
+remote_add_schemes = ("http://", "https://", "git://", "ssh://", "ftp://")
+scp_git_source_re = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:.+")
 oci_ref_name_re = re.compile(
     r"^(?:[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$"
 )
@@ -111,22 +108,64 @@ def check_syntax_directive_value(val: str, unpinned_directives: list[str]) -> No
         unpinned_directives.append(val or empty_syntax_directive_sentinel)
 
 
+def match_directive_line(line: str, *, prefix: str) -> tuple[str, str] | None:
+    stripped = line.lstrip()
+    if not stripped.startswith(prefix):
+        return None
+    after = stripped[len(prefix) :].lstrip()
+    matched = parser_directive_key_re.match(after)
+    if matched is None:
+        return None
+    return matched.group(1).lower(), matched.group(2).strip()
+
+
+def detect_comment_syntax_directive(
+    lines: Sequence[str], *, prefix: str, unpinned_directives: list[str]
+) -> tuple[bool, bool]:
+    seen: set[str] = set()
+    saw_any = False
+    for line in lines:
+        parsed = match_directive_line(line, prefix=prefix)
+        if parsed is None:
+            break
+        key, val = parsed
+        if key not in valid_dockerfile_directives or key in seen:
+            break
+        saw_any = True
+        seen.add(key)
+        if key == "syntax":
+            check_syntax_directive_value(val, unpinned_directives)
+            return True, True
+    return saw_any, False
+
+
 def detect_json_syntax_directive(
-    raw_lines: Sequence[str], unpinned_directives: list[str]
+    lines: Sequence[str], unpinned_directives: list[str]
 ) -> None:
-    joined = "\n".join(raw_lines).lstrip(buildkit_ws + "\n")
+    joined = "\n".join(lines).lstrip()
     if not joined.startswith("{"):
         return
+    root_pairs: list[list[tuple[str, object]]] = []
+
+    def capture_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        root_pairs.append(pairs)
+        return dict(pairs)
+
     try:
-        parsed = cast(object, json.loads(joined))
+        parsed = cast(object, json.loads(joined, object_pairs_hook=capture_pairs))
     except (json.JSONDecodeError, RecursionError):
         return
-    if isinstance(parsed, dict):
-        parsed_map = cast(dict[object, object], parsed)
-        if "syntax" in parsed_map:
-            raw_val = parsed_map["syntax"]
-            val_str = raw_val.strip() if isinstance(raw_val, str) else str(raw_val)
-            check_syntax_directive_value(val_str, unpinned_directives)
+    if not isinstance(parsed, dict) or not root_pairs:
+        return
+    top_pairs = root_pairs[-1]
+    syntax_vals = [val for key, val in top_pairs if key == "syntax"]
+    if not syntax_vals:
+        return
+    if len(syntax_vals) > 1:
+        unpinned_directives.append(empty_syntax_directive_sentinel)
+    for raw_val in syntax_vals:
+        val_str = raw_val.strip() if isinstance(raw_val, str) else str(raw_val)
+        check_syntax_directive_value(val_str, unpinned_directives)
 
 
 def parse_dockerfile_directives(
@@ -134,27 +173,26 @@ def parse_dockerfile_directives(
 ) -> tuple[str, list[str], int]:
     escape_char = "\\"
     unpinned_directives: list[str] = []
+    directive_start = 1 if (raw_lines and raw_lines[0].startswith("#!")) else 0
+    post_shebang = raw_lines[directive_start:]
+
+    saw_hash, found_syntax = detect_comment_syntax_directive(
+        post_shebang, prefix="#", unpinned_directives=unpinned_directives
+    )
+    if not found_syntax and not saw_hash:
+        _, found_syntax = detect_comment_syntax_directive(
+            post_shebang, prefix="//", unpinned_directives=unpinned_directives
+        )
+    if not found_syntax:
+        detect_json_syntax_directive(post_shebang, unpinned_directives)
+
     seen_directives: set[str] = set()
-    detect_json_syntax_directive(raw_lines, unpinned_directives)
-    idx = 0
-    if raw_lines and raw_lines[0].startswith("#!"):
-        idx = 1
+    idx = directive_start
     while idx < len(raw_lines):
-        match = parser_directive_re.match(raw_lines[idx])
-        if match is None:
-            c_match = c_syntax_directive_re.match(raw_lines[idx])
-            if (
-                c_match is not None
-                and c_match.group(1).lower() == "syntax"
-                and "syntax" not in seen_directives
-            ):
-                seen_directives.add("syntax")
-                val = c_match.group(2).strip(buildkit_ws)
-                check_syntax_directive_value(val, unpinned_directives)
-                idx += 1
+        parsed = match_directive_line(raw_lines[idx], prefix="#")
+        if parsed is None:
             break
-        key = match.group(1).lower()
-        val = match.group(2).strip(buildkit_ws)
+        key, val = parsed
         if key not in valid_dockerfile_directives or key in seen_directives:
             break
         seen_directives.add(key)
@@ -162,8 +200,6 @@ def parse_dockerfile_directives(
             if val not in {"\\", "`"}:
                 break
             escape_char = val
-        elif key == "syntax":
-            check_syntax_directive_value(val, unpinned_directives)
         idx += 1
     return escape_char, unpinned_directives, idx
 
@@ -229,13 +265,20 @@ def is_heredoc_boundary(line: str, idx: int, start_offset: int, opcode: str) -> 
         return prev.isspace()
     if prev in heredoc_run_pre_chars:
         return True
-    return is_ascii_digits(prev) and (
-        idx - 1 == start_offset or line[idx - 2] in heredoc_run_pre_chars
-    )
+    pos = idx - 1
+    while pos >= start_offset and is_ascii_digits(line[pos]):
+        pos -= 1
+    if pos == idx - 1:
+        return False
+    return pos < start_offset or line[pos] in heredoc_run_pre_chars
 
 
 def read_heredoc_delimiter(
-    line: str, pos: int, *, escape_char: str = "\\"
+    line: str,
+    pos: int,
+    *,
+    escape_char: str = "\\",
+    stop_on_brace: bool = False,
 ) -> tuple[str, int] | None:
     n = len(line)
     while pos < n and line[pos] in buildkit_ws_set:
@@ -280,7 +323,7 @@ def read_heredoc_delimiter(
             parts.append(line[pos + 1])
             pos += 2
             continue
-        if ch in heredoc_stop_chars:
+        if ch in heredoc_stop_chars or (stop_on_brace and ch == "}"):
             break
         parts.append(ch)
         pos += 1
@@ -337,6 +380,21 @@ def skip_double_quoted_segment(
     return idx
 
 
+def parse_dockerfile_json_array(body: str) -> list[str] | None:
+    cleaned = body.strip()
+    if not (cleaned.startswith("[") and cleaned.endswith("]")):
+        return None
+    try:
+        parsed = cast(object, json.loads(cleaned))
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    if isinstance(parsed, list) and all(
+        isinstance(item, str) for item in cast(list[object], parsed)
+    ):
+        return cast(list[str], parsed)
+    return None
+
+
 def extract_heredoc_delimiters(
     line: str, *, escape_char: str = "\\"
 ) -> list[tuple[str, bool]]:
@@ -344,11 +402,17 @@ def extract_heredoc_delimiters(
     if header is None:
         return []
     opcode, start_offset = header
+    remaining_body, _, _ = split_instruction_flags_and_body(
+        line[start_offset:], escape_char=escape_char
+    )
+    if parse_dockerfile_json_array(remaining_body) is not None:
+        return []
     word_esc = escape_char if opcode in {"COPY", "ADD"} else "\\"
     found: list[tuple[str, bool]] = []
     idx = start_offset
     n = len(line)
     in_single = False
+    brace_depth = 0
     while idx < n:
         ch = line[idx]
         if in_single:
@@ -356,18 +420,28 @@ def extract_heredoc_delimiters(
                 in_single = False
             idx += 1
             continue
-        if ch == "'":
-            in_single = True
-            idx += 1
-            continue
-        if ch == '"':
-            idx = skip_double_quoted_segment(
-                line,
-                idx + 1,
-                escape_char=word_esc,
-                track_param_braces=opcode == "RUN",
-            )
-            continue
+        if opcode == "RUN":
+            if line[idx : idx + 2] == "${":
+                brace_depth += 1
+                idx += 2
+                continue
+            if ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+                idx += 1
+                continue
+        if brace_depth == 0:
+            if ch == "'":
+                in_single = True
+                idx += 1
+                continue
+            if ch == '"':
+                idx = skip_double_quoted_segment(
+                    line,
+                    idx + 1,
+                    escape_char=word_esc,
+                    track_param_braces=opcode == "RUN",
+                )
+                continue
         if ch == word_esc and idx + 1 < n:
             idx += 2
             continue
@@ -390,7 +464,12 @@ def extract_heredoc_delimiters(
             if pos < n and line[pos] == "-":
                 strip_tabs = True
                 pos += 1
-            parsed = read_heredoc_delimiter(line, pos, escape_char=word_esc)
+            parsed = read_heredoc_delimiter(
+                line,
+                pos,
+                escape_char=word_esc,
+                stop_on_brace=brace_depth > 0,
+            )
             if parsed is not None:
                 delim, end_pos = parsed
                 found.append((delim, strip_tabs))
@@ -527,49 +606,123 @@ def unquote_flag_value(raw: str) -> str:
     return cleaned
 
 
-def split_instruction_flags(rest: str, *, escape_char: str = "\\") -> list[str]:
+def split_instruction_flags_and_body(
+    rest: str, *, escape_char: str = "\\"
+) -> tuple[str, list[str], str | None]:
     tokens: list[str] = []
     n = len(rest)
     idx = 0
     while idx < n:
-        while idx < n and rest[idx] in buildkit_ws_set:
+        while idx < n and rest[idx].isspace():
             idx += 1
         if idx >= n or not rest.startswith("--", idx):
             break
-        start = idx
-        in_single = False
-        in_double = False
+        word_start = idx
+        buf: list[str] = []
+        in_quote: str | None = None
+        escaped = False
+        saw_quote_or_escape = False
         while idx < n:
             ch = rest[idx]
-            if in_single:
-                if ch == "'":
-                    in_single = False
+            if escaped:
+                buf.append(ch)
+                escaped = False
                 idx += 1
                 continue
-            if in_double:
-                if ch == escape_char and idx + 1 < n:
-                    idx += 2
-                    continue
-                if ch == '"':
-                    in_double = False
+            if ch == escape_char:
+                escaped = True
+                saw_quote_or_escape = True
                 idx += 1
                 continue
-            if ch == "'":
-                in_single = True
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                else:
+                    buf.append(ch)
                 idx += 1
                 continue
-            if ch == '"':
-                in_double = True
+            if ch in {"'", '"'}:
+                in_quote = ch
+                saw_quote_or_escape = True
                 idx += 1
                 continue
-            if ch == escape_char and idx + 1 < n:
-                idx += 2
-                continue
-            if ch in buildkit_ws_set:
+            if ch.isspace():
                 break
+            buf.append(ch)
             idx += 1
-        tokens.append(rest[start:idx])
+        if in_quote is not None or escaped:
+            return rest[idx:], tokens, rest[word_start:idx]
+        word = "".join(buf)
+        if word == "--" and not saw_quote_or_escape:
+            break
+        tokens.append(word)
+    return rest[idx:], tokens, None
+
+
+def split_instruction_flags(rest: str, *, escape_char: str = "\\") -> list[str]:
+    _, tokens, malformed = split_instruction_flags_and_body(
+        rest, escape_char=escape_char
+    )
+    if malformed is not None:
+        tokens.append(malformed)
     return tokens
+
+
+def is_remote_add_source(source: str) -> bool:
+    cleaned = source.strip().strip("\"'")
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith(remote_add_schemes):
+        return True
+    base = lower.split("#", 1)[0].split("?", 1)[0]
+    if base.endswith(".git"):
+        return True
+    return scp_git_source_re.match(cleaned) is not None
+
+
+def extract_add_remote_sources(remaining_body: str) -> list[str]:
+    json_args = parse_dockerfile_json_array(remaining_body)
+    operands = json_args if json_args is not None else remaining_body.split()
+    if not operands:
+        return []
+    candidates = operands[:-1] if len(operands) >= 2 else operands
+    return [src for src in candidates if is_remote_add_source(src)]
+
+
+def dockerfile_remote_add_sources_text(text: str) -> tuple[str, ...]:
+    parsed = parse_dockerfile(text)
+    found: list[str] = []
+    for entry in parsed.entries:
+        if entry.kind != "instruction":
+            continue
+        line = entry.logical_line
+        first = dockerfile_opcode_re.match(line)
+        if first is None:
+            continue
+        opcode = first.group(1).upper()
+        rest = line[first.end() :]
+        if opcode == "ONBUILD":
+            second = dockerfile_opcode_re.match(rest)
+            if second is None:
+                continue
+            opcode = second.group(1).upper()
+            rest = rest[second.end() :]
+        if opcode == "ADD":
+            remaining_body, _, _ = split_instruction_flags_and_body(
+                rest, escape_char=parsed.escape_char
+            )
+            found.extend(extract_add_remote_sources(remaining_body))
+    return tuple(found)
+
+
+def ensure_no_remote_add_sources(sources: Sequence[str], *, label: str) -> None:
+    if not sources:
+        return
+    refs = ", ".join(repr(src) for src in sources)
+    raise ValueError(
+        f"{label} uses forbidden remote ADD source(s): {refs}; fetch assets explicitly inside a pinned build instead"
+    )
 
 
 def extract_mount_from_sources(tokens: Sequence[str]) -> list[str]:
@@ -579,7 +732,7 @@ def extract_mount_from_sources(tokens: Sequence[str]) -> list[str]:
             break
         if not tok.lower().startswith(run_mount_flag_prefix):
             continue
-        spec = unquote_flag_value(tok[len(run_mount_flag_prefix) :])
+        spec = tok[len(run_mount_flag_prefix) :].strip()
         try:
             rows = list(csv.reader([spec], strict=True))
         except csv.Error:
@@ -654,17 +807,25 @@ def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
                     if stage_name_re.fullmatch(stage_name):
                         stages.add(stage_name)
             case "COPY" | "ADD":
-                for tok in split_instruction_flags(
+                remaining_body, flags, malformed = split_instruction_flags_and_body(
                     rest, escape_char=parsed.escape_char
-                ):
+                )
+                if malformed is not None:
+                    unpinned.append(malformed)
+                for tok in flags:
                     if not tok.lower().startswith(copy_from_flag_prefix):
                         continue
                     source = unquote_flag_value(tok[len(copy_from_flag_prefix) :])
                     check_external_source(source, stages, stage_count, unpinned)
+                if opcode == "ADD":
+                    unpinned.extend(extract_add_remote_sources(remaining_body))
             case "RUN":
-                for source in extract_mount_from_sources(
-                    split_instruction_flags(rest, escape_char=parsed.escape_char)
-                ):
+                _, flags, malformed = split_instruction_flags_and_body(
+                    rest, escape_char=parsed.escape_char
+                )
+                if malformed is not None:
+                    unpinned.append(malformed)
+                for source in extract_mount_from_sources(flags):
                     check_external_source(source, stages, stage_count, unpinned)
             case _:
                 pass

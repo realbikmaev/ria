@@ -18,7 +18,9 @@ from ria.compose import compose_filenames, parse_compose_manifest
 from ria.container import (
     buildkit_ws,
     buildkit_ws_set,
+    dockerfile_remote_add_sources_text,
     dockerfile_unpinned_refs_text,
+    ensure_no_remote_add_sources,
     ensure_refs_pinned,
     env_key_re,
     is_digest_pinned_ref,
@@ -1326,6 +1328,10 @@ def validate_task_hard_invariants(
                 )
                 if is_agent_env_dir:
                     validate_agent_dockerfile_env_keys(df_text, label=rel_label)
+                ensure_no_remote_add_sources(
+                    dockerfile_remote_add_sources_text(df_text),
+                    label=rel_label,
+                )
                 ensure_refs_pinned(
                     dockerfile_unpinned_refs_text(df_text),
                     label=rel_label,

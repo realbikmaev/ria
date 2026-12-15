@@ -38,7 +38,9 @@ from ria.compose import (
     validate_compose_manifest,
 )
 from ria.container import (
+    dockerfile_remote_add_sources_text,
     dockerfile_unpinned_refs_text,
+    ensure_no_remote_add_sources,
     ensure_refs_pinned,
     max_port,
     min_port,
@@ -947,9 +949,14 @@ def check_custom_compose_dockerfile_pinned(
         dockerfile_rel=dockerfile_rel,
     )
     rel_path = PurePosixPath(context_rel) / PurePosixPath(dockerfile_rel)
+    df_label = f"{subdir_label}/{rel_path.as_posix()}"
+    ensure_no_remote_add_sources(
+        dockerfile_remote_add_sources_text(df_text),
+        label=df_label,
+    )
     ensure_refs_pinned(
         dockerfile_unpinned_refs_text(df_text),
-        label=f"{subdir_label}/{rel_path.as_posix()}",
+        label=df_label,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
     )
 
