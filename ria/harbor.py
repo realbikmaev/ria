@@ -1,6 +1,7 @@
 import ipaddress
 import math
 import re
+import socket
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, Self, cast
@@ -81,6 +82,12 @@ blocked_allowlist_hosts = frozenset(
         "host.docker.internal",
         "gateway.docker.internal",
         "host.containers.internal",
+        "nip.io",
+        "sslip.io",
+        "xip.io",
+        "localtest.me",
+        "lvh.me",
+        "vcap.me",
     }
 )
 blocked_allowlist_suffixes = (
@@ -93,6 +100,12 @@ blocked_allowlist_suffixes = (
     ".home.arpa",
     ".arpa",
     ".svc",
+    ".nip.io",
+    ".sslip.io",
+    ".xip.io",
+    ".localtest.me",
+    ".lvh.me",
+    ".vcap.me",
 )
 
 reserved_metadata_keys = frozenset({"task_id", "harbor", "ria"})
@@ -499,6 +512,58 @@ def validate_allowed_host(host: str) -> str:
 
 def validate_allowed_hosts(hosts: Sequence[str]) -> list[str]:
     return [validate_allowed_host(host) for host in hosts]
+
+
+def resolve_public_dns_host(
+    hostname: str, *, label: str, allow_nxdomain: bool = False
+) -> None:
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror as err:
+        if allow_nxdomain:
+            return
+        raise ValueError(
+            f"{label} host {hostname!r} failed DNS resolution: {err}"
+        ) from err
+    except OSError as err:
+        raise ValueError(
+            f"{label} host {hostname!r} failed DNS resolution: {err}"
+        ) from err
+    if not infos:
+        if allow_nxdomain:
+            return
+        raise ValueError(f"{label} host {hostname!r} resolved to no IP addresses")
+    for family, _, _, _, sockaddr in infos:
+        if family not in (socket.AF_INET, socket.AF_INET6):
+            raise ValueError(
+                f"{label} host {hostname!r} resolved to unsupported address family {family}"
+            )
+        raw_ip = str(sockaddr[0])
+        if "%" in raw_ip:
+            raise ValueError(
+                f"{label} host {hostname!r} resolved to scoped address {raw_ip!r}"
+            )
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError as err:
+            raise ValueError(
+                f"{label} host {hostname!r} resolved to invalid IP {raw_ip!r}"
+            ) from err
+        if is_restricted_ip_address(addr):
+            raise ValueError(
+                f"{label} host {hostname!r} resolved to non-global IP {raw_ip!r}"
+            )
+
+
+def resolve_allowed_hosts_dns(hosts: Sequence[str], *, label: str) -> None:
+    for raw_host in hosts:
+        if is_restricted_ip_or_network(raw_host) is not None:
+            continue
+        lowered = raw_host.lower().rstrip(".")
+        if lowered.startswith("*."):
+            resolve_public_dns_host(lowered[2:], label=label, allow_nxdomain=True)
+        else:
+            resolve_public_dns_host(lowered, label=label, allow_nxdomain=False)
 
 
 def validate_stage_workdir(workdir: str, *, allow_system: bool) -> str:

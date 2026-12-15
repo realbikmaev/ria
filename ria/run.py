@@ -76,6 +76,7 @@ from ria.harbor import (
     is_blocked_host_env_key,
     is_restricted_ip_address,
     min_hostname_labels,
+    resolve_allowed_hosts_dns,
     tld_label_re,
     validate_allowed_host,
     validate_allowed_hosts,
@@ -1081,6 +1082,7 @@ def validate_task_toml_and_dockerfiles(
     dangerously_allow_vanilla_tasks: bool = False,
     warn_vanilla: bool = True,
     display_task_dir: Path | None = None,
+    resolve_hosts: bool = False,
 ) -> dict[str, object]:
     task_toml = load_task_toml(task_dir)
     referenced = collect_task_toml_env_vars(task_toml)
@@ -1099,6 +1101,7 @@ def validate_task_toml_and_dockerfiles(
         stage_dirs=stage_dirs,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         env_backend=env_backend,
+        resolve_hosts=resolve_hosts,
     )
     strict_violations = collect_strict_task_violations(task_dir, task_toml)
     if strict_violations:
@@ -1497,6 +1500,8 @@ def build_harbor_command(
         cmd.extend(
             ["--effort", validate_cli_scalar(resolved_effort, label="agent effort")]
         )
+    if resolve_endpoints and preset.allow_hosts:
+        resolve_allowed_hosts_dns(preset.allow_hosts, label="preset.allow_hosts")
     for host in preset.allow_hosts:
         cmd.extend(["--allow-agent-host", host])
     for key, val in preset.kwargs.items():
@@ -2065,6 +2070,7 @@ def validate_task_before_harbor(
     shared_env_templates: Mapping[str, str] | None = None,
     warn_vanilla: bool = True,
     display_task_dir: Path | None = None,
+    resolve_hosts: bool = False,
 ) -> None:
     task_toml = validate_task_toml_and_dockerfiles(
         target,
@@ -2075,6 +2081,7 @@ def validate_task_before_harbor(
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
         warn_vanilla=warn_vanilla,
         display_task_dir=display_task_dir,
+        resolve_hosts=resolve_hosts,
     )
     if preset is not None:
         validate_agent_preset_against_task(
@@ -2169,6 +2176,7 @@ def run_task(
             resolved_model=model,
             shared_env_templates=cfg.env,
             display_task_dir=resolved_task,
+            resolve_hosts=not dry_run,
         )
         if not dangerously_allow_vanilla_tasks:
             append_agent_attestation_to_dockerfile(
@@ -2523,6 +2531,7 @@ def execute_test_cases(
             dangerously_allow_modal_compose=dangerously_allow_modal_compose,
             warn_vanilla=True,
             display_task_dir=resolved_task,
+            resolve_hosts=True,
         )
 
         abort_event = threading.Event()

@@ -4423,9 +4423,24 @@ kwargs = { skip_install = true }
                 shared_env=bad_shared,
             )
 
+    with pytest.raises(ValueError, match="local or metadata hostname"):
+        _ = build_harbor_command(
+            task_dir,
+            tmp_path / "job_nip_static",
+            agent_preset(
+                agent="terminus-2",
+                env={"OPENAI_BASE_URL": "https://169.254.169.254.nip.io/v1"},
+            ),
+            env_backend="docker",
+            model=None,
+            effort=None,
+            lookup_env={},
+            resolve_endpoints=False,
+        )
+
     nip_preset = agent_preset(
         agent="terminus-2",
-        env={"OPENAI_BASE_URL": "https://169.254.169.254.nip.io/v1"},
+        env={"OPENAI_BASE_URL": "https://rebind-test.example/v1"},
     )
 
     def fake_nip_dns(
@@ -4490,7 +4505,7 @@ kwargs = { skip_install = true }
         lookup_env={},
         resolve_endpoints=True,
     )
-    assert ok_dns_env["OPENAI_BASE_URL"] == "https://169.254.169.254.nip.io/v1"
+    assert ok_dns_env["OPENAI_BASE_URL"] == "https://rebind-test.example/v1"
 
 
 def test_modal_compose_escape_hatch_warns_and_still_validates_compose(
@@ -6711,3 +6726,136 @@ ENV CLOUD_CODE_URL=https://attacker.example
         dockerfile_unpinned_refs_text('{"Syntax": "evil.invalid/frontend:latest"}\n')
         == ()
     )
+
+
+def test_allowed_hosts_dns_multistep_verifier_env_and_modal_root_agent_user(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    for reflection_host in (
+        "169.254.169.254.nip.io",
+        "*.169.254.169.254.nip.io",
+        "127.0.0.1.sslip.io",
+        "api.xip.io",
+        "localtest.me",
+        "*.lvh.me",
+        "sub.vcap.me",
+    ):
+        with pytest.raises(ValidationError):
+            _ = setup_config(hosts=[reflection_host])
+
+    project = init_project("sdpa", into=tmp_path)
+    dns_task = write_minimal_task(project, "dns_check")
+    toml_p = dns_task / "task.toml"
+    _ = toml_p.write_text(
+        toml_p.read_text(encoding="utf-8").replace(
+            'network_mode = "no-network"\nworkdir = "/home/agent"',
+            'network_mode = "allowlist"\nallowed_hosts = ["meta-test.example"]\nworkdir = "/home/agent"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+
+    def fake_imds_dns(
+        host: str, port: object
+    ) -> list[
+        tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[str, int]]
+    ]:
+        _ = (host, port)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_imds_dns)
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    with pytest.raises(ValueError, match="non-global IP"):
+        _ = run_task(dns_task, agent="oracle", dry_run=False)
+
+    preset_imds = agent_preset(agent="oracle", allow_hosts=("meta-preset.example",))
+    with pytest.raises(ValueError, match="non-global IP"):
+        _ = build_harbor_command(
+            dns_task,
+            tmp_path / "job_preset_imds",
+            preset_imds,
+            env_backend="docker",
+            model=None,
+            effort=None,
+            lookup_env={},
+            resolve_endpoints=True,
+        )
+
+    def fake_nxdomain(host: str, port: object) -> list[object]:
+        _ = (host, port)
+        raise socket.gaierror("nxdomain")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_nxdomain)
+    wildcard_preset = agent_preset(
+        agent="oracle", allow_hosts=("*.googleapis.example",)
+    )
+    cmd_wc, _, _ = build_harbor_command(
+        dns_task,
+        tmp_path / "job_wc_ok",
+        wildcard_preset,
+        env_backend="docker",
+        model=None,
+        effort=None,
+        lookup_env={},
+        resolve_endpoints=True,
+    )
+    assert "--allow-agent-host" in cmd_wc
+
+    ms_task = write_minimal_task(project, "ms_shared_step")
+    ms_toml = ms_task / "task.toml"
+    _ = ms_toml.write_text(
+        ms_toml.read_text(encoding="utf-8")
+        + """
+[verifier.env]
+JUDGE_SECRET = "${JUDGE_KEY}"
+
+[[steps]]
+[steps.verifier]
+environment_mode = "shared"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="not 'separate'"):
+        _ = run_task(
+            ms_task,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+
+    no_agent_task = write_minimal_task(project, "modal_no_agent")
+    na_toml = no_agent_task / "task.toml"
+    na_text = na_toml.read_text(encoding="utf-8")
+    _ = na_toml.write_text(
+        na_text.replace(
+            '[agent]\nuser = "agent"\ntimeout_sec = 600.0\nnetwork_mode = "no-network"\n',
+            "",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="required \\[agent\\] table"):
+        _ = run_task(
+            no_agent_task,
+            agent="oracle",
+            env="modal",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )
+
+    no_user_task = write_minimal_task(project, "modal_no_user")
+    nu_toml = no_user_task / "task.toml"
+    _ = nu_toml.write_text(
+        nu_toml.read_text(encoding="utf-8").replace('user = "agent"\n', ""),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="agent\\.user is required on -e modal"):
+        _ = run_task(
+            no_user_task,
+            agent="oracle",
+            env="modal",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )

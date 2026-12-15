@@ -37,6 +37,7 @@ from ria.fs import (
 from ria.harbor import (
     has_control_chars,
     is_blocked_agent_env_key,
+    resolve_allowed_hosts_dns,
     sidecar_artifact_root,
     validate_agent_env_key,
     validate_agent_user,
@@ -938,7 +939,9 @@ def collect_strict_task_violations(
     return violations
 
 
-def validate_allowed_hosts_field(table: Mapping[str, object], *, label: str) -> None:
+def validate_allowed_hosts_field(
+    table: Mapping[str, object], *, label: str, resolve_hosts: bool = False
+) -> None:
     allowed_hosts = table.get("allowed_hosts")
     if allowed_hosts is None:
         return
@@ -948,7 +951,9 @@ def validate_allowed_hosts_field(table: Mapping[str, object], *, label: str) -> 
         raise ValueError(
             f"task.toml {label}.allowed_hosts must be a list of host strings"
         )
-    _ = validate_allowed_hosts(cast(list[str], allowed_hosts))
+    normalized = validate_allowed_hosts(cast(list[str], allowed_hosts))
+    if resolve_hosts:
+        resolve_allowed_hosts_dns(normalized, label=f"task.toml {label}.allowed_hosts")
 
 
 def validate_docker_image_pin(
@@ -968,10 +973,39 @@ def validate_docker_image_pin(
             )
 
 
+def resolve_root_verifier_mode(task_toml: Mapping[str, object]) -> str:
+    verifier_table = task_toml.get("verifier")
+    if isinstance(verifier_table, Mapping):
+        v_map = cast(Mapping[str, object], verifier_table)
+        raw_mode = v_map.get("environment_mode")
+        if isinstance(raw_mode, str) and raw_mode:
+            return raw_mode
+        if isinstance(v_map.get("environment"), Mapping):
+            return "separate"
+    return "shared"
+
+
+def resolve_step_verifier_mode(
+    step_map: Mapping[str, object], *, root_mode: str
+) -> str:
+    verifier_table = step_map.get("verifier")
+    if isinstance(verifier_table, Mapping):
+        v_map = cast(Mapping[str, object], verifier_table)
+        raw_mode = v_map.get("environment_mode")
+        if isinstance(raw_mode, str) and raw_mode:
+            return raw_mode
+        if isinstance(v_map.get("environment"), Mapping):
+            return "separate"
+    return root_mode
+
+
 def reject_non_separate_verifier_env(
-    verifier_map: Mapping[str, object], *, label: str
+    verifier_map: Mapping[str, object],
+    *,
+    label: str,
+    effective_mode: str,
 ) -> None:
-    if verifier_map.get("environment_mode") == "separate":
+    if effective_mode == "separate":
         return
     raw_env = verifier_map.get("env")
     if isinstance(raw_env, Mapping) and bool(cast(Mapping[object, object], raw_env)):
@@ -1172,10 +1206,19 @@ def validate_agent_dockerfile_env_keys(df_text: str, *, label: str) -> None:
                 )
 
 
-def validate_modal_agent_user(agent_map: Mapping[str, object], *, label: str) -> None:
+def validate_modal_agent_user(
+    agent_map: Mapping[str, object],
+    *,
+    label: str,
+    require_explicit: bool = False,
+) -> None:
     raw_user = agent_map.get("user")
     match raw_user:
         case None:
+            if require_explicit:
+                raise ValueError(
+                    f"task.toml {label}.user is required on -e modal and must be a named non-root POSIX username"
+                )
             return
         case bool() | int() | str():
             try:
@@ -1237,13 +1280,24 @@ def validate_stage_hard_invariants(
     prefix: str,
     dangerously_allow_unpinned_containers: bool,
     env_backend: str = "docker",
+    is_root: bool = False,
+    effective_verifier_mode: str = "shared",
+    resolve_hosts: bool = False,
 ) -> None:
     agent_table = container_map.get("agent")
     if isinstance(agent_table, Mapping):
         agent_map = cast(Mapping[str, object], agent_table)
-        validate_allowed_hosts_field(agent_map, label=f"{prefix}agent")
+        validate_allowed_hosts_field(
+            agent_map, label=f"{prefix}agent", resolve_hosts=resolve_hosts
+        )
         if env_backend == "modal":
-            validate_modal_agent_user(agent_map, label=f"{prefix}agent")
+            validate_modal_agent_user(
+                agent_map, label=f"{prefix}agent", require_explicit=is_root
+            )
+    elif env_backend == "modal" and is_root:
+        raise ValueError(
+            "task.toml missing required [agent] table with explicit non-root 'user' on -e modal"
+        )
     solution_table = container_map.get("solution")
     if isinstance(solution_table, Mapping):
         sol_map = cast(Mapping[str, object], solution_table)
@@ -1251,7 +1305,9 @@ def validate_stage_hard_invariants(
     env_table = container_map.get("environment")
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
-        validate_allowed_hosts_field(env_map, label=f"{prefix}environment")
+        validate_allowed_hosts_field(
+            env_map, label=f"{prefix}environment", resolve_hosts=resolve_hosts
+        )
         validate_stage_env_keys(
             env_map, label=f"{prefix}environment", is_agent_env=True
         )
@@ -1263,15 +1319,25 @@ def validate_stage_hard_invariants(
     verifier_table = container_map.get("verifier")
     if isinstance(verifier_table, Mapping):
         v_map = cast(Mapping[str, object], verifier_table)
-        reject_non_separate_verifier_env(v_map, label=f"{prefix}verifier")
-        validate_allowed_hosts_field(v_map, label=f"{prefix}verifier")
+        reject_non_separate_verifier_env(
+            v_map,
+            label=f"{prefix}verifier",
+            effective_mode=effective_verifier_mode,
+        )
+        validate_allowed_hosts_field(
+            v_map, label=f"{prefix}verifier", resolve_hosts=resolve_hosts
+        )
         validate_stage_env_keys(v_map, label=f"{prefix}verifier")
         if env_backend == "modal":
             validate_modal_verifier_user(v_map, label=f"{prefix}verifier")
         v_env_table = v_map.get("environment")
         if isinstance(v_env_table, Mapping):
             ve_map = cast(Mapping[str, object], v_env_table)
-            validate_allowed_hosts_field(ve_map, label=f"{prefix}verifier.environment")
+            validate_allowed_hosts_field(
+                ve_map,
+                label=f"{prefix}verifier.environment",
+                resolve_hosts=resolve_hosts,
+            )
             validate_stage_env_keys(ve_map, label=f"{prefix}verifier.environment")
             validate_docker_image_pin(
                 ve_map,
@@ -1286,25 +1352,46 @@ def validate_task_hard_invariants(
     stage_dirs: Sequence[tuple[str, Path]],
     dangerously_allow_unpinned_containers: bool,
     env_backend: str = "docker",
+    resolve_hosts: bool = False,
 ) -> None:
     """Validate security invariants that remain hard-forbidden even in vanilla mode."""
     validate_no_mcp_servers(task_toml)
+    root_verifier_mode = resolve_root_verifier_mode(task_toml)
+    raw_steps = task_toml.get("steps")
+    step_maps: list[tuple[int, Mapping[str, object], str]] = []
+    if isinstance(raw_steps, list):
+        for idx, step_obj in enumerate(cast(list[object], raw_steps)):
+            if isinstance(step_obj, Mapping):
+                step_map = cast(Mapping[str, object], step_obj)
+                step_mode = resolve_step_verifier_mode(
+                    step_map, root_mode=root_verifier_mode
+                )
+                step_maps.append((idx, step_map, step_mode))
+    effective_root_verifier_mode = (
+        "shared"
+        if root_verifier_mode != "separate"
+        or any(step_mode != "separate" for _, _, step_mode in step_maps)
+        else "separate"
+    )
     validate_stage_hard_invariants(
         task_toml,
         prefix="",
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         env_backend=env_backend,
+        is_root=True,
+        effective_verifier_mode=effective_root_verifier_mode,
+        resolve_hosts=resolve_hosts,
     )
-    raw_steps = task_toml.get("steps")
-    if isinstance(raw_steps, list):
-        for idx, step_obj in enumerate(cast(list[object], raw_steps)):
-            if isinstance(step_obj, Mapping):
-                validate_stage_hard_invariants(
-                    cast(Mapping[str, object], step_obj),
-                    prefix=f"steps[{idx}].",
-                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                    env_backend=env_backend,
-                )
+    for idx, step_map, step_mode in step_maps:
+        validate_stage_hard_invariants(
+            step_map,
+            prefix=f"steps[{idx}].",
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            env_backend=env_backend,
+            is_root=False,
+            effective_verifier_mode=step_mode,
+            resolve_hosts=resolve_hosts,
+        )
     for subdir_label, sub_dir in stage_dirs:
         is_agent_env_dir = subdir_label == "environment" or subdir_label.endswith(
             "/environment"
