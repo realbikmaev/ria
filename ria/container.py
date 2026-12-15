@@ -15,12 +15,18 @@ from ria.fs import read_regular_text
 sha256_prefix = "@sha256:"
 sha256_digest_re = re.compile(r"[0-9a-f]{64}")
 env_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-parser_directive_re = re.compile(r"^[ \t]*#[ \t]*([A-Za-z]+)[ \t]*=[ \t]*(.*?)[ \t]*$")
-dockerfile_opcode_re = re.compile(r"^[ \t]*([^\s]+)(?:[ \t]+|$)")
+buildkit_ws = " \t\x0b\x0c\r"
+buildkit_ws_set = frozenset(buildkit_ws)
+parser_directive_re = re.compile(
+    r"^[ \t\x0b\x0c\r]*#[ \t\x0b\x0c\r]*([A-Za-z]+)[ \t\x0b\x0c\r]*=[ \t\x0b\x0c\r]*(.*?)[ \t\x0b\x0c\r]*$"
+)
+dockerfile_opcode_re = re.compile(
+    r"^[ \t\x0b\x0c\r]*([^ \t\x0b\x0c\r]+)(?:[ \t\x0b\x0c\r]+|$)"
+)
 stage_name_re = re.compile(r"[a-z][a-z0-9._-]*")
 heredoc_instructions = frozenset({"RUN", "COPY", "ADD"})
-heredoc_stop_chars = frozenset(" \t\r\n'\"&|;<>()")
-heredoc_run_pre_chars = frozenset(" \t;&|(!{}")
+heredoc_stop_chars = frozenset(" \t\x0b\x0c\r\n'\"&|;<>()")
+heredoc_run_pre_chars = frozenset(" \t\x0b\x0c\r;&|(!{}")
 unterminated_heredoc_sentinel = "<unterminated heredoc>"
 empty_syntax_directive_sentinel = "<empty syntax directive>"
 min_port = 1
@@ -99,7 +105,7 @@ def parse_dockerfile_directives(
         if match is None:
             break
         key = match.group(1).lower()
-        val = match.group(2).strip(" \t")
+        val = match.group(2).strip(buildkit_ws)
         if key in seen_directives:
             break
         seen_directives.add(key)
@@ -181,7 +187,7 @@ def is_heredoc_boundary(line: str, idx: int, start_offset: int, opcode: str) -> 
 
 def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
     n = len(line)
-    while pos < n and line[pos] in {" ", "\t"}:
+    while pos < n and line[pos] in buildkit_ws_set:
         pos += 1
     if pos >= n:
         return None
@@ -345,21 +351,21 @@ def parse_dockerfile(text: str) -> parsed_dockerfile:
     total = len(raw_lines)
     while idx < total:
         line = raw_lines[idx]
-        stripped_ascii = line.strip(" \t")
+        stripped_ascii = line.strip(buildkit_ws)
         if not stripped_ascii or stripped_ascii.startswith("#"):
             entries.append(dockerfile_entry(kind="passthrough", raw_lines=(line,)))
             idx += 1
             continue
         group: list[str] = [line]
         parts: list[str] = []
-        chunk, continued = strip_trailing_escape(line.lstrip(" \t"), escape_char)
+        chunk, continued = strip_trailing_escape(line.lstrip(buildkit_ws), escape_char)
         parts.append(chunk)
         idx += 1
         while continued and idx < total:
             nxt = raw_lines[idx]
             group.append(nxt)
             idx += 1
-            nxt_stripped = nxt.strip(" \t")
+            nxt_stripped = nxt.strip(buildkit_ws)
             if not nxt_stripped or nxt_stripped.startswith("#"):
                 continue
             nxt_chunk, continued = strip_trailing_escape(nxt, escape_char)
@@ -421,7 +427,7 @@ def split_instruction_flags(rest: str) -> list[str]:
     n = len(rest)
     idx = 0
     while idx < n:
-        while idx < n and rest[idx] in {" ", "\t"}:
+        while idx < n and rest[idx] in buildkit_ws_set:
             idx += 1
         if idx >= n or not rest.startswith("--", idx):
             break
@@ -433,7 +439,7 @@ def split_instruction_flags(rest: str) -> list[str]:
                 in_double = not in_double
                 idx += 1
                 continue
-            if not in_double and ch in {" ", "\t"}:
+            if not in_double and ch in buildkit_ws_set:
                 break
             idx += 1
         tokens.append(rest[start:idx])

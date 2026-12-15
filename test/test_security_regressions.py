@@ -2817,9 +2817,36 @@ FROM spoof_emptyq
         f"# check=skip=all\n# escape=`\nFROM {pinned_image}\nRUN true # \\\nFROM evil:9\n",
         f"# syntax=evil.invalid/frontend:2 @sha256:{pinned_digest}\nFROM {pinned_image}\n",
         f"# syntax=docker/dockerfile@sha256:{pinned_digest} trailing\nFROM {pinned_image}\n",
+        "FROM\x0cevil:10\n",
+        "FROM\x0bevil:11\n",
+        "FROM\revil:12\n",
+        "\x0cFROM evil:13\n",
+        f"FROM {pinned_image}\nCOPY\x0c--from=evil:14 /a /b\n",
+        f"FROM {pinned_image}\nCOPY --link\x0c--from=evil:15 /a /b\n",
+        f"FROM {pinned_image}\nRUN\x0c--mount=type=bind,from=evil:16,target=/m true\n",
+        f"FROM {pinned_image}\nONBUILD\x0cRUN --mount=type=bind,from=evil:17,target=/m true\n",
+        f"#\x0cescape=`\nFROM {pinned_image}\nRUN true # \\\nFROM evil:18\n",
+        f"\x0c# escape=`\nFROM {pinned_image}\nRUN true # \\\nFROM evil:19\n",
+        f"FROM {pinned_image}\nCOPY\x0c<<EOF /dst\nFROM scratch AS fakews\nEOF\nFROM fakews\n",
     ]
     for df in directive_cases:
         assert dockerfile_unpinned_refs_text(df), df
+
+    for ws_secret_df, ws_secret in (
+        ("ENV\x0cSECRET=dummy_ws_secret_1234\n", "dummy_ws_secret_1234"),
+        ("ARG\x0cSECRET=dummy_ws_arg_5678\n", "dummy_ws_arg_5678"),
+    ):
+        ws_redacted: list[tuple[str, str]] = []
+        ws_rendered, ws_changed = sanitize_dockerfile_text(
+            ws_secret_df,
+            rel_label="tests/Dockerfile",
+            strip_dotenv_copy=True,
+            redact_env=True,
+            redacted=ws_redacted,
+        )
+        assert ws_changed is True
+        assert ws_secret not in ws_rendered
+        assert any(val == ws_secret for _, val in ws_redacted)
 
     dsl_unpinned_mount = image.from_base(pinned_image).run(
         "--mount=type=bind,from=evil:latest,target=/mnt ls /mnt"

@@ -24,6 +24,8 @@ from ria.compose import (
     validate_compose_local_path,
 )
 from ria.container import (
+    buildkit_ws,
+    buildkit_ws_set,
     env_key_re,
     is_dockerfile_name,
     parse_dockerfile,
@@ -57,9 +59,10 @@ darwin_system_symlinks = frozenset({Path("/var"), Path("/tmp")})
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 percent_hex_re = re.compile(r"%[0-9A-F]{2}")
 dockerfile_env_or_arg_re = re.compile(
-    r"^[ \t]*(ONBUILD[ \t]+)?(ENV|ARG)(?:[ \t]+(.*))?$", re.IGNORECASE
+    r"^[ \t\x0b\x0c\r]*(ONBUILD[ \t\x0b\x0c\r]+)?(ENV|ARG)(?:[ \t\x0b\x0c\r]+(.*))?$",
+    re.IGNORECASE,
 )
-dockerfile_legacy_env_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$")
+dockerfile_legacy_env_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t\x0b\x0c\r]+(.+)$")
 redacted_placeholder = "<redacted>"
 safe_overwrite_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 
@@ -615,7 +618,7 @@ def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str
                 with os.scandir(ria_fd) as scanner:
                     names = sorted(entry.name for entry in scanner)
                 for name in names:
-                    if not name.endswith(".json"):
+                    if not name.lower().endswith(".json"):
                         continue
                     rel_label = f"{stage_label}/ria/{name}"
                     entry_st = os.stat(name, dir_fd=ria_fd, follow_symlinks=False)
@@ -770,7 +773,7 @@ def tokenize_dockerfile_words(body: str, *, escape_char: str) -> list[str] | Non
     n = len(body)
     idx = 0
     while idx < n:
-        while idx < n and body[idx] in {" ", "\t"}:
+        while idx < n and body[idx] in buildkit_ws_set:
             idx += 1
         if idx >= n:
             break
@@ -803,7 +806,7 @@ def tokenize_dockerfile_words(body: str, *, escape_char: str) -> list[str] | Non
                 chars.append(ch)
                 idx += 1
                 continue
-            if ch in {" ", "\t"}:
+            if ch in buildkit_ws_set:
                 break
             if ch == "'":
                 in_single = True
@@ -864,7 +867,7 @@ def record_unparseable_dockerfile_secrets(
 def split_first_raw_word(body: str) -> str:
     idx = 0
     n = len(body)
-    while idx < n and body[idx] not in {" ", "\t"}:
+    while idx < n and body[idx] not in buildkit_ws_set:
         idx += 1
     return body[:idx]
 
@@ -881,7 +884,7 @@ def redact_dockerfile_env_or_arg_line(
         return logical_line, False
     prefix = "ONBUILD " if match.group(1) else ""
     opcode = match.group(2).upper()
-    body = (match.group(3) or "").strip(" \t")
+    body = (match.group(3) or "").strip(buildkit_ws)
     if not body:
         return f"# {redacted_placeholder}", True
 
