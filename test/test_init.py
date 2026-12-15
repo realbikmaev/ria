@@ -46,7 +46,7 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     assert "version" not in agy_kw
     assert agy_kw["skip_install"] is True
     assert agy_kw["disable_web_search"] is False
-    assert agents["deepseek"]["model"] == "openai/deepseek-v4.1-flash-uncensored"
+    assert agents["deepseek"]["model"] == "openai/deepseek-v4.1-flash-1214"
     assert "allow_hosts" not in agents["deepseek"]
     assert "skip_install" not in deepseek_kw
     assert deepseek_kw["record_terminal_session"] is False

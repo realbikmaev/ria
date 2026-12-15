@@ -1,5 +1,6 @@
 import base64
 import json
+import math
 import os
 import re
 import shlex
@@ -59,6 +60,7 @@ max_secret_automaton_nodes = 200_000
 min_secret_scan_len = 4
 min_b64_shifted_len = 5
 compound_secret_len_threshold = 512
+min_qa_agent_timeout_sec = 1200.0
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 shell_fallback_re = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^}\n\r]+)\}")
@@ -1817,6 +1819,19 @@ def write_qa_task_toml(
     meta = dict(cast(dict[str, object], raw_meta)) if isinstance(raw_meta, dict) else {}
     meta["qa"] = True
     qa_toml["metadata"] = meta
+
+    raw_agent = qa_toml.get("agent")
+    if isinstance(raw_agent, dict):
+        agent_map = dict(cast(dict[str, object], raw_agent))
+        raw_timeout = agent_map.get("timeout_sec")
+        if (
+            isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            and math.isfinite(raw_timeout)
+            and raw_timeout > 0
+        ):
+            agent_map["timeout_sec"] = max(float(raw_timeout), min_qa_agent_timeout_sec)
+        qa_toml["agent"] = agent_map
 
     qa_artifact = PurePosixPath(workdir, "qa").as_posix()
     qa_artifact_path = PurePosixPath(qa_artifact)

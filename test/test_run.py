@@ -366,7 +366,8 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
     assert "-a" in res.command
     assert "terminus-2" in res.command
     assert "-m" in res.command
-    assert "openai/deepseek-v4.1-flash-uncensored" in res.command
+    assert "openai/deepseek-v4.1-flash-1214" in res.command
+    assert "--yes" in res.command
     assert "--allow-agent-host" not in res.command
     assert "--ak" in res.command
     assert "record_terminal_session=false" in res.command

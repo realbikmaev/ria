@@ -119,6 +119,8 @@ class sdpa(task):
     )
     meta = cast(dict[str, object], qa_toml["metadata"])
     assert meta["qa"] is True
+    qa_agent = cast(dict[str, object], qa_toml["agent"])
+    assert qa_agent["timeout_sec"] == 1200.0
     artifacts = cast(list[object], qa_toml["artifacts"])
     assert "/home/agent/answer.txt" in artifacts
     assert "/home/agent/qa" in artifacts

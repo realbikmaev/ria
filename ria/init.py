@@ -57,7 +57,7 @@ kwargs = { skip_install = true, disable_web_search = false }
 
 [agent.deepseek]
 agent = "terminus-2"
-model = "openai/deepseek-v4.1-flash-uncensored"
+model = "openai/deepseek-v4.1-flash-1214"
 env = { OPENAI_BASE_URL = "https://api.experientiallabs.ai/v1", OPENAI_API_KEY = "${EXPERIENTIAL_LABS_TOKEN}" }
 kwargs = { record_terminal_session = false }
 """

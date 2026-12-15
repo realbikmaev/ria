@@ -1425,6 +1425,7 @@ def base_harbor_command(
         safe_agent,
         "-e",
         safe_backend,
+        "--yes",
     ]
 
 
