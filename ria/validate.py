@@ -848,7 +848,9 @@ def check_strict_metadata_table(
                 label="[metadata.ria]",
                 violations=violations,
             )
-            if "agents" in ria_map:
+            if "agents" not in ria_map:
+                violations.append("task.toml [metadata.ria] must specify 'agents'")
+            else:
                 raw_agents = ria_map["agents"]
                 if not isinstance(raw_agents, list) or not all(
                     isinstance(entry, str) for entry in cast(list[object], raw_agents)
