@@ -10,7 +10,6 @@ import stat
 import sys
 import tempfile
 import time
-import unicodedata
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -31,6 +30,7 @@ from ria.fs import (
     private_file_mode,
     safe_dir_open_flags,
     safe_write_flags,
+    sanitize_diagnostic_text,
     tree_limits,
     validate_task_id,
     write_bit_mask,
@@ -63,13 +63,9 @@ sidecar_probe_host = "127.0.0.1"
 sidecar_probe_connect_sec = 0.5
 sidecar_probe_poll_sec = 0.2
 reward_json_indent = 2
-max_misbehavior_chars = 512
 max_staged_dirs = 1024
 min_non_system_uid = 1000
 nobody_uid = 65534
-byte_escape_limit = 0x100
-bmp_escape_limit = 0x10000
-unsafe_diagnostic_categories = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
 def default_marker_for(run_phase: phase) -> Path:
@@ -874,39 +870,6 @@ def wait_for_sidecar_ports(
                 sleep_for = min(sidecar_probe_poll_sec, deadline - time.monotonic())
                 if sleep_for > 0:
                     time.sleep(sleep_for)
-
-
-def sanitize_utf8_text(text: str) -> str:
-    return text.encode("utf-8", errors="surrogateescape").decode(
-        "utf-8", errors="replace"
-    )
-
-
-def escape_diagnostic_char(ch: str) -> str:
-    match ch:
-        case "\n":
-            return "\\n"
-        case "\r":
-            return "\\r"
-        case "\t":
-            return "\\t"
-        case _:
-            if unicodedata.category(ch) not in unsafe_diagnostic_categories:
-                return ch
-            code = ord(ch)
-            if code < byte_escape_limit:
-                return f"\\x{code:02x}"
-            if code < bmp_escape_limit:
-                return f"\\u{code:04x}"
-            return f"\\U{code:08x}"
-
-
-def sanitize_diagnostic_text(text: str) -> str:
-    repaired = sanitize_utf8_text(text)
-    escaped = "".join(escape_diagnostic_char(ch) for ch in repaired)
-    if len(escaped) > max_misbehavior_chars:
-        return f"{escaped[: max_misbehavior_chars - 3]}..."
-    return escaped
 
 
 def is_expected_root_uid(uid: int) -> bool:

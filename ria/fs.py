@@ -8,6 +8,7 @@ import secrets
 import stat
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -33,6 +34,53 @@ safe_dir_open_flags = (
     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
 task_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+max_misbehavior_chars = 512
+byte_escape_limit = 0x100
+bmp_escape_limit = 0x10000
+unsafe_diagnostic_categories = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+
+def has_unsafe_terminal_chars(text: str) -> bool:
+    return any(unicodedata.category(ch) in unsafe_diagnostic_categories for ch in text)
+
+
+def sanitize_utf8_text(text: str) -> str:
+    return text.encode("utf-8", errors="surrogateescape").decode(
+        "utf-8", errors="replace"
+    )
+
+
+def escape_diagnostic_char(ch: str) -> str:
+    match ch:
+        case "\n":
+            return "\\n"
+        case "\r":
+            return "\\r"
+        case "\t":
+            return "\\t"
+        case _:
+            if unicodedata.category(ch) not in unsafe_diagnostic_categories:
+                return ch
+            code = ord(ch)
+            if code < byte_escape_limit:
+                return f"\\x{code:02x}"
+            if code < bmp_escape_limit:
+                return f"\\u{code:04x}"
+            return f"\\U{code:08x}"
+
+
+def sanitize_terminal_text(text: str, *, max_chars: int | None = None) -> str:
+    repaired = sanitize_utf8_text(text)
+    escaped = "".join(escape_diagnostic_char(ch) for ch in repaired)
+    if max_chars is not None and len(escaped) > max_chars:
+        return f"{escaped[: max(0, max_chars - 3)]}..."
+    return escaped
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    return sanitize_terminal_text(text, max_chars=max_misbehavior_chars)
+
+
 dotenv_decl_prefix_re = re.compile(r"(?:export|readonly|declare|typeset)(?=[ \t])")
 dotenv_flag_re = re.compile(r"-[A-Za-z0-9_-]+(?=[ \t]|$)")
 dotenv_assign_head_re = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
@@ -724,11 +772,12 @@ def copy_dir_fd_to_fd_checked(
             name = entry.name
             entry_rel = frame.rel_prefix / name
             rel = entry_rel.as_posix()
+            safe_rel = sanitize_terminal_text(rel)
             entry_st = os.stat(name, dir_fd=frame.fd, follow_symlinks=False)
 
             match stat.S_IFMT(entry_st.st_mode):
                 case stat.S_IFLNK:
-                    raise ValueError(f"symlink refused in {context}: {rel}")
+                    raise ValueError(f"symlink refused in {context}: {safe_rel}")
                 case stat.S_IFDIR:
                     if skip_dir is not None and skip_dir(entry_rel):
                         continue
@@ -743,12 +792,12 @@ def copy_dir_fd_to_fd_checked(
                             f"{context} exceeds max_dirs ({limits.max_dirs})"
                         )
                     child_fd = open_dir_checked(
-                        name, label=rel, context=context, dir_fd=frame.fd
+                        name, label=safe_rel, context=context, dir_fd=frame.fd
                     )
                     child_dst_fd = -1
                     try:
                         child_dst_fd = open_or_create_dir_checked(
-                            name, label=rel, context=context, dir_fd=frame.dst_fd
+                            name, label=safe_rel, context=context, dir_fd=frame.dst_fd
                         )
                         child_frame = open_walk_frame(
                             child_fd, child_dst_fd, entry_rel, next_depth
@@ -773,7 +822,7 @@ def copy_dir_fd_to_fd_checked(
                         name,
                         name,
                         remaining_bytes=limits.max_bytes - bytes_seen,
-                        label=rel,
+                        label=safe_rel,
                         context=context,
                         preserve_exec=preserve_exec,
                         dir_fd=frame.fd,
@@ -781,7 +830,7 @@ def copy_dir_fd_to_fd_checked(
                     )
                     bytes_seen += copied
                 case _:
-                    raise ValueError(f"special file refused in {context}: {rel}")
+                    raise ValueError(f"special file refused in {context}: {safe_rel}")
     finally:
         for leftover in stack:
             leftover.scanner.close()

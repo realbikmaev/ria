@@ -11,7 +11,7 @@ from typing import ClassVar, Literal, Self, cast
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from ria.agent import agent_name, agent_stage_name, has_native_agent_binaries
-from ria.fs import read_regular_text
+from ria.fs import read_regular_text, sanitize_terminal_text
 
 sha256_prefix = "@sha256:"
 sha256_digest_re = re.compile(r"[0-9a-f]{64}")
@@ -591,8 +591,9 @@ def ensure_refs_pinned(
 ) -> None:
     if not unpinned:
         return
-    refs = ", ".join(repr(ref) for ref in unpinned)
-    msg = f"{label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+    safe_label = sanitize_terminal_text(label)
+    refs = ", ".join(repr(sanitize_terminal_text(ref)) for ref in unpinned)
+    msg = f"{safe_label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
     if dangerously_allow_unpinned_containers:
         print(f"WARNING: {msg}", file=sys.stderr)
         return
@@ -719,9 +720,10 @@ def dockerfile_remote_add_sources_text(text: str) -> tuple[str, ...]:
 def ensure_no_remote_add_sources(sources: Sequence[str], *, label: str) -> None:
     if not sources:
         return
-    refs = ", ".join(repr(src) for src in sources)
+    safe_label = sanitize_terminal_text(label)
+    refs = ", ".join(repr(sanitize_terminal_text(src)) for src in sources)
     raise ValueError(
-        f"{label} uses forbidden remote ADD source(s): {refs}; fetch assets explicitly inside a pinned build instead"
+        f"{safe_label} uses forbidden remote ADD source(s): {refs}; fetch assets explicitly inside a pinned build instead"
     )
 
 

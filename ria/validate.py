@@ -29,9 +29,11 @@ from ria.container import (
 )
 from ria.fs import (
     exec_bit_mask,
+    has_unsafe_terminal_chars,
     max_metadata_file_bytes,
     open_dir_checked,
     read_regular_text,
+    sanitize_terminal_text,
     validate_task_id,
 )
 from ria.harbor import (
@@ -287,20 +289,26 @@ def check_dir_at(base_fd: int, rel_parts: Sequence[str], *, label: str) -> str |
 def verify_task_spec_in_stage(
     stage_fd: int, *, stage_label: str, task_spec: str
 ) -> str | None:
+    safe_spec = sanitize_terminal_text(task_spec)
     raw_path, sep, cls_name = task_spec.rpartition(":")
-    if not sep or not cls_name.isidentifier():
-        return f"invalid task spec identifier in healthcheck: {task_spec!r}"
+    if not sep or not cls_name.isidentifier() or has_unsafe_terminal_chars(cls_name):
+        return f"invalid task spec identifier in healthcheck: {safe_spec!r}"
     if not raw_path.startswith("/ria/src/"):
-        return f"task spec must reside under /ria/src/: {task_spec!r}"
+        return f"task spec must reside under /ria/src/: {safe_spec!r}"
     rel_str = raw_path.removeprefix("/ria/src/")
-    if not rel_str.endswith(".py") or has_control_chars(rel_str) or "\\" in rel_str:
-        return f"task spec path must be a clean .py path under /ria/src/: {task_spec!r}"
+    if (
+        not rel_str.endswith(".py")
+        or has_control_chars(rel_str)
+        or has_unsafe_terminal_chars(rel_str)
+        or "\\" in rel_str
+    ):
+        return f"task spec path must be a clean .py path under /ria/src/: {safe_spec!r}"
     rel_posix = PurePosixPath(rel_str)
     if rel_posix.is_absolute():
-        return f"task spec path must be relative under /ria/src/: {task_spec!r}"
+        return f"task spec path must be relative under /ria/src/: {safe_spec!r}"
     rel_parts = [part for part in rel_posix.parts if part not in {"", "."}]
     if not rel_parts or ".." in rel_parts:
-        return f"task spec path cannot escape /ria/src/: {task_spec!r}"
+        return f"task spec path cannot escape /ria/src/: {safe_spec!r}"
     return check_regular_file_at(
         stage_fd,
         ("ria", "src", *rel_parts),
@@ -1264,7 +1272,7 @@ def validate_no_mcp_servers(node: object, path: tuple[str, ...] = ()) -> None:
                 if key_str == "mcp_servers":
                     if path in allowed_empty_mcp_paths and val == []:
                         continue
-                    prefix = ".".join((*path, key_str))
+                    prefix = sanitize_terminal_text(".".join((*path, key_str)))
                     raise ValueError(f"task.toml {prefix} is forbidden")
                 validate_no_mcp_servers(val, (*path, key_str))
         case list() | tuple():
@@ -1431,8 +1439,9 @@ def validate_task_hard_invariants(
 def emit_vanilla_warning_banner(task_dir: Path, violations: Sequence[str]) -> None:
     if not violations:
         return
+    safe_dir = sanitize_terminal_text(str(task_dir))
     lines = [
-        f"WARNING: --dangerously-allow-vanilla-tasks enabled for {task_dir}; strict ria invariants bypassed:",
-        *(f"  - {item}" for item in violations),
+        f"WARNING: --dangerously-allow-vanilla-tasks enabled for {safe_dir}; strict ria invariants bypassed:",
+        *(f"  - {sanitize_terminal_text(item)}" for item in violations),
     ]
     print("\n".join(lines), file=sys.stderr)

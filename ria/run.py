@@ -64,6 +64,7 @@ from ria.fs import (
     safe_dir_open_flags,
     safe_open_flags,
     safe_write_flags,
+    sanitize_terminal_text,
     task_id_from_toml,
     write_executable,
     write_regular_text_pinned,
@@ -681,8 +682,13 @@ class test_case_result:
     def format_line(self) -> str:
         status = "PASS" if self.passed else "FAIL"
         reward_text = "none" if self.reward is None else f"{self.reward:.1f}"
-        suffix = f" ({self.exception})" if self.exception else ""
-        return f"{status}  {self.kind}/{self.script.name}  reward={reward_text}{suffix}"
+        safe_name = sanitize_terminal_text(self.script.name)
+        suffix = (
+            f" ({sanitize_terminal_text(self.exception, max_chars=512)})"
+            if self.exception
+            else ""
+        )
+        return f"{status}  {self.kind}/{safe_name}  reward={reward_text}{suffix}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -896,7 +902,9 @@ def discover_compose_dirs(task_dir: Path) -> list[tuple[str, Path]]:
     except FileNotFoundError:
         return found
     if stat.S_ISLNK(steps_st.st_mode) or not stat.S_ISDIR(steps_st.st_mode):
-        raise ValueError(f"task steps/ must be a regular directory: {steps_dir}")
+        raise ValueError(
+            f"task steps/ must be a regular directory: {sanitize_terminal_text(str(steps_dir))}"
+        )
     steps_fd = open_dir_checked(steps_dir, label="steps", context="task steps")
     try:
         with os.scandir(steps_fd) as scanner:
@@ -905,12 +913,14 @@ def discover_compose_dirs(task_dir: Path) -> list[tuple[str, Path]]:
             step_path = steps_dir / step_name
             step_st = os.stat(step_name, dir_fd=steps_fd, follow_symlinks=False)
             if stat.S_ISLNK(step_st.st_mode):
-                raise ValueError(f"symlink refused in task steps/: {step_path}")
+                raise ValueError(
+                    f"symlink refused in task steps/: {sanitize_terminal_text(str(step_path))}"
+                )
             if not stat.S_ISDIR(step_st.st_mode):
                 continue
             step_fd = open_dir_checked(
                 step_name,
-                label=f"steps/{step_name}",
+                label=sanitize_terminal_text(f"steps/{step_name}"),
                 context="task steps",
                 dir_fd=steps_fd,
             )
@@ -925,7 +935,7 @@ def discover_compose_dirs(task_dir: Path) -> list[tuple[str, Path]]:
                     rel_label = f"steps/{step_name}/{sub_name}"
                     if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(sub_st.st_mode):
                         raise ValueError(
-                            f"task {rel_label}/ must be a regular directory: {step_path / sub_name}"
+                            f"task {sanitize_terminal_text(rel_label)}/ must be a regular directory: {sanitize_terminal_text(str(step_path / sub_name))}"
                         )
                     found.append((rel_label, step_path / sub_name))
             finally:
@@ -979,26 +989,30 @@ def validate_and_stage_canonical_compose_manifests(
         try:
             for name in os.listdir(dir_fd):
                 if is_env_secret_filename(name):
+                    safe_rel = sanitize_terminal_text(f"{subdir_label}/{name}")
                     raise ValueError(
-                        f"unexpected dotenv file in {subdir_label}/{name}; remove task-level Compose .env files"
+                        f"unexpected dotenv file in {safe_rel}; remove task-level Compose .env files"
                     )
             for filename in compose_filenames:
                 try:
                     _ = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
+                safe_compose_label = sanitize_terminal_text(
+                    f"{subdir_label}/{filename}"
+                )
                 if env_backend == "modal":
                     if not dangerously_allow_modal_compose:
                         raise ValueError(
-                            f"Compose sidecars ({subdir_label}/{filename}) are not supported on -e modal; use -e docker, external stage(hosts=..., env=...), or pass --dangerously-allow-modal-compose"
+                            f"Compose sidecars ({safe_compose_label}) are not supported on -e modal; use -e docker, external stage(hosts=..., env=...), or pass --dangerously-allow-modal-compose"
                         )
                     if not warned_modal_compose:
                         print(
-                            f"WARNING: --dangerously-allow-modal-compose enabled for {subdir_label}/{filename}; Harbor 0.27.0 _ModalDinD applies [environment].network_mode before docker compose build/pull (breaking no-network pulls) and uses separate bridge netns on CPU VMs (breaking 127.0.0.1 sidecar probes).",
+                            f"WARNING: --dangerously-allow-modal-compose enabled for {safe_compose_label}; Harbor 0.27.0 _ModalDinD applies [environment].network_mode before docker compose build/pull (breaking no-network pulls) and uses separate bridge netns on CPU VMs (breaking 127.0.0.1 sidecar probes).",
                             file=sys.stderr,
                         )
                         warned_modal_compose = True
-                rel_label = f"{subdir_label}/{filename}"
+                rel_label = safe_compose_label
                 compose_text = read_regular_text(
                     filename,
                     label=rel_label,
@@ -1106,7 +1120,9 @@ def validate_task_toml_and_dockerfiles(
     strict_violations = collect_strict_task_violations(task_dir, task_toml)
     if strict_violations:
         if not dangerously_allow_vanilla_tasks:
-            joined = "; ".join(strict_violations)
+            joined = "; ".join(
+                sanitize_terminal_text(item) for item in strict_violations
+            )
             raise ValueError(
                 f"task failed strict ria validation ({len(strict_violations)} violation(s)): {joined}; pass --dangerously-allow-vanilla-tasks for external Harbor tasks"
             )
@@ -1185,7 +1201,7 @@ def collect_task_referenced_env_vars(
                     _ = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                rel_label = f"{subdir_label}/{filename}"
+                rel_label = sanitize_terminal_text(f"{subdir_label}/{filename}")
                 text = read_regular_text(
                     filename, label=rel_label, context=rel_label, dir_fd=dir_fd
                 )
@@ -1563,7 +1579,10 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
     except FileNotFoundError:
         return None, None
     except (ValueError, OSError) as err:
-        return None, f"invalid trial outcome: {err}"
+        return (
+            None,
+            sanitize_terminal_text(f"invalid trial outcome: {err}", max_chars=512),
+        )
 
     try:
         if not is_trusted_config_dir_stat(os.fstat(job_fd), fd=job_fd):
@@ -1572,6 +1591,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
         with os.scandir(job_fd) as run_scanner:
             run_names = sorted(entry.name for entry in run_scanner)
         for run_name in run_names:
+            safe_run = sanitize_terminal_text(run_name, max_chars=128)
             try:
                 run_st = os.stat(run_name, dir_fd=job_fd, follow_symlinks=False)
             except FileNotFoundError:
@@ -1579,22 +1599,23 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
             if stat.S_ISLNK(run_st.st_mode):
                 return (
                     None,
-                    f"invalid trial outcome: symlink refused in job dir: {run_name}",
+                    f"invalid trial outcome: symlink refused in job dir: {safe_run}",
                 )
             if not stat.S_ISDIR(run_st.st_mode):
                 continue
             run_fd = open_dir_checked(
-                run_name, label=run_name, context="trial outcome", dir_fd=job_fd
+                run_name, label=safe_run, context="trial outcome", dir_fd=job_fd
             )
             try:
                 if not is_trusted_config_dir_stat(os.fstat(run_fd), fd=run_fd):
                     return (
                         None,
-                        f"invalid trial outcome: untrusted run directory: {run_name}",
+                        f"invalid trial outcome: untrusted run directory: {safe_run}",
                     )
                 with os.scandir(run_fd) as trial_scanner:
                     trial_names = sorted(entry.name for entry in trial_scanner)
                 for trial_name in trial_names:
+                    safe_trial = sanitize_terminal_text(trial_name, max_chars=128)
                     try:
                         trial_st = os.stat(
                             trial_name, dir_fd=run_fd, follow_symlinks=False
@@ -1604,13 +1625,13 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                     if stat.S_ISLNK(trial_st.st_mode):
                         return (
                             None,
-                            f"invalid trial outcome: symlink refused in run dir: {run_name}/{trial_name}",
+                            f"invalid trial outcome: symlink refused in run dir: {safe_run}/{safe_trial}",
                         )
                     if not stat.S_ISDIR(trial_st.st_mode):
                         continue
                     trial_fd = open_dir_checked(
                         trial_name,
-                        label=f"{run_name}/{trial_name}",
+                        label=f"{safe_run}/{safe_trial}",
                         context="trial outcome",
                         dir_fd=run_fd,
                     )
@@ -1620,7 +1641,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                         ):
                             return (
                                 None,
-                                f"invalid trial outcome: untrusted trial directory: {run_name}/{trial_name}",
+                                f"invalid trial outcome: untrusted trial directory: {safe_run}/{safe_trial}",
                             )
                         try:
                             res_st = os.stat(
@@ -1633,7 +1654,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                         ):
                             return (
                                 None,
-                                f"invalid trial outcome: unsafe result.json in {run_name}/{trial_name}",
+                                f"invalid trial outcome: unsafe result.json in {safe_run}/{safe_trial}",
                             )
                         candidates.append((run_name, trial_name))
                     finally:
@@ -1644,20 +1665,22 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
         if not candidates:
             return None, None
         run_name, trial_name = candidates[-1]
+        safe_run = sanitize_terminal_text(run_name, max_chars=128)
+        safe_trial = sanitize_terminal_text(trial_name, max_chars=128)
         run_fd = open_dir_checked(
-            run_name, label=run_name, context="trial outcome", dir_fd=job_fd
+            run_name, label=safe_run, context="trial outcome", dir_fd=job_fd
         )
         try:
             trial_fd = open_dir_checked(
                 trial_name,
-                label=f"{run_name}/{trial_name}",
+                label=f"{safe_run}/{safe_trial}",
                 context="trial outcome",
                 dir_fd=run_fd,
             )
             try:
                 trial = load_json_object(
                     "result.json",
-                    label=f"{run_name}/{trial_name}/result.json",
+                    label=f"{safe_run}/{safe_trial}/result.json",
                     context="trial result",
                     dir_fd=trial_fd,
                 )
@@ -1669,11 +1692,11 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                 if stat.S_ISLNK(ver_st.st_mode) or not stat.S_ISDIR(ver_st.st_mode):
                     return (
                         None,
-                        f"invalid trial outcome: unsafe verifier dir in {run_name}/{trial_name}",
+                        f"invalid trial outcome: unsafe verifier dir in {safe_run}/{safe_trial}",
                     )
                 ver_fd = open_dir_checked(
                     "verifier",
-                    label=f"{run_name}/{trial_name}/verifier",
+                    label=f"{safe_run}/{safe_trial}/verifier",
                     context="trial outcome",
                     dir_fd=trial_fd,
                 )
@@ -1681,7 +1704,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                     if not is_trusted_config_dir_stat(os.fstat(ver_fd), fd=ver_fd):
                         return (
                             None,
-                            f"invalid trial outcome: untrusted verifier dir in {run_name}/{trial_name}",
+                            f"invalid trial outcome: untrusted verifier dir in {safe_run}/{safe_trial}",
                         )
                     try:
                         _ = os.stat("reward.json", dir_fd=ver_fd, follow_symlinks=False)
@@ -1689,7 +1712,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                         return None, exc
                     reward = load_json_object(
                         "reward.json",
-                        label=f"{run_name}/{trial_name}/verifier/reward.json",
+                        label=f"{safe_run}/{safe_trial}/verifier/reward.json",
                         context="trial reward",
                         dir_fd=ver_fd,
                     )
@@ -1707,7 +1730,10 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
         UnicodeDecodeError,
         OSError,
     ) as err:
-        return None, f"invalid trial outcome: {err}"
+        return (
+            None,
+            sanitize_terminal_text(f"invalid trial outcome: {err}", max_chars=512),
+        )
     finally:
         os.close(job_fd)
 
@@ -2367,11 +2393,16 @@ def format_exception(exc: object) -> str | None:
             exc_dict = cast(dict[str, object], exc)
             exc_type = exc_dict.get("exception_type")
             exc_msg = exc_dict.get("exception_message")
-            if exc_type is not None:
-                return f"{exc_type}: {exc_msg}" if exc_msg else str(exc_type)
-            return str(exc_dict)
+            raw = (
+                f"{exc_type}: {exc_msg}"
+                if exc_type is not None and exc_msg
+                else str(exc_type)
+                if exc_type is not None
+                else str(exc_dict)
+            )
+            return sanitize_terminal_text(raw, max_chars=512)
         case _:
-            return str(exc)
+            return sanitize_terminal_text(str(exc), max_chars=512)
 
 
 def stage_oracle_script_into_task(

@@ -6859,3 +6859,93 @@ environment_mode = "shared"
             dry_run=True,
             dangerously_allow_vanilla_tasks=True,
         )
+
+
+def test_terminal_sanitization_blocks_ansi_c1_bidi_across_warnings_cli_and_outcomes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ria.fs import sanitize_terminal_text
+    from ria.ria import ria as cli_app
+    from ria.run import format_exception, test_case_result
+
+    project = init_project("sdpa", into=tmp_path)
+
+    ansi_dir_name = "task_\x1b[31mDRYRUN\x1b[0m\u202e"
+    ansi_task = write_minimal_task(project, "ansi_ok")
+    moved_ansi = project / "tasks" / ansi_dir_name
+    _ = shutil.move(str(ansi_task), str(moved_ansi))
+    _ = capsys.readouterr()
+    with pytest.raises(SystemExit) as dry_exc:
+        cli_app(["run", str(moved_ansi), "--dry-run"])
+    assert dry_exc.value.code == 0
+    dry_out = capsys.readouterr().out
+    assert "\x1b" not in dry_out
+    assert "\u202e" not in dry_out
+    assert "\\x1b[31mDRYRUN" in dry_out
+
+    step_ansi = write_minimal_task(project, "step_ansi")
+    evil_step_dir = step_ansi / "steps" / "\x1b[31mMARKER" / "environment"
+    evil_step_dir.mkdir(parents=True)
+    _ = (evil_step_dir / "Dockerfile").write_text(
+        "FROM alpine:latest\n", encoding="utf-8"
+    )
+    _ = capsys.readouterr()
+    _ = run_task(
+        step_ansi,
+        agent="oracle",
+        dry_run=True,
+        dangerously_allow_unpinned_containers=True,
+        dangerously_allow_vanilla_tasks=True,
+    )
+    warn_err = capsys.readouterr().err
+    assert "\x1b" not in warn_err
+    assert "\\x1b[31mMARKER" in warn_err
+
+    mcp_task = write_minimal_task(project, "mcp_ansi")
+    mcp_toml = mcp_task / "task.toml"
+    _ = mcp_toml.write_text(
+        mcp_toml.read_text(encoding="utf-8")
+        + '\n["\\u001b[31mINJECT\\u001b[0m\\u202e"]\nmcp_servers = [{ name = "x" }]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as mcp_exc:
+        cli_app(["run", str(mcp_task), "--dry-run"])
+    mcp_msg = str(mcp_exc.value)
+    assert "\x1b" not in mcp_msg
+    assert "\u202e" not in mcp_msg
+    assert "\\x1b[31mINJECT" in mcp_msg
+
+    dotenv_task = write_minimal_task(project, "dotenv_ansi")
+    _ = (dotenv_task / "environment" / ".env\x1b[31mDOTENV").write_text(
+        "K=1\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError) as env_exc:
+        cli_app(["run", str(dotenv_task), "--dry-run"])
+    assert "\x1b" not in str(env_exc.value)
+
+    long_exc = format_exception(
+        {
+            "exception_type": "Err\x1b[31m",
+            "exception_message": "\r\u202e" + ("A" * 2000),
+        }
+    )
+    assert long_exc is not None
+    assert len(long_exc) <= 512
+    assert "\x1b" not in long_exc
+    assert "\r" not in long_exc
+    assert "\u202e" not in long_exc
+
+    case = test_case_result(
+        kind="fail",
+        script=Path("bad_\x1b[31m\u202e.sh"),
+        passed=False,
+        reward=0.0,
+        exception="boom\x1b[31m\r\u202e",
+        job_dir=tmp_path,
+    )
+    line = case.format_line()
+    assert "\x1b" not in line
+    assert "\r" not in line
+    assert "\u202e" not in line
+    assert sanitize_terminal_text("a\x9bb") == "a\\x9bb"

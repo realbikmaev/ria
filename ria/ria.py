@@ -1,16 +1,34 @@
 import shlex
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Never
 
 from cyclopts import App, Parameter
 
 from ria.codegen import build_tasks
+from ria.fs import sanitize_terminal_text
 from ria.init import init_project
 from ria.run import default_test_jobs, run_task, run_tests
 from ria.runtime import run_grade, run_setup
 from ria.task import phase
 
 ria = App(name="ria")
+
+
+def reraise_sanitized_cli_error(err: Exception) -> Never:
+    clean = sanitize_terminal_text(str(err))
+    match err:
+        case FileNotFoundError():
+            raise FileNotFoundError(clean) from None
+        case PermissionError():
+            raise PermissionError(clean) from None
+        case OSError():
+            raise OSError(clean) from None
+        case TypeError():
+            raise TypeError(clean) from None
+        case RuntimeError():
+            raise RuntimeError(clean) from None
+        case _:
+            raise ValueError(clean) from None
 
 
 @ria.command(name="init", sort_key=1)
@@ -20,8 +38,11 @@ def cmd_init(
     into: Path | None = None,
 ) -> None:
     """Scaffold a new flat ria task project."""
-    root = init_project(name, into=into)
-    print(f"initialized {root}")
+    try:
+        root = init_project(name, into=into)
+    except (ValueError, OSError, TypeError, RuntimeError) as err:
+        reraise_sanitized_cli_error(err)
+    print(f"initialized {sanitize_terminal_text(str(root))}")
 
 
 @ria.command(name="build", sort_key=2)
@@ -60,25 +81,28 @@ def cmd_build(
     ] = (),
 ) -> None:
     """Generate standard Harbor task directories from a `ria.task` template."""
-    result = build_tasks(
-        target,
-        into=into,
-        lint=lint,
-        prune=prune,
-        dry_run=dry_run,
-        with_hints=with_hints,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
-        dangerously_allow_extra_toml=dangerously_allow_extra_toml,
-        overrides=overrides,
-    )
-    print(result.gen.stats())
+    try:
+        result = build_tasks(
+            target,
+            into=into,
+            lint=lint,
+            prune=prune,
+            dry_run=dry_run,
+            with_hints=with_hints,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+            dangerously_allow_extra_toml=dangerously_allow_extra_toml,
+            overrides=overrides,
+        )
+    except (ValueError, OSError, TypeError, RuntimeError) as err:
+        reraise_sanitized_cli_error(err)
+    print(sanitize_terminal_text(result.gen.stats()))
     if dry_run:
         for item in result.gen.tasks:
-            print(f"  {item.id}")
+            print(f"  {sanitize_terminal_text(item.id)}")
     else:
         for path in result.written:
-            print(f"  {path}")
+            print(f"  {sanitize_terminal_text(str(path))}")
 
 
 @ria.command(name="run", sort_key=3)
@@ -119,24 +143,28 @@ def cmd_run(
     ] = False,
 ) -> None:
     """Run a built Harbor task using a `ria.toml` preset into `./job/<id>-<date>/`."""
-    res = run_task(
-        task_dir,
-        agent=agent,
-        env=env,
-        model=model,
-        effort=effort,
-        into=into,
-        root=root,
-        qa=qa,
-        dry_run=dry_run,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
-    )
+    try:
+        res = run_task(
+            task_dir,
+            agent=agent,
+            env=env,
+            model=model,
+            effort=effort,
+            into=into,
+            root=root,
+            qa=qa,
+            dry_run=dry_run,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
+        )
+    except (ValueError, OSError, TypeError, RuntimeError) as err:
+        reraise_sanitized_cli_error(err)
     if dry_run:
-        print(shlex.join(res.command))
+        print(sanitize_terminal_text(shlex.join(res.command)))
         if res.env_keys:
-            print(f"env: {', '.join(res.env_keys)}")
+            clean_keys = ", ".join(sanitize_terminal_text(key) for key in res.env_keys)
+            print(f"env: {clean_keys}")
         return
     if res.returncode != 0:
         raise SystemExit(res.returncode)
@@ -177,20 +205,23 @@ def cmd_test(
     ] = False,
 ) -> None:
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
-    suite = run_tests(
-        task_dir,
-        tests=tests,
-        env=env,
-        into=into,
-        root=root,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
-        jobs=jobs,
-    )
+    try:
+        suite = run_tests(
+            task_dir,
+            tests=tests,
+            env=env,
+            into=into,
+            root=root,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
+            jobs=jobs,
+        )
+    except (ValueError, OSError, TypeError, RuntimeError) as err:
+        reraise_sanitized_cli_error(err)
     for case in suite.cases:
         print(case.format_line())
-    print(f"job: {suite.job_dir}")
+    print(f"job: {sanitize_terminal_text(str(suite.job_dir))}")
     if not suite.ok:
         raise SystemExit(1)
 
