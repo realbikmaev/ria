@@ -66,6 +66,48 @@ allowed_env_backends = frozenset({"docker", "modal"})
 kwarg_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 compose_dirs = ("environment", "tests")
 builtin_agents = frozenset({"oracle", "nop"})
+strict_allowed_agents = frozenset(
+    {"oracle", "nop", "claude-code", "codex", "antigravity-cli", "terminus-2"}
+)
+strict_agent_allowed_kwargs: dict[str, frozenset[str]] = {
+    "oracle": frozenset(),
+    "nop": frozenset(),
+    "claude-code": frozenset(
+        {
+            "skip_install",
+            "version",
+            "reasoning_effort",
+            "disable_web_search",
+            "max_turns",
+        }
+    ),
+    "codex": frozenset(
+        {
+            "skip_install",
+            "version",
+            "reasoning_effort",
+            "disable_web_search",
+        }
+    ),
+    "antigravity-cli": frozenset(
+        {
+            "skip_install",
+            "version",
+            "reasoning_effort",
+            "disable_web_search",
+        }
+    ),
+    "terminus-2": frozenset(
+        {
+            "record_terminal_session",
+            "model_info",
+            "max_episodes",
+            "parser_name",
+            "disable_web_search",
+            "collect_rollout_details",
+        }
+    ),
+}
 blocked_agent_names = frozenset({"acp"})
 blocked_agent_kwarg_names = frozenset(
     {
@@ -1282,6 +1324,23 @@ def read_baked_agents_map(
     return parse_baked_agent_specs(cast(list[str], raw_agents))
 
 
+def validate_strict_agent_preset(preset: agent_preset) -> None:
+    if preset.agent not in strict_allowed_agents:
+        allowed_agents = ", ".join(sorted(strict_allowed_agents))
+        raise ValueError(
+            f"agent {preset.agent!r} is not allowed in strict mode (allowed: {allowed_agents}); pass --dangerously-allow-vanilla-tasks for third-party agents"
+        )
+    allowed_kwargs = strict_agent_allowed_kwargs[preset.agent]
+    for key in preset.kwargs:
+        if key not in allowed_kwargs:
+            allowed_text = (
+                ", ".join(sorted(allowed_kwargs)) if allowed_kwargs else "none"
+            )
+            raise ValueError(
+                f"agent kwarg {key!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_text}); pass --dangerously-allow-vanilla-tasks for custom kwargs"
+            )
+
+
 def validate_agent_preset_against_task(
     task_toml: Mapping[str, object],
     *,
@@ -1304,6 +1363,8 @@ def validate_agent_preset_against_task(
             "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network' or 'allowlist'"
         )
 
+    if not dangerously_allow_vanilla_tasks:
+        validate_strict_agent_preset(preset)
     if preset.agent in builtin_agents:
         return
     baked = read_baked_agents_map(task_toml)

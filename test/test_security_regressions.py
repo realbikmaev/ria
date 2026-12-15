@@ -4110,3 +4110,93 @@ class sdpa_extra(task):
             lint=False,
             dangerously_allow_extra_toml=True,
         )
+
+
+def test_strict_preset_agent_and_kwargs_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    task_dir = built.written[0]
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gem-1234")
+    monkeypatch.setenv("EXPERIENTIAL_LABS_TOKEN", "dummy-xpl-1234")
+
+    for preset_name in ("codex", "claude", "agy", "deepseek"):
+        assert (
+            run_task(task_dir, agent=preset_name, dry_run=True, root=project).returncode
+            == 0
+        )
+
+    _ = (project / "ria.toml").write_text(
+        """[agent.third_party]
+agent = "goose"
+model = "openai/gpt-6.2-sol"
+kwargs = { custom_knob = "ok" }
+
+[agent.codex_bad_kw]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+kwargs = { skip_install = true, extra_opt = "1" }
+
+[agent.codex_dash_kw]
+agent = "codex"
+model = "openai/gpt-6.2-sol"
+kwargs = { skip-install = true }
+
+[agent.claude_ok_kw]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+kwargs = { skip_install = true, reasoning_effort = "high", disable_web_search = true, max_turns = 25 }
+
+[agent.term_ok_kw]
+agent = "terminus-2"
+model = "openai/gpt-6.2-sol"
+kwargs = { record_terminal_session = false, max_episodes = 40, parser_name = "json", disable_web_search = true, collect_rollout_details = true }
+
+[agent.term_bad_kw]
+agent = "terminus-2"
+model = "openai/gpt-6.2-sol"
+kwargs = { skip_install = true }
+""",
+        encoding="utf-8",
+    )
+
+    assert (
+        run_task(task_dir, agent="claude_ok_kw", dry_run=True, root=project).returncode
+        == 0
+    )
+    assert (
+        run_task(task_dir, agent="term_ok_kw", dry_run=True, root=project).returncode
+        == 0
+    )
+
+    with pytest.raises(ValueError, match="not allowed in strict mode"):
+        _ = run_task(task_dir, agent="third_party", dry_run=True, root=project)
+
+    for bad_preset in ("codex_bad_kw", "codex_dash_kw", "term_bad_kw"):
+        with pytest.raises(ValueError, match="not allowed for"):
+            _ = run_task(task_dir, agent=bad_preset, dry_run=True, root=project)
+
+    assert (
+        run_task(
+            task_dir,
+            agent="third_party",
+            dry_run=True,
+            root=project,
+            dangerously_allow_vanilla_tasks=True,
+        ).returncode
+        == 0
+    )
+    assert (
+        run_task(
+            task_dir,
+            agent="codex_bad_kw",
+            dry_run=True,
+            root=project,
+            dangerously_allow_vanilla_tasks=True,
+        ).returncode
+        == 0
+    )
