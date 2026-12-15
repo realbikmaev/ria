@@ -3561,9 +3561,9 @@ def test_host_runner_env_url_backend_mcp_agy_tests_job_and_trial_hardening(
         with pytest.raises(ValueError, match="restricted host control variable"):
             _ = expand_env({bad_env: "x"}, {})
 
-    with pytest.raises(ValidationError, match="restricted Harbor agent kwarg"):
+    with pytest.raises(ValidationError, match="not allowed for 'swe-agent'"):
         _ = agent_preset(agent="swe-agent", kwargs={"completion_kwargs": "x"})
-    with pytest.raises(ValidationError, match="structured JSON payload"):
+    with pytest.raises(ValidationError, match="not allowed for 'swe-agent'"):
         _ = agent_preset(
             agent="swe-agent",
             kwargs={"extra_opt": '"{\\"api_base\\": \\"http://169.254.169.254/v1\\"}"'},
@@ -4156,17 +4156,7 @@ def test_strict_preset_agent_and_kwargs_allowlist(
         """[agent.third_party]
 agent = "goose"
 model = "openai/gpt-6.2-sol"
-kwargs = { custom_knob = "ok" }
-
-[agent.codex_bad_kw]
-agent = "codex"
-model = "openai/gpt-6.2-sol"
-kwargs = { skip_install = true, extra_opt = "1" }
-
-[agent.codex_dash_kw]
-agent = "codex"
-model = "openai/gpt-6.2-sol"
-kwargs = { skip-install = true }
+kwargs = { max_steps = 20, temperature = "0.2" }
 
 [agent.claude_ok_kw]
 agent = "claude-code"
@@ -4177,11 +4167,6 @@ kwargs = { skip_install = true, reasoning_effort = "high", disable_web_search = 
 agent = "terminus-2"
 model = "openai/gpt-6.2-sol"
 kwargs = { record_terminal_session = false, max_episodes = 40, parser_name = "json", disable_web_search = true, collect_rollout_details = true }
-
-[agent.term_bad_kw]
-agent = "terminus-2"
-model = "openai/gpt-6.2-sol"
-kwargs = { skip_install = true }
 """,
         encoding="utf-8",
     )
@@ -4198,24 +4183,27 @@ kwargs = { skip_install = true }
     with pytest.raises(ValueError, match="not allowed in strict mode"):
         _ = run_task(task_dir, agent="third_party", dry_run=True, root=project)
 
-    for bad_preset in ("codex_bad_kw", "codex_dash_kw", "term_bad_kw"):
-        with pytest.raises(ValueError, match="not allowed for"):
-            _ = run_task(task_dir, agent=bad_preset, dry_run=True, root=project)
+    bad_kw_cases: tuple[tuple[str, dict[str, str | int | float | bool]], ...] = (
+        ("codex", {"skip_install": True, "extra_opt": "1"}),
+        ("codex", {"skip-install": True}),
+        ("terminus-2", {"skip_install": True}),
+        ("claude-code", {"model_api_key_name": "MODAL_TOKEN_SECRET"}),
+        ("goose", {"model_api_key_name": "MODAL_TOKEN_SECRET"}),
+        ("claude-code", {"version": "2.0.0 || touch /tmp/pwn"}),
+        ("codex", {"skip_install": "true"}),
+        ("claude-code", {"max_turns": 0}),
+        ("claude-code", {"reasoning_effort": "bogus"}),
+        ("terminus-2", {"parser_name": "yaml"}),
+        ("goose", {"temperature": "bad value; rm -rf /"}),
+    )
+    for bad_agent_name, bad_kw in bad_kw_cases:
+        with pytest.raises(ValidationError):
+            _ = agent_preset(agent=bad_agent_name, kwargs=bad_kw)
 
     assert (
         run_task(
             task_dir,
             agent="third_party",
-            dry_run=True,
-            root=project,
-            dangerously_allow_vanilla_tasks=True,
-        ).returncode
-        == 0
-    )
-    assert (
-        run_task(
-            task_dir,
-            agent="codex_bad_kw",
             dry_run=True,
             root=project,
             dangerously_allow_vanilla_tasks=True,
@@ -4687,7 +4675,7 @@ kwargs = { model_info = "x" }
         into=model_info_proj / "tasks",
         lint=False,
     )
-    with pytest.raises(ValueError, match="not allowed for 'terminus-2'"):
+    with pytest.raises(ValidationError, match="not allowed for 'terminus-2'"):
         _ = run_task(
             built.written[0], agent="term_mi", dry_run=True, root=model_info_proj
         )
@@ -4701,3 +4689,81 @@ kwargs = { model_info = "x" }
     )
     assert "ria_blocked_sidecar=/sidecar" in test_sh
     assert "BASH_ENV" in test_sh and "PYTHON" in test_sh
+
+
+def test_roast_runner_breaks_367_369_372_373_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_minimal_task(project, "nvfp4")
+
+    for ctrl_url in (
+        "\x01http://169.254.169.254",
+        "ht\ttp://10.0.0.7",
+        "\x00https://127.0.0.1:8080",
+    ):
+        with pytest.raises(ValueError, match="control characters"):
+            _ = expand_env({"OPENROUTER_BASE_URL": ctrl_url}, {})
+        with pytest.raises(ValueError):
+            _ = build_harbor_command(
+                task_dir,
+                tmp_path / "job_ctrl",
+                agent_preset(agent="oracle"),
+                env_backend="docker",
+                model=None,
+                effort=None,
+                lookup_env={},
+                shared_env={"OPENROUTER_BASE_URL": ctrl_url},
+            )
+
+    _ = (project / "ria.toml").write_text(
+        """[env]
+OPENROUTER_BASE_URL = "https://api.example.com/v1"
+UNREFERENCED_VAR = "alpha"
+
+[agent.cc_bad_provider]
+agent = "claude-code"
+model = "openrouter/anthropic/claude-opus-5-5"
+
+[agent.cc_ok]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+
+[agent.cc_launder]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+env = { ANTHROPIC_API_KEY = "${WANDB_API_KEY}" }
+
+[agent.cc_unbaked_ver]
+agent = "claude-code"
+model = "anthropic/claude-opus-5-5"
+kwargs = { version = "2.1.332", skip_install = false }
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WANDB_API_KEY", "wandb-owner-secret-456")
+
+    ok_res = run_task(task_dir, agent="cc_ok", dry_run=True, root=project)
+    assert ok_res.returncode == 0
+    assert ok_res.env_keys == ()
+
+    with pytest.raises(ValueError, match="model provider 'openrouter' is not allowed"):
+        _ = run_task(task_dir, agent="cc_bad_provider", dry_run=True, root=project)
+
+    with pytest.raises(ValueError, match="unapproved source 'WANDB_API_KEY'"):
+        _ = run_task(task_dir, agent="cc_launder", dry_run=True, root=project)
+
+    with pytest.raises(
+        ValueError, match="cannot specify kwargs.version in strict mode"
+    ):
+        _ = run_task(task_dir, agent="cc_unbaked_ver", dry_run=True, root=project)
+
+    _ = (project / "ria.toml").write_text(
+        """[env]
+ALIAS_SECRET = "${WANDB_API_KEY}"
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot alias host env var 'WANDB_API_KEY'"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True, root=project)

@@ -1,6 +1,7 @@
 import errno
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -25,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from ria.agent import parse_baked_agent_specs
 from ria.compose import (
     compose_filenames,
+    parse_compose_manifest,
     read_compose_relative_text,
     validate_compose_manifest,
 )
@@ -76,100 +78,136 @@ allowed_env_backends = frozenset({"docker", "modal"})
 kwarg_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 compose_dirs = ("environment", "tests")
 builtin_agents = frozenset({"oracle", "nop"})
-strict_allowed_agents = frozenset(
-    {"oracle", "nop", "claude-code", "codex", "antigravity-cli", "terminus-2"}
+kwarg_kind = Literal["bool", "pos_int", "version", "effort", "parser", "scalar"]
+strict_version_re = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.]{1,32})?")
+vanilla_kwarg_str_re = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
+scheme_prefix_re = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+url_strip_ws_table = str.maketrans("", "", "\t\r\n")
+leading_c0_space_chars = "".join(chr(code) for code in range(33))
+allowed_shared_dsn_schemes = frozenset(
+    {"postgres", "postgresql", "redis", "rediss", "mysql", "mongodb", "mongodb+srv"}
 )
-strict_agent_allowed_kwargs: dict[str, frozenset[str]] = {
-    "oracle": frozenset(),
-    "nop": frozenset(),
-    "claude-code": frozenset(
-        {
-            "skip_install",
-            "version",
-            "reasoning_effort",
-            "disable_web_search",
-            "max_turns",
-        }
+allowed_reasoning_efforts = frozenset(
+    {"minimal", "low", "medium", "high", "xhigh", "max"}
+)
+allowed_parser_names = frozenset({"json", "xml"})
+
+
+@dataclass(frozen=True, slots=True)
+class agent_policy:
+    kwargs: Mapping[str, kwarg_kind]
+    env: frozenset[str]
+    model_providers: frozenset[str]
+
+
+strict_agent_policy: dict[str, agent_policy] = {
+    "oracle": agent_policy(kwargs={}, env=frozenset(), model_providers=frozenset()),
+    "nop": agent_policy(kwargs={}, env=frozenset(), model_providers=frozenset()),
+    "claude-code": agent_policy(
+        kwargs={
+            "skip_install": "bool",
+            "version": "version",
+            "reasoning_effort": "effort",
+            "disable_web_search": "bool",
+            "max_turns": "pos_int",
+        },
+        env=frozenset(
+            {
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_BASE",
+            }
+        ),
+        model_providers=frozenset({"anthropic"}),
     ),
-    "codex": frozenset(
-        {
-            "skip_install",
-            "version",
-            "reasoning_effort",
-            "disable_web_search",
-        }
+    "codex": agent_policy(
+        kwargs={
+            "skip_install": "bool",
+            "version": "version",
+            "reasoning_effort": "effort",
+            "disable_web_search": "bool",
+        },
+        env=frozenset(
+            {
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "OPENAI_ORG_ID",
+                "OPENAI_PROJECT_ID",
+                "OPENAI_BASE_URL",
+                "OPENAI_API_BASE",
+            }
+        ),
+        model_providers=frozenset({"openai"}),
     ),
-    "antigravity-cli": frozenset(
-        {
-            "skip_install",
-            "version",
-            "reasoning_effort",
-            "disable_web_search",
-        }
+    "antigravity-cli": agent_policy(
+        kwargs={
+            "skip_install": "bool",
+            "version": "version",
+            "reasoning_effort": "effort",
+            "disable_web_search": "bool",
+        },
+        env=frozenset(
+            {
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_GEMINI_BASE_URL",
+                "AGY_ADC_AUTH",
+                "AGY_OAUTH_TOKEN_PATH",
+                "AGY_FORCE_OAUTH",
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_KEY",
+            }
+        ),
+        model_providers=frozenset({"google", "gemini"}),
     ),
-    "terminus-2": frozenset(
-        {
-            "record_terminal_session",
-            "max_episodes",
-            "parser_name",
-            "disable_web_search",
-            "collect_rollout_details",
-        }
+    "terminus-2": agent_policy(
+        kwargs={
+            "record_terminal_session": "bool",
+            "max_episodes": "pos_int",
+            "parser_name": "parser",
+            "disable_web_search": "bool",
+            "collect_rollout_details": "bool",
+        },
+        env=frozenset(
+            {
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_API_BASE",
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_API_BASE",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_GEMINI_BASE_URL",
+                "OPENROUTER_API_KEY",
+                "OPENROUTER_API_BASE",
+                "DEEPSEEK_API_KEY",
+                "EXPERIENTIAL_LABS_TOKEN",
+                "HF_TOKEN",
+            }
+        ),
+        model_providers=frozenset(
+            {"openai", "anthropic", "google", "gemini", "openrouter", "deepseek"}
+        ),
     ),
 }
-strict_agent_allowed_env: dict[str, frozenset[str]] = {
-    "oracle": frozenset(),
-    "nop": frozenset(),
-    "claude-code": frozenset(
-        {
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_API_BASE",
-        }
-    ),
-    "codex": frozenset(
-        {
-            "OPENAI_API_KEY",
-            "CODEX_API_KEY",
-            "OPENAI_ORG_ID",
-            "OPENAI_PROJECT_ID",
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-        }
-    ),
-    "antigravity-cli": frozenset(
-        {
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_GEMINI_BASE_URL",
-            "AGY_ADC_AUTH",
-            "AGY_OAUTH_TOKEN_PATH",
-            "AGY_FORCE_OAUTH",
-            "AGY_LLM_GATEWAY_URL",
-            "AGY_LLM_GATEWAY_API_KEY",
-            "AGY_LLM_GATEWAY_KEY",
-        }
-    ),
-    "terminus-2": frozenset(
-        {
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "OPENAI_API_BASE",
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            "ANTHROPIC_API_BASE",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_GEMINI_BASE_URL",
-            "OPENROUTER_API_KEY",
-            "OPENROUTER_API_BASE",
-            "DEEPSEEK_API_KEY",
-            "EXPERIENTIAL_LABS_TOKEN",
-            "HF_TOKEN",
-        }
-    ),
+vanilla_allowed_kwargs: dict[str, kwarg_kind] = {
+    "skip_install": "bool",
+    "version": "version",
+    "reasoning_effort": "effort",
+    "disable_web_search": "bool",
+    "max_turns": "pos_int",
+    "record_terminal_session": "bool",
+    "max_episodes": "pos_int",
+    "parser_name": "parser",
+    "collect_rollout_details": "bool",
+    "max_steps": "pos_int",
+    "temperature": "scalar",
+    "timeout": "pos_int",
+    "verbose": "bool",
 }
 agy_oauth_agent_import = "ria_agy_oauth:AntigravityOAuthCli"
 agy_oauth_env_keys = frozenset({"AGY_OAUTH_TOKEN_PATH", "AGY_FORCE_OAUTH"})
@@ -354,46 +392,6 @@ class AntigravityOAuthCli(AntigravityCli):
                 self.logger.debug("oauth token cleanup failed")
 """
 blocked_agent_names = frozenset({"acp"})
-blocked_agent_kwarg_names = frozenset(
-    {
-        "config",
-        "config_file",
-        "prompt_template_path",
-        "load_trajectory",
-        "registry_cache_dir",
-        "registry_ref",
-        "registry_spec",
-        "registry_entry_path",
-        "source",
-        "base_url",
-        "api_base",
-        "binary_path",
-        "tarball_path",
-        "workflow_package",
-        "fabric_config_bundle",
-        "factory_path",
-        "project_path",
-        "path",
-        "dangerously_bypass_hook_trust",
-        "fabric_python",
-        "fabric_model_api_key_env",
-        "completion_kwargs",
-    }
-)
-blocked_agent_kwarg_suffixes = (
-    "_path",
-    "_paths",
-    "_file",
-    "_dir",
-    "_bundle",
-    "_package",
-    "_url",
-    "_source",
-    "_repo",
-    "_command",
-    "_descriptor",
-    "_api_key_env",
-)
 endpoint_env_url_names = frozenset(
     {
         "OPENAI_BASE_URL",
@@ -418,7 +416,6 @@ endpoint_env_host_names = frozenset(
         "LANGFUSE_HOST",
     }
 )
-max_json_kwarg_unwrap_depth = 4
 default_test_jobs = 4
 max_test_jobs = 16
 max_test_dir_entries = 1024
@@ -516,49 +513,73 @@ def validate_cli_scalar(value: str, *, label: str) -> str:
     return value
 
 
-def validate_agent_kwarg(key: str, value: str | float | bool) -> None:
+def validate_kwarg_value(key: str, value: str | float | bool, kind: kwarg_kind) -> None:
+    match kind:
+        case "bool":
+            match value:
+                case bool():
+                    return
+                case _:
+                    raise ValueError(f"agent kwarg {key!r} must be a boolean")
+        case "pos_int":
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"agent kwarg {key!r} must be a positive integer")
+        case "version":
+            if not isinstance(value, str) or not strict_version_re.fullmatch(value):
+                raise ValueError(
+                    f"agent kwarg {key!r} must match a clean semver string, got {value!r}"
+                )
+        case "effort":
+            if not isinstance(value, str) or value not in allowed_reasoning_efforts:
+                allowed = ", ".join(sorted(allowed_reasoning_efforts))
+                raise ValueError(
+                    f"agent kwarg {key!r} must be one of {{{allowed}}}, got {value!r}"
+                )
+        case "parser":
+            if not isinstance(value, str) or value not in allowed_parser_names:
+                allowed = ", ".join(sorted(allowed_parser_names))
+                raise ValueError(
+                    f"agent kwarg {key!r} must be one of {{{allowed}}}, got {value!r}"
+                )
+        case "scalar":
+            match value:
+                case bool():
+                    return
+                case int() | float():
+                    if not math.isfinite(value):
+                        raise ValueError(f"agent kwarg {key!r} must be finite")
+                case str():
+                    if not vanilla_kwarg_str_re.fullmatch(value):
+                        raise ValueError(
+                            f"agent kwarg {key!r} value must match {vanilla_kwarg_str_re.pattern}"
+                        )
+
+
+def validate_agent_kwarg(agent: str, key: str, value: str | float | bool) -> None:
     if not kwarg_key_re.fullmatch(key) or key.startswith("-"):
         raise ValueError(f"invalid agent kwarg name: {key!r}")
-    normalized = key.lower().replace("-", "_")
-    if normalized in blocked_agent_kwarg_names or normalized.endswith(
-        blocked_agent_kwarg_suffixes
-    ):
+    policy = strict_agent_policy.get(agent)
+    allowed_map = policy.kwargs if policy is not None else vanilla_allowed_kwargs
+    kind = allowed_map.get(key)
+    if kind is None:
+        allowed_text = ", ".join(sorted(allowed_map)) if allowed_map else "none"
         raise ValueError(
-            f"restricted Harbor agent kwarg not allowed in ria.toml: {key!r}"
+            f"agent kwarg {key!r} is not allowed for {agent!r} (allowed: {allowed_text})"
         )
-    if isinstance(value, str):
-        if has_control_chars(value):
-            raise ValueError(f"invalid control characters in agent kwarg {key!r}")
-        current = value.strip()
-        for _ in range(max_json_kwarg_unwrap_depth):
-            if current.startswith(("{", "[")):
-                raise ValueError(
-                    f"structured JSON payload not allowed in agent kwarg {key!r}"
-                )
-            try:
-                decoded = cast(object, json.loads(current))
-            except (json.JSONDecodeError, RecursionError):
-                break
-            match decoded:
-                case dict() | list():
-                    raise ValueError(
-                        f"structured JSON payload not allowed in agent kwarg {key!r}"
-                    )
-                case str():
-                    next_str = decoded.strip()
-                    if next_str == current:
-                        break
-                    current = next_str
-                case _:
-                    break
+    validate_kwarg_value(key, value, kind)
+
+
+def normalize_url_probe(raw_val: str) -> str:
+    return raw_val.lstrip(leading_c0_space_chars).translate(url_strip_ws_table)
 
 
 def looks_like_endpoint_value(raw_val: str) -> bool:
-    val = raw_val.strip()
-    if not val:
+    probed = normalize_url_probe(raw_val)
+    if not probed:
         return False
-    if "://" in val:
+    if "://" in probed or ":\\" in probed or scheme_prefix_re.match(probed):
         return True
+    val = raw_val.strip()
     if any(ch.isspace() for ch in val) or "/" in val:
         return False
     host_part = val
@@ -705,6 +726,21 @@ def validate_public_endpoint_url(
         resolve_public_endpoint_host(hostname, env_key=key)
 
 
+def validate_known_endpoint_key(key: str, raw_val: str, *, resolve_dns: bool) -> bool:
+    upper = key.upper()
+    if upper in endpoint_env_url_names:
+        validate_public_endpoint_url(
+            key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
+        )
+        return True
+    if upper in endpoint_env_host_names:
+        validate_public_endpoint_url(
+            key, raw_val, allow_bare_host=True, resolve_dns=resolve_dns
+        )
+        return True
+    return False
+
+
 def validate_endpoint_env_values(
     shared_env: Mapping[str, str],
     preset_env: Mapping[str, str] | None = None,
@@ -712,32 +748,22 @@ def validate_endpoint_env_values(
     resolve_dns: bool = False,
 ) -> None:
     for key, raw_val in shared_env.items():
-        upper = key.upper()
-        if upper in endpoint_env_url_names:
-            validate_public_endpoint_url(
-                key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
-            )
-        elif upper in endpoint_env_host_names:
-            validate_public_endpoint_url(
-                key, raw_val, allow_bare_host=True, resolve_dns=resolve_dns
-            )
-        elif raw_val.strip().lower().startswith(("http://", "https://")):
+        if validate_known_endpoint_key(key, raw_val, resolve_dns=resolve_dns):
+            continue
+        probed = normalize_url_probe(raw_val)
+        if "://" in probed or ":\\" in probed or scheme_prefix_re.match(probed):
+            scheme = probed.split(":", 1)[0].lower()
+            if "://" in probed and scheme in allowed_shared_dsn_schemes:
+                continue
             validate_public_endpoint_url(
                 key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
             )
     if preset_env is None:
         return
     for key, raw_val in preset_env.items():
-        upper = key.upper()
-        if upper in endpoint_env_url_names:
-            validate_public_endpoint_url(
-                key, raw_val, allow_bare_host=False, resolve_dns=resolve_dns
-            )
-        elif upper in endpoint_env_host_names:
-            validate_public_endpoint_url(
-                key, raw_val, allow_bare_host=True, resolve_dns=resolve_dns
-            )
-        elif looks_like_endpoint_value(raw_val):
+        if validate_known_endpoint_key(key, raw_val, resolve_dns=resolve_dns):
+            continue
+        if looks_like_endpoint_value(raw_val):
             raise ValueError(
                 f"unknown endpoint env var {key!r} in preset env; value looks like a URL or host[:port]"
             )
@@ -762,7 +788,7 @@ class agent_preset(BaseModel):
             _ = validate_cli_scalar(self.effort, label="agent effort")
         _ = validate_allowed_hosts(self.allow_hosts)
         for key, value in self.kwargs.items():
-            validate_agent_kwarg(key, value)
+            validate_agent_kwarg(self.agent, key, value)
         return self
 
 
@@ -1318,7 +1344,51 @@ def expand_env_value(key: str, template: str, base_env: Mapping[str, str]) -> st
         raise ValueError(
             f"unset environment variable(s) referenced in ria.toml env[{key!r}]: {joined}"
         )
-    return "".join(out)
+    expanded = "".join(out)
+    if has_control_chars(expanded):
+        raise ValueError(
+            f"ria.toml env[{key!r}] value cannot contain control characters"
+        )
+    return expanded
+
+
+def extract_plain_env_refs(template: str) -> set[str]:
+    return set(env_var_re.findall(template))
+
+
+def collect_task_referenced_env_vars(
+    task_dir: Path, task_toml: Mapping[str, object]
+) -> frozenset[str]:
+    referenced = set(collect_task_toml_env_vars(task_toml))
+    for subdir_label, sub_dir in discover_compose_dirs(task_dir):
+        dir_fd = open_dir_checked(
+            sub_dir, label=subdir_label, context=f"task {subdir_label}"
+        )
+        try:
+            for filename in compose_filenames:
+                try:
+                    _ = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                rel_label = f"{subdir_label}/{filename}"
+                text = read_regular_text(
+                    filename, label=rel_label, context=rel_label, dir_fd=dir_fd
+                )
+                parsed = parse_compose_manifest(text, filename=rel_label)
+                services = parsed.get("services")
+                if not isinstance(services, Mapping):
+                    continue
+                for svc in cast(Mapping[object, object], services).values():
+                    if not isinstance(svc, Mapping):
+                        continue
+                    svc_env = cast(Mapping[object, object], svc).get("environment")
+                    if isinstance(svc_env, Mapping):
+                        for val in cast(Mapping[object, object], svc_env).values():
+                            if isinstance(val, str):
+                                referenced.update(env_var_re.findall(val))
+        finally:
+            os.close(dir_fd)
+    return frozenset(referenced)
 
 
 def expand_env(
@@ -1566,6 +1636,7 @@ def build_harbor_command(
     shared_env: Mapping[str, str] | None = None,
     resolve_endpoints: bool = False,
     adapter_parent_dir: Path | None = None,
+    referenced_shared_keys: frozenset[str] | None = None,
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     expanded_shared = expand_env(shared_env or {}, lookup_env)
     expanded_preset = expand_env(preset.env, lookup_env)
@@ -1600,12 +1671,26 @@ def build_harbor_command(
         if oauth_token_path is not None
         else expanded_preset
     )
-    explicit_env = merge_disjoint_env_maps(
+    full_explicit_env = merge_disjoint_env_maps(
         ("[env]", expanded_shared),
         (f"[agent.{preset.agent}].env", effective_preset_env),
     )
     validate_endpoint_env_values(
         expanded_shared, effective_preset_env, resolve_dns=resolve_endpoints
+    )
+    host_env = select_harbor_host_env(env_backend, os.environ)
+    _ = merge_disjoint_env_maps(
+        ("host_env", host_env),
+        ("ria.toml env", full_explicit_env),
+    )
+    scoped_shared = (
+        {k: v for k, v in expanded_shared.items() if k in referenced_shared_keys}
+        if referenced_shared_keys is not None
+        else expanded_shared
+    )
+    exported_explicit_env = merge_disjoint_env_maps(
+        ("[env]", scoped_shared),
+        (f"[agent.{preset.agent}].env", effective_preset_env),
     )
     adapter_env: dict[str, str] = {}
     if oauth_token_path is not None:
@@ -1613,13 +1698,12 @@ def build_harbor_command(
         if adapter_parent_dir is not None:
             adapter_dir = stage_agy_oauth_adapter(adapter_parent_dir)
             adapter_env["PYTHONPATH"] = str(adapter_dir)
-    host_env = select_harbor_host_env(env_backend, os.environ)
     child_env = merge_disjoint_env_maps(
         ("host_env", host_env),
-        ("ria.toml env", explicit_env),
+        ("ria.toml env", exported_explicit_env),
         ("ria oauth adapter", adapter_env),
     )
-    reported_set = set(explicit_env.keys())
+    reported_set = set(exported_explicit_env.keys())
     if oauth_token_path is not None:
         reported_set.add("RIA_AGY_OAUTH_TOKEN_PATH")
     return cmd, child_env, tuple(sorted(reported_set))
@@ -1901,27 +1985,58 @@ def read_baked_agents_map(
     return parse_baked_agent_specs(cast(list[str], raw_agents))
 
 
-def validate_strict_agent_preset(preset: agent_preset) -> None:
-    if preset.agent not in strict_allowed_agents:
-        allowed_agents = ", ".join(sorted(strict_allowed_agents))
+def validate_strict_agent_preset(
+    preset: agent_preset,
+    *,
+    resolved_model: str | None = None,
+    shared_env_templates: Mapping[str, str] | None = None,
+) -> None:
+    policy = strict_agent_policy.get(preset.agent)
+    if policy is None:
+        allowed_agents = ", ".join(sorted(strict_agent_policy))
         raise ValueError(
             f"agent {preset.agent!r} is not allowed in strict mode (allowed: {allowed_agents}); pass --dangerously-allow-vanilla-tasks for third-party agents"
         )
-    allowed_kwargs = strict_agent_allowed_kwargs[preset.agent]
-    for key in preset.kwargs:
-        if key not in allowed_kwargs:
-            allowed_text = (
-                ", ".join(sorted(allowed_kwargs)) if allowed_kwargs else "none"
-            )
+    for key, value in preset.kwargs.items():
+        kind = policy.kwargs.get(key)
+        if kind is None:
+            allowed_text = ", ".join(sorted(policy.kwargs)) if policy.kwargs else "none"
             raise ValueError(
                 f"agent kwarg {key!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_text}); pass --dangerously-allow-vanilla-tasks for custom kwargs"
             )
-    allowed_env = strict_agent_allowed_env[preset.agent]
-    for key in preset.env:
-        if key not in allowed_env:
-            allowed_env_text = ", ".join(sorted(allowed_env)) if allowed_env else "none"
+        validate_kwarg_value(key, value, kind)
+    for key, template in preset.env.items():
+        if key not in policy.env:
+            allowed_env_text = ", ".join(sorted(policy.env)) if policy.env else "none"
             raise ValueError(
                 f"agent env var {key!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_env_text}); pass --dangerously-allow-vanilla-tasks to override"
+            )
+        for src_name in sorted(extract_plain_env_refs(template)):
+            if src_name not in policy.env:
+                allowed_env_text = (
+                    ", ".join(sorted(policy.env)) if policy.env else "none"
+                )
+                raise ValueError(
+                    f"agent env var {key!r} cannot reference unapproved source {src_name!r} for {preset.agent!r} in strict mode (allowed: {allowed_env_text})"
+                )
+    if shared_env_templates is not None:
+        for key, template in shared_env_templates.items():
+            for src_name in sorted(extract_plain_env_refs(template)):
+                if src_name != key:
+                    raise ValueError(
+                        f"ria.toml [env].{key} cannot alias host env var {src_name!r} in strict mode; use identity passthrough ${{{key}}}"
+                    )
+    effective_model = resolved_model if resolved_model is not None else preset.model
+    if (
+        effective_model is not None
+        and "/" in effective_model
+        and policy.model_providers
+    ):
+        provider = effective_model.split("/", 1)[0].lower()
+        if provider not in policy.model_providers:
+            allowed_prov = ", ".join(sorted(policy.model_providers))
+            raise ValueError(
+                f"model provider {provider!r} is not allowed for {preset.agent!r} in strict mode (allowed: {allowed_prov}); pass --dangerously-allow-vanilla-tasks to override"
             )
 
 
@@ -1930,6 +2045,8 @@ def validate_agent_preset_against_task(
     *,
     preset: agent_preset,
     dangerously_allow_vanilla_tasks: bool = False,
+    resolved_model: str | None = None,
+    shared_env_templates: Mapping[str, str] | None = None,
 ) -> None:
     env_table = task_toml.get("environment")
     env_net = (
@@ -1948,7 +2065,11 @@ def validate_agent_preset_against_task(
         )
 
     if not dangerously_allow_vanilla_tasks:
-        validate_strict_agent_preset(preset)
+        validate_strict_agent_preset(
+            preset,
+            resolved_model=resolved_model,
+            shared_env_templates=shared_env_templates,
+        )
     if preset.agent in builtin_agents:
         return
     baked = read_baked_agents_map(task_toml)
@@ -1961,7 +2082,14 @@ def validate_agent_preset_against_task(
         raise ValueError(
             "antigravity-cli requires kwargs.skip_install = true when baked into the task image"
         )
-    if dangerously_allow_vanilla_tasks or baked is None:
+    if dangerously_allow_vanilla_tasks:
+        return
+    requested_ver = preset.kwargs.get("version")
+    if baked is None:
+        if requested_ver is not None:
+            raise ValueError(
+                f"agent {preset.agent!r} cannot specify kwargs.version in strict mode without baked metadata.ria.agents"
+            )
         return
     if preset.agent not in baked:
         baked_text = ", ".join(sorted(baked)) if baked else "none"
@@ -1969,7 +2097,6 @@ def validate_agent_preset_against_task(
             f"agent {preset.agent!r} is not baked into this task image (baked: {baked_text}); add its builder on image.from_base(...)"
         )
     baked_ver = baked[preset.agent]
-    requested_ver = preset.kwargs.get("version")
     if requested_ver is not None and (
         baked_ver is None or str(requested_ver) != baked_ver
     ):
@@ -1988,6 +2115,8 @@ def validate_task_before_harbor(
     dangerously_allow_vanilla_tasks: bool = False,
     dangerously_allow_modal_compose: bool = False,
     preset: agent_preset | None = None,
+    resolved_model: str | None = None,
+    shared_env_templates: Mapping[str, str] | None = None,
     warn_vanilla: bool = True,
     display_task_dir: Path | None = None,
 ) -> None:
@@ -2006,6 +2135,8 @@ def validate_task_before_harbor(
             task_toml,
             preset=preset,
             dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            resolved_model=resolved_model,
+            shared_env_templates=shared_env_templates,
         )
     reject_compose_env_exposure(
         target,
@@ -2047,41 +2178,17 @@ def run_task(
     )
     lookup_env = load_env_lookup(config_root)
     job_dir = resolve_job_dir(job_base, task_id, tag="qa" if qa else "", into=into)
+    if not dry_run:
+        require_harbor_cli()
+        job_dir = ensure_private_job_dir(job_dir)
 
-    if dry_run:
-        with ExitStack() as stack:
-            staged_check = stage_task_for_run(stack, resolved_task, task_id, qa=qa)
-            cmd, child_env, env_keys = build_harbor_command(
-                resolved_task,
-                job_dir,
-                preset,
-                env_backend=env,
-                model=model,
-                effort=effort,
-                lookup_env=lookup_env,
-                shared_env=cfg.env,
-            )
-            allowed_compose_vars = frozenset(cfg.env.keys())
-            validate_task_before_harbor(
-                staged_check,
-                child_env=child_env,
-                allowed_vars=allowed_compose_vars,
-                env_backend=env,
-                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-                dangerously_allow_modal_compose=dangerously_allow_modal_compose,
-                preset=preset,
-                display_task_dir=resolved_task,
-            )
-        return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
-
-    require_harbor_cli()
-    job_dir = ensure_private_job_dir(job_dir)
     with ExitStack() as stack:
         target = stage_task_for_run(stack, resolved_task, task_id, qa=qa)
-        harbor_cwd = enter_isolated_harbor_cwd(stack)
+        harbor_cwd = None if dry_run else enter_isolated_harbor_cwd(stack)
+        task_toml = load_task_toml(target)
+        referenced_shared = collect_task_referenced_env_vars(target, task_toml)
         cmd, child_env, env_keys = build_harbor_command(
-            target,
+            resolved_task if dry_run else target,
             job_dir,
             preset,
             env_backend=env,
@@ -2089,8 +2196,9 @@ def run_task(
             effort=effort,
             lookup_env=lookup_env,
             shared_env=cfg.env,
-            resolve_endpoints=True,
+            resolve_endpoints=not dry_run,
             adapter_parent_dir=harbor_cwd,
+            referenced_shared_keys=referenced_shared,
         )
         allowed_compose_vars = frozenset(cfg.env.keys())
         validate_task_before_harbor(
@@ -2102,8 +2210,13 @@ def run_task(
             dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
             dangerously_allow_modal_compose=dangerously_allow_modal_compose,
             preset=preset,
+            resolved_model=model,
+            shared_env_templates=cfg.env,
             display_task_dir=resolved_task,
         )
+        if dry_run:
+            return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
+        assert harbor_cwd is not None
         proc = subprocess.run(cmd, env=child_env, cwd=harbor_cwd, check=False)
 
     reward, exc = read_trial_outcome(job_dir)
@@ -2501,13 +2614,26 @@ def run_tests(
         task_dir, root=root
     )
     cfg = load_config(config_root) if config_root is not None else ria_config()
+    if not dangerously_allow_vanilla_tasks:
+        for key, template in cfg.env.items():
+            for src_name in sorted(extract_plain_env_refs(template)):
+                if src_name != key:
+                    raise ValueError(
+                        f"ria.toml [env].{key} cannot alias host env var {src_name!r} in strict mode; use identity passthrough ${{{key}}}"
+                    )
     lookup_env = load_env_lookup(config_root)
     expanded_shared = expand_env(cfg.env, lookup_env)
     validate_endpoint_env_values(expanded_shared, resolve_dns=True)
+    host_env = select_harbor_host_env(env, os.environ)
+    _ = merge_disjoint_env_maps(("host_env", host_env), ("[env]", expanded_shared))
     allowed_compose_vars = frozenset(expanded_shared.keys())
+    referenced_shared = collect_task_referenced_env_vars(
+        resolved_task, load_task_toml(resolved_task)
+    )
+    scoped_shared = {k: v for k, v in expanded_shared.items() if k in referenced_shared}
     child_env = merge_disjoint_env_maps(
-        ("host_env", select_harbor_host_env(env, os.environ)),
-        ("[env]", expanded_shared),
+        ("host_env", host_env),
+        ("[env]", scoped_shared),
     )
 
     tests_dir = tests if tests is not None else discover_tests_dir(job_base)
