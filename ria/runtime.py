@@ -710,13 +710,13 @@ def remove_root_entry_at(
         st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
-    if st.st_dev != expected_dev:
-        raise RuntimeError(f"mount crossing refused during /ria wipe: {label}")
     if not is_expected_root_uid(st.st_uid):
         raise RuntimeError(f"non-root entry refused during /ria wipe: {label}")
     if stat.S_ISLNK(st.st_mode):
         raise RuntimeError(f"symlink refused during /ria wipe: {label}")
     if stat.S_ISDIR(st.st_mode):
+        if st.st_dev != expected_dev:
+            raise RuntimeError(f"mount crossing refused during /ria wipe: {label}")
         if expect_dir is False:
             raise RuntimeError(f"expected regular file during /ria wipe: {label}")
         sub_fd = open_dir_checked(
@@ -785,7 +785,6 @@ def wipe_agent_bundle(
     if (
         stat.S_ISLNK(marker_st.st_mode)
         or not stat.S_ISREG(marker_st.st_mode)
-        or marker_st.st_dev != expected_dev
         or not is_expected_root_uid(marker_st.st_uid)
         or (marker_st.st_mode & group_other_mask)
     ):
