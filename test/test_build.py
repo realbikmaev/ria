@@ -734,3 +734,54 @@ class sidecar_sdpa(task):
 
     raw_dir = by_id["raw-df"]
     assert (raw_dir / "environment" / "sidecar" / "raw" / "Dockerfile").is_file()
+
+
+def test_packaged_runtime_lockfiles_parity_and_wheel_hardlink_install(
+    tmp_path: Path,
+) -> None:
+    from ria.codegen import (
+        copy_ria_runtime,
+        packaged_pyproject_name,
+        packaged_uv_lock_name,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    pkg_dir = repo_root / "ria"
+    assert (pkg_dir / packaged_pyproject_name).read_bytes() == (
+        repo_root / "pyproject.toml"
+    ).read_bytes()
+    assert (pkg_dir / packaged_uv_lock_name).read_bytes() == (
+        repo_root / "uv.lock"
+    ).read_bytes()
+
+    site_packages = tmp_path / "site_packages"
+    fake_pkg = site_packages / "ria"
+    fake_pkg.mkdir(parents=True)
+    _ = (site_packages / "pyproject.toml").write_text(
+        '[project]\nname = "decoy"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    _ = (site_packages / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    uv_cache = tmp_path / "uv_cache"
+    uv_cache.mkdir()
+    for src_name, content in (
+        ("__init__.py", "from ria.task import task\n"),
+        ("py.typed", ""),
+        (packaged_pyproject_name, (repo_root / "pyproject.toml").read_text("utf-8")),
+        (packaged_uv_lock_name, (repo_root / "uv.lock").read_text("utf-8")),
+    ):
+        cached = uv_cache / src_name
+        _ = cached.write_text(content, encoding="utf-8")
+        os.link(cached, fake_pkg / src_name)
+        assert os.lstat(fake_pkg / src_name).st_nlink == 2
+
+    dst = tmp_path / "runtime_out"
+    copy_ria_runtime(dst, pkg_src_override=fake_pkg)
+    assert (dst / "ria" / "__init__.py").is_file()
+    assert (dst / "ria" / "py.typed").is_file()
+    assert (dst / "pyproject.toml").read_bytes() == (
+        repo_root / "pyproject.toml"
+    ).read_bytes()
+    assert (dst / "uv.lock").read_bytes() == (repo_root / "uv.lock").read_bytes()
+    installer_text = (dst / "install.py").read_text(encoding="utf-8")
+    assert 'purelib.glob("ria-*.dist-info")' in installer_text

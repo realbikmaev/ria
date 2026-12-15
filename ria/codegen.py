@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -638,9 +639,12 @@ if pkg_dst.exists():
     shutil.rmtree(pkg_dst)
 shutil.copytree(root / "ria", pkg_dst)
 
+for old_info in purelib.glob("ria-*.dist-info"):
+    if old_info.is_dir() and not old_info.is_symlink():
+        shutil.rmtree(old_info)
+    else:
+        old_info.unlink()
 dist_info = purelib / "ria-{ria_ver}.dist-info"
-if dist_info.exists():
-    shutil.rmtree(dist_info)
 dist_info.mkdir(parents=True)
 (dist_info / "METADATA").write_text(
     "Metadata-Version: 2.1\\nName: ria\\nVersion: {ria_ver}\\n",
@@ -658,9 +662,68 @@ entry.chmod(0o755)
 """
 
 
-def copy_ria_runtime(dst: Path, *, dst_fd: int | None = None) -> None:
+packaged_pyproject_name = "runtime_pyproject.toml"
+packaged_uv_lock_name = "runtime_uv.lock"
+
+
+def has_ria_project_lockfiles(dir_fd: int, root_dir: Path) -> bool:
+    for meta_name in ("pyproject.toml", "uv.lock"):
+        try:
+            st = os.stat(meta_name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+    try:
+        raw_toml = read_regular_text(
+            "pyproject.toml",
+            max_bytes=max_metadata_file_bytes,
+            label=str(root_dir / "pyproject.toml"),
+            context="ria runtime",
+            dir_fd=dir_fd,
+            allow_hardlinks=True,
+        )
+        parsed = tomllib.loads(raw_toml)
+    except (OSError, ValueError):
+        return False
+    project_obj = parsed.get("project")
+    return (
+        isinstance(project_obj, Mapping)
+        and cast(Mapping[object, object], project_obj).get("name") == "ria"
+    )
+
+
+def resolve_ria_runtime_lockfiles(
+    repo_fd: int,
+    repo_root: Path,
+    pkg_src_fd: int,
+    pkg_src: Path,
+) -> tuple[int, Path, str, str]:
+    if has_ria_project_lockfiles(repo_fd, repo_root):
+        return repo_fd, repo_root, "pyproject.toml", "uv.lock"
+    for packaged_name in (packaged_pyproject_name, packaged_uv_lock_name):
+        try:
+            st = os.stat(packaged_name, dir_fd=pkg_src_fd, follow_symlinks=False)
+        except FileNotFoundError as err:
+            raise FileNotFoundError(
+                f"ria pyproject.toml and uv.lock not found under {repo_root} or {pkg_src}"
+            ) from err
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"special file refused in ria runtime: {pkg_src / packaged_name}"
+            )
+    return pkg_src_fd, pkg_src, packaged_pyproject_name, packaged_uv_lock_name
+
+
+def copy_ria_runtime(
+    dst: Path, *, dst_fd: int | None = None, pkg_src_override: Path | None = None
+) -> None:
     """Bundle a self-contained, lockfile-pinned copy of `ria` for container installation."""
-    pkg_src = Path(__file__).resolve().parent
+    pkg_src = (
+        pkg_src_override.resolve()
+        if pkg_src_override is not None
+        else Path(__file__).resolve().parent
+    )
     repo_root = pkg_src.parent
     repo_fd = open_dir_checked(repo_root, label=str(repo_root), context="ria runtime")
     pkg_src_fd = open_dir_checked(pkg_src, label=str(pkg_src), context="ria runtime")
@@ -693,25 +756,27 @@ def copy_ria_runtime(dst: Path, *, dst_fd: int | None = None) -> None:
                     context="ria runtime",
                     dir_fd=pkg_src_fd,
                     dst_dir_fd=pkg_dst_fd,
+                    allow_hardlinks=True,
                 )
         finally:
             os.close(pkg_dst_fd)
 
-        for meta_name in ("pyproject.toml", "uv.lock"):
-            try:
-                _ = os.stat(meta_name, dir_fd=repo_fd, follow_symlinks=False)
-            except FileNotFoundError as err:
-                raise FileNotFoundError(
-                    f"ria pyproject.toml and uv.lock not found under {repo_root}"
-                ) from err
+        meta_fd, meta_dir, pyproject_src, lock_src = resolve_ria_runtime_lockfiles(
+            repo_fd, repo_root, pkg_src_fd, pkg_src
+        )
+        for src_name, dst_name in (
+            (pyproject_src, "pyproject.toml"),
+            (lock_src, "uv.lock"),
+        ):
             _ = copy_regular_file(
-                meta_name,
-                meta_name,
+                src_name,
+                dst_name,
                 remaining_bytes=source_copy_limits.max_bytes,
-                label=str(repo_root / meta_name),
+                label=str(meta_dir / src_name),
                 context="ria runtime",
-                dir_fd=repo_fd,
+                dir_fd=meta_fd,
                 dst_dir_fd=target_fd,
+                allow_hardlinks=True,
             )
         ria_ver = importlib.metadata.version("ria")
         write_regular_text_pinned(

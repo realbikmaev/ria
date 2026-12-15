@@ -474,6 +474,7 @@ def open_regular_file_checked(
     label: str,
     context: str,
     dir_fd: int | None = None,
+    allow_hardlinks: bool = False,
 ) -> Generator[tuple[BinaryIO, os.stat_result]]:
     try:
         fd = os.open(path, safe_open_flags, dir_fd=dir_fd)
@@ -485,7 +486,7 @@ def open_regular_file_checked(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"special file refused in {context}: {label}")
-        if st.st_nlink > 1:
+        if not allow_hardlinks and st.st_nlink > 1:
             raise ValueError(f"hardlink refused in {context}: {label}")
         if st.st_size > max_bytes:
             raise ValueError(f"{context} exceeds max_bytes limit at: {label}")
@@ -521,10 +522,16 @@ def read_regular_text(
     label: str | None = None,
     context: str = "file",
     dir_fd: int | None = None,
+    allow_hardlinks: bool = False,
 ) -> str:
     display = label if label is not None else str(path)
     with open_regular_file_checked(
-        path, max_bytes=max_bytes, label=display, context=context, dir_fd=dir_fd
+        path,
+        max_bytes=max_bytes,
+        label=display,
+        context=context,
+        dir_fd=dir_fd,
+        allow_hardlinks=allow_hardlinks,
     ) as (reader, _):
         return read_bounded_text(
             reader, max_bytes=max_bytes, label=display, context=context
@@ -563,6 +570,7 @@ def copy_regular_file(
     preserve_exec: bool = False,
     dir_fd: int | None = None,
     dst_dir_fd: int | None = None,
+    allow_hardlinks: bool = False,
 ) -> int:
     written = 0
     with open_regular_file_checked(
@@ -571,6 +579,7 @@ def copy_regular_file(
         label=label,
         context=context,
         dir_fd=dir_fd,
+        allow_hardlinks=allow_hardlinks,
     ) as (reader, st):
         mode = choose_copy_mode(st, preserve_exec=preserve_exec)
         if dst_dir_fd is None:

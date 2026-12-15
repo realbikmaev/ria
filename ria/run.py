@@ -1361,11 +1361,19 @@ def resolve_agy_oauth_token_if_enabled(
     return validate_agy_oauth_token_file(candidate)
 
 
-def stage_agy_oauth_adapter(harbor_cwd: Path) -> Path:
+def stage_agy_oauth_adapter(
+    harbor_cwd: Path, *, adapter_path: Path | None = None
+) -> Path:
+    src_path = (
+        adapter_path
+        if adapter_path is not None
+        else Path(__file__).resolve().with_name("agy_oauth.py")
+    )
     adapter_src = read_regular_text(
-        Path(__file__).resolve().with_name("agy_oauth.py"),
+        src_path,
         max_bytes=max_metadata_file_bytes,
         context="agy oauth adapter",
+        allow_hardlinks=True,
     )
     adapter_dir = harbor_cwd / "agy_adapter"
     dir_fd, canonical_dir = open_dir_no_symlinks(

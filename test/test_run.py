@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import threading
 import time
@@ -672,3 +673,26 @@ class plain_sdpa(task):
     )
     with pytest.raises(ValueError, match="is not baked into this task image"):
         _ = run_task(plain_dir, agent="codex_ok", dry_run=True, root=project)
+
+
+def test_stage_agy_oauth_adapter_accepts_uv_hardlinked_package_file(
+    tmp_path: Path,
+) -> None:
+    from ria.run import stage_agy_oauth_adapter
+
+    cache_file = tmp_path / "cache_agy_oauth.py"
+    real_adapter = (
+        Path(__file__).resolve().parent.parent / "ria" / "agy_oauth.py"
+    ).read_text(encoding="utf-8")
+    _ = cache_file.write_text(real_adapter, encoding="utf-8")
+    linked_adapter = tmp_path / "site_agy_oauth.py"
+    os.link(cache_file, linked_adapter)
+    assert os.lstat(linked_adapter).st_nlink == 2
+
+    harbor_cwd = tmp_path / "harbor_cwd"
+    harbor_cwd.mkdir()
+    os.chmod(harbor_cwd, 0o700)
+    staged_dir = stage_agy_oauth_adapter(harbor_cwd, adapter_path=linked_adapter)
+    staged_file = staged_dir / "ria_agy_oauth.py"
+    assert staged_file.is_file()
+    assert staged_file.read_text(encoding="utf-8") == real_adapter
