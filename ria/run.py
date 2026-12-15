@@ -58,6 +58,8 @@ from ria.fs import (
     private_file_mode,
     read_bounded_text,
     read_regular_text,
+    safe_dir_open_flags,
+    safe_open_flags,
     safe_write_flags,
     task_id_from_toml,
     write_executable,
@@ -690,36 +692,42 @@ class test_suite_result:
         return all(case.passed for case in self.cases)
 
 
-def is_trusted_config_dir_stat(st: os.stat_result) -> bool:
+def is_trusted_config_dir_stat(st: os.stat_result, *, fd: int | None = None) -> bool:
     return (
         stat.S_ISDIR(st.st_mode)
-        and not has_unsafe_write_mode(st)
+        and not has_unsafe_write_mode(st, fd=fd)
         and st.st_uid == os.geteuid()
     )
 
 
-def is_trusted_config_file_stat(st: os.stat_result) -> bool:
+def is_trusted_config_file_stat(st: os.stat_result, *, fd: int | None = None) -> bool:
     return (
         stat.S_ISREG(st.st_mode)
-        and not has_unsafe_write_mode(st)
+        and not has_unsafe_write_mode(st, fd=fd)
         and st.st_uid == os.geteuid()
     )
 
 
 def is_trusted_config_dir(directory: Path) -> bool:
     try:
-        st = os.lstat(directory)
+        fd = os.open(directory, safe_dir_open_flags)
     except OSError:
         return False
-    return is_trusted_config_dir_stat(st)
+    try:
+        return is_trusted_config_dir_stat(os.fstat(fd), fd=fd)
+    finally:
+        os.close(fd)
 
 
 def is_trusted_config_file(path: Path) -> bool:
     try:
-        st = os.lstat(path)
+        fd = os.open(path, safe_open_flags)
     except OSError:
         return False
-    return is_trusted_config_file_stat(st)
+    try:
+        return is_trusted_config_file_stat(os.fstat(fd), fd=fd)
+    finally:
+        os.close(fd)
 
 
 def read_trusted_config_text(
@@ -733,7 +741,7 @@ def read_trusted_config_text(
     except FileNotFoundError:
         return None
     try:
-        if not is_trusted_config_dir_stat(os.fstat(dir_fd)):
+        if not is_trusted_config_dir_stat(os.fstat(dir_fd), fd=dir_fd):
             raise ValueError(f"untrusted config directory refused: {directory}")
         label = str(directory / filename)
         try:
@@ -744,7 +752,7 @@ def read_trusted_config_text(
                 context=context,
                 dir_fd=dir_fd,
             ) as (reader, file_st):
-                if not is_trusted_config_file_stat(file_st):
+                if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
                     raise ValueError(f"untrusted config file refused: {label}")
                 return read_bounded_text(
                     reader,
@@ -1704,7 +1712,7 @@ def validate_job_dir_path(job_dir: Path) -> Path:
         require_trusted_target=True,
     )
     try:
-        if not is_trusted_dir_stat(os.fstat(existing_fd)):
+        if not is_trusted_dir_stat(os.fstat(existing_fd), fd=existing_fd):
             raise ValueError(
                 f"untrusted job output directory {canonical_existing}; pass --into in a trusted directory"
             )

@@ -6005,3 +6005,70 @@ class custom_solve_sdpa(task):
         img = image.from_base(pinned_image).copy(bad_src, "/app/leaked")
         with pytest.raises(ValueError, match="secret dotenv file refused"):
             _ = stage_image_steps(img, tmp_path / "ctx")
+
+
+def test_posix_acl_mask_rejected_on_linux_and_dotenv_shell_compound_splits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno as errno_mod
+
+    import ria.fs as fs_mod
+    from ria.fs import has_unsafe_write_mode, parse_dotenv, parse_dotenv_entries
+
+    target = tmp_path / "acl_cfg.toml"
+    _ = target.write_text("x = 1\n", encoding="utf-8")
+    os.chmod(target, 0o664)
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+
+        def fake_upg(_: os.stat_result) -> bool:
+            return True
+
+        def fake_getxattr_present(file_fd: int, attr: str) -> bytes:
+            assert file_fd == fd
+            assert attr == "system.posix_acl_access"
+            return b"\x02\x00\x00\x00" * 11
+
+        def fake_getxattr_absent(file_fd: int, attr: str) -> bytes:
+            _ = (file_fd, attr)
+            raise OSError(errno_mod.ENODATA, "no attr")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "platform", "linux")
+            mp.setattr(fs_mod, "is_user_private_group", fake_upg)
+            mp.setattr(os, "getxattr", fake_getxattr_present, raising=False)
+            assert has_unsafe_write_mode(st, fd=None) is True
+            assert has_unsafe_write_mode(st, fd=fd) is True
+
+            mp.setattr(os, "getxattr", fake_getxattr_absent, raising=False)
+            assert has_unsafe_write_mode(st, fd=fd) is False
+    finally:
+        os.close(fd)
+
+    assert parse_dotenv("MSG=hello world\nPASS=a;b\n") == {
+        "MSG": "hello world",
+        "PASS": "a;b",
+    }
+    compound = """
+{ K1=sec_one_1111; }
+(K2=sec_two_2222)
+if true; then K3=sec_three_3333; fi
+[ -f x ] && K4=sec_four_4444 || true
+FOO=1; K5=sec_five_5555
+BAR=1 && export K6=sec_six_6666
+BAZ=1 K7=sec_seven_7777
+"""
+    extracted = parse_dotenv_entries(compound, include_shell_splits=True)
+    values = {val for _, val in extracted}
+    for expected in (
+        "sec_one_1111",
+        "sec_two_2222",
+        "sec_three_3333",
+        "sec_four_4444",
+        "sec_five_5555",
+        "sec_six_6666",
+        "sec_seven_7777",
+    ):
+        assert expected in values

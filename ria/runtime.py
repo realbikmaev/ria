@@ -29,6 +29,7 @@ from ria.fs import (
     open_dir_no_symlinks,
     private_dir_mode,
     private_file_mode,
+    safe_dir_open_flags,
     safe_write_flags,
     tree_limits,
     validate_task_id,
@@ -91,8 +92,17 @@ def resolve_trusted_dir_path(raw_path: Path, *, euid: int, context: str) -> Path
             break
         if not stat.S_ISDIR(st.st_mode):
             return None
-        if not is_trusted_ancestor_stat(st, expected_uid=euid):
+        try:
+            step_fd = os.open(cur, safe_dir_open_flags)
+        except OSError:
             return None
+        try:
+            if not is_trusted_ancestor_stat(
+                os.fstat(step_fd), expected_uid=euid, fd=step_fd
+            ):
+                return None
+        finally:
+            os.close(step_fd)
     try:
         resolved = raw_path.resolve(strict=True)
     except (OSError, RuntimeError):

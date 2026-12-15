@@ -55,6 +55,7 @@ from ria.fs import (
     read_bounded_text,
     read_regular_text,
     remove_tree_at_fd,
+    safe_open_flags,
     tree_limits,
     validate_task_id,
     write_regular_text_pinned,
@@ -208,7 +209,7 @@ def read_verified_python_file(
             if expected_uid is not None
             else (st.st_uid if euid == 0 else euid)
         )
-        if not is_trusted_file_stat(st, expected_uid=owner_uid):
+        if not is_trusted_file_stat(st, expected_uid=owner_uid, fd=reader.fileno()):
             raise ValueError(f"untrusted task module file: {label}")
         source_text = read_bounded_text(
             reader,
@@ -279,7 +280,7 @@ class checked_package_finder(importlib.abc.MetaPathFinder):
                 os.close(cur_fd)
                 cur_fd = next_fd
                 if not is_trusted_dir_stat(
-                    os.fstat(cur_fd), expected_uid=self.expected_uid
+                    os.fstat(cur_fd), expected_uid=self.expected_uid, fd=cur_fd
                 ):
                     raise ValueError(f"untrusted task package directory: {cur_path}")
                 _ = read_verified_python_file(
@@ -318,7 +319,7 @@ class checked_package_finder(importlib.abc.MetaPathFinder):
                     )
                     try:
                         if not is_trusted_dir_stat(
-                            os.fstat(sub_fd), expected_uid=self.expected_uid
+                            os.fstat(sub_fd), expected_uid=self.expected_uid, fd=sub_fd
                         ):
                             raise ValueError(
                                 f"untrusted task package directory: {sub_path}"
@@ -412,20 +413,35 @@ def verified_package_root_for(
                 init_st = os.stat("__init__.py", dir_fd=cur_fd, follow_symlinks=False)
             except FileNotFoundError:
                 break
+            init_is_link = stat.S_ISLNK(init_st.st_mode)
+            init_trusted = False
+            if not init_is_link and stat.S_ISREG(init_st.st_mode):
+                try:
+                    init_fd = os.open("__init__.py", safe_open_flags, dir_fd=cur_fd)
+                except OSError:
+                    init_fd = -1
+                if init_fd >= 0:
+                    try:
+                        init_fd_st = os.fstat(init_fd)
+                        init_trusted = is_trusted_file_stat(
+                            init_fd_st, expected_uid=expected_uid, fd=init_fd
+                        )
+                    finally:
+                        os.close(init_fd)
             if not is_leaf and (
                 is_root_owned_sticky_dir(cur_st)
-                or not is_trusted_dir_stat(cur_st, expected_uid=expected_uid)
-                or stat.S_ISLNK(init_st.st_mode)
-                or not is_trusted_file_stat(init_st, expected_uid=expected_uid)
+                or not is_trusted_dir_stat(cur_st, expected_uid=expected_uid, fd=cur_fd)
+                or init_is_link
+                or not init_trusted
             ):
                 break
-            if stat.S_ISLNK(init_st.st_mode):
+            if init_is_link:
                 raise ValueError(
                     f"symlink refused in task package: {cur_canonical / '__init__.py'}"
                 )
-            if not is_trusted_dir_stat(cur_st, expected_uid=expected_uid):
+            if not is_trusted_dir_stat(cur_st, expected_uid=expected_uid, fd=cur_fd):
                 raise ValueError(f"untrusted task package directory: {cur_canonical}")
-            if not is_trusted_file_stat(init_st, expected_uid=expected_uid):
+            if not init_trusted:
                 raise ValueError(
                     f"untrusted task package __init__.py: {cur_canonical / '__init__.py'}"
                 )
@@ -550,7 +566,9 @@ def resolve_task_class(target: str) -> type[task]:
         )
         euid = os.geteuid()
         expected_uid = file_st.st_uid if euid == 0 else euid
-        if not is_trusted_dir_stat(os.fstat(parent_fd), expected_uid=expected_uid):
+        if not is_trusted_dir_stat(
+            os.fstat(parent_fd), expected_uid=expected_uid, fd=parent_fd
+        ):
             raise ValueError(f"untrusted task module directory: {canonical_parent}")
     finally:
         os.close(parent_fd)
@@ -600,7 +618,9 @@ def resolve_task_source(task_cls: type[task]) -> task_source:
         )
         euid = os.geteuid()
         expected_uid = file_st.st_uid if euid == 0 else euid
-        if not is_trusted_dir_stat(os.fstat(parent_fd), expected_uid=expected_uid):
+        if not is_trusted_dir_stat(
+            os.fstat(parent_fd), expected_uid=expected_uid, fd=parent_fd
+        ):
             raise ValueError(f"untrusted task source directory: {canonical_parent}")
     finally:
         os.close(parent_fd)

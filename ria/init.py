@@ -93,7 +93,7 @@ def merge_gitignore_at(root_fd: int, *, label: str) -> None:
             context="gitignore",
             dir_fd=root_fd,
         ) as (reader, st):
-            if not is_trusted_file_stat(st):
+            if not is_trusted_file_stat(st, fd=reader.fileno()):
                 raise ValueError(f"untrusted .gitignore refused: {label}")
             existing_text = read_bounded_text(
                 reader,
@@ -232,7 +232,7 @@ def write_starter_package_at(root_fd: int, *, root_label: Path, pkg: str) -> Non
         pkg, label=str(pkg_label), context="init_project", dir_fd=root_fd
     )
     try:
-        if not is_trusted_dir_stat(os.fstat(pkg_fd)):
+        if not is_trusted_dir_stat(os.fstat(pkg_fd), fd=pkg_fd):
             raise ValueError(f"untrusted package directory: {pkg_label}")
         write_regular_text_pinned(
             pkg_fd,
@@ -325,7 +325,7 @@ def init_project(name: str, *, into: Path | None = None) -> Path:
             slug, label=str(root_label), context="init_project", dir_fd=base_fd
         )
         try:
-            if not is_trusted_dir_stat(os.fstat(root_fd)):
+            if not is_trusted_dir_stat(os.fstat(root_fd), fd=root_fd):
                 raise ValueError(f"untrusted target project root: {root_label}")
             reject_existing_entries_at(root_fd, root_label=root_label, pkg=pkg)
             write_project_root_files_at(root_fd, root_label=root_label, slug=slug)

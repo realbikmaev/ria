@@ -95,10 +95,39 @@ def is_user_private_group(st: os.stat_result) -> bool:
     return True
 
 
-def has_unsafe_write_mode(st: os.stat_result) -> bool:
+posix_acl_access_xattr = "system.posix_acl_access"
+acl_absent_errnos: frozenset[int] = frozenset(
+    err
+    for err in (
+        getattr(errno, "ENODATA", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if isinstance(err, int)
+)
+
+
+def has_posix_access_acl(fd: int | None) -> bool:
+    if sys.platform != "linux":
+        return False
+    if fd is None:
+        return True
+    getxattr_fn = getattr(os, "getxattr", None)
+    if not callable(getxattr_fn):
+        return True
+    try:
+        raw = cast(bytes, getxattr_fn(fd, posix_acl_access_xattr))
+    except OSError as err:
+        return err.errno not in acl_absent_errnos
+    return bool(raw)
+
+
+def has_unsafe_write_mode(st: os.stat_result, *, fd: int | None = None) -> bool:
     if st.st_mode & stat.S_IWOTH:
         return True
     if st.st_mode & stat.S_IWGRP:
+        if has_posix_access_acl(fd):
+            return True
         return not is_user_private_group(st)
     return False
 
@@ -109,34 +138,47 @@ def is_root_owned_sticky_dir(st: os.stat_result) -> bool:
     )
 
 
-def is_trusted_dir_stat(st: os.stat_result, *, expected_uid: int | None = None) -> bool:
+def is_trusted_dir_stat(
+    st: os.stat_result,
+    *,
+    expected_uid: int | None = None,
+    fd: int | None = None,
+) -> bool:
     uid = os.geteuid() if expected_uid is None else expected_uid
     return (
-        stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not has_unsafe_write_mode(st)
+        stat.S_ISDIR(st.st_mode)
+        and st.st_uid == uid
+        and not has_unsafe_write_mode(st, fd=fd)
     )
 
 
 def is_trusted_file_stat(
-    st: os.stat_result, *, expected_uid: int | None = None
+    st: os.stat_result,
+    *,
+    expected_uid: int | None = None,
+    fd: int | None = None,
 ) -> bool:
     uid = os.geteuid() if expected_uid is None else expected_uid
     return (
         stat.S_ISREG(st.st_mode)
         and st.st_nlink == 1
         and st.st_uid == uid
-        and not has_unsafe_write_mode(st)
+        and not has_unsafe_write_mode(st, fd=fd)
     )
 
 
 def is_trusted_ancestor_stat(
-    st: os.stat_result, *, expected_uid: int | None = None
+    st: os.stat_result,
+    *,
+    expected_uid: int | None = None,
+    fd: int | None = None,
 ) -> bool:
     uid = os.geteuid() if expected_uid is None else expected_uid
     if not stat.S_ISDIR(st.st_mode):
         return False
     if is_root_owned_sticky_dir(st):
         return True
-    return st.st_uid in {0, uid} and not has_unsafe_write_mode(st)
+    return st.st_uid in {0, uid} and not has_unsafe_write_mode(st, fd=fd)
 
 
 def open_dir_no_symlinks(
@@ -180,7 +222,7 @@ def open_dir_no_symlinks(
                     )
                     try:
                         if require_trusted_ancestors and not is_trusted_ancestor_stat(
-                            os.fstat(priv_fd), expected_uid=expected_uid
+                            os.fstat(priv_fd), expected_uid=expected_uid, fd=priv_fd
                         ):
                             raise ValueError(
                                 f"untrusted ancestor directory in {context}: /private"
@@ -200,7 +242,9 @@ def open_dir_no_symlinks(
                     if (
                         is_last
                         and require_trusted_target
-                        and not is_trusted_dir_stat(seg_st, expected_uid=expected_uid)
+                        and not is_trusted_dir_stat(
+                            seg_st, expected_uid=expected_uid, fd=seg_fd
+                        )
                     ):
                         os.close(seg_fd)
                         raise ValueError(
@@ -210,7 +254,7 @@ def open_dir_no_symlinks(
                         not is_last
                         and require_trusted_ancestors
                         and not is_trusted_ancestor_stat(
-                            seg_st, expected_uid=expected_uid
+                            seg_st, expected_uid=expected_uid, fd=seg_fd
                         )
                     ):
                         os.close(seg_fd)
@@ -233,7 +277,7 @@ def open_dir_no_symlinks(
                 if (
                     require_trusted_ancestors or require_trusted_target
                 ) and not is_trusted_dir_stat(
-                    os.fstat(cur_fd), expected_uid=expected_uid
+                    os.fstat(cur_fd), expected_uid=expected_uid, fd=cur_fd
                 ):
                     parent_path = Path("/", *canonical_parts)
                     raise ValueError(
@@ -252,14 +296,18 @@ def open_dir_no_symlinks(
             if (
                 is_last
                 and require_trusted_target
-                and not is_trusted_dir_stat(next_st, expected_uid=expected_uid)
+                and not is_trusted_dir_stat(
+                    next_st, expected_uid=expected_uid, fd=next_fd
+                )
             ):
                 os.close(next_fd)
                 raise ValueError(f"untrusted target directory in {context}: {hop_path}")
             if (
                 not is_last
                 and require_trusted_ancestors
-                and not is_trusted_ancestor_stat(next_st, expected_uid=expected_uid)
+                and not is_trusted_ancestor_stat(
+                    next_st, expected_uid=expected_uid, fd=next_fd
+                )
             ):
                 os.close(next_fd)
                 raise ValueError(
@@ -272,7 +320,9 @@ def open_dir_no_symlinks(
         if (
             not segments
             and require_trusted_target
-            and not is_trusted_dir_stat(os.fstat(cur_fd), expected_uid=expected_uid)
+            and not is_trusted_dir_stat(
+                os.fstat(cur_fd), expected_uid=expected_uid, fd=cur_fd
+            )
         ):
             raise ValueError(f"untrusted target directory in {context}: /")
         return cur_fd, Path("/", *canonical_parts)
@@ -976,7 +1026,9 @@ def first_word_has_quote_or_escape(text: str, idx: int) -> bool:
     return False
 
 
-def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
+def parse_dotenv_entries(
+    text: str, *, include_shell_splits: bool = False
+) -> list[tuple[str, str]]:
     clean = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     n = len(clean)
     idx = 0
@@ -1036,6 +1088,12 @@ def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
             line_end = n if nl == -1 else nl
             value = strip_unquoted_dotenv_comment(clean[idx:line_end])
             entries.append((key, value))
+            if include_shell_splits:
+                shell_val, next_idx = read_dotenv_shell_word(clean, idx)
+                if shell_val != value:
+                    entries.append((key, shell_val))
+                idx = next_idx
+                continue
             idx = line_end
             break
     return entries

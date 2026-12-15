@@ -167,7 +167,7 @@ def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
                 raise ValueError(
                     f"QA dotenv secret scan exceeds total byte cap ({max_total_dotenv_bytes})"
                 )
-            parsed_entries = parse_dotenv_entries(text)
+            parsed_entries = parse_dotenv_entries(text, include_shell_splits=True)
             for key, value in parsed_entries:
                 if len(value) >= min_secret_scan_len:
                     found.append((key, value))
@@ -1065,7 +1065,7 @@ def record_heredoc_dotenv_secrets(
     if not body_lines:
         return
     body_text = "\n".join(body_lines)
-    for key, value in parse_dotenv_entries(body_text):
+    for key, value in parse_dotenv_entries(body_text, include_shell_splits=True):
         if len(value) >= min_secret_scan_len:
             redacted.append((f"{rel_label}.heredoc.{key}", value))
     for line in body_lines:
