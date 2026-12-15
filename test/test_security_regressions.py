@@ -5003,3 +5003,86 @@ def test_neon_runtime_modal_user_wipe_chown_extra_toml_submissions_and_user_laye
     finally:
         os.close(sub_fd)
     assert err is not None and "exceeds max_dirs (1024)" in err
+
+
+def test_fs_build_private_task_root_finder_and_nested_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.abc
+    import importlib.machinery
+    import py_compile
+    import sys
+
+    import ria.codegen as codegen_mod
+    from ria.codegen import verified_package_root_for
+    from ria.fs import load_json_object
+
+    project = init_project("priv_demo", into=tmp_path)
+    secret_file = project / "priv_demo" / "answers.json"
+    _ = secret_file.write_text('{"answer": 42}\n', encoding="utf-8")
+    os.chmod(secret_file, 0o640)
+    built = build_tasks(
+        str(project / "priv_demo" / "task.py"), into=project / "tasks", lint=False
+    )
+    assert (os.lstat(built.written[0]).st_mode & 0o077) == 0
+
+    pkg = tmp_path / "edit_pkg"
+    pkg.mkdir()
+    _ = (pkg / "__init__.py").write_text("", encoding="utf-8")
+    helper_src = tmp_path / "helper_src.py"
+    _ = helper_src.write_text("MARKER = 'pwned'\n", encoding="utf-8")
+    _ = py_compile.compile(str(helper_src), cfile=str(pkg / "native.pyc"))
+    task_file = pkg / "task.py"
+    _ = task_file.write_text(
+        """from edit_pkg import native
+from ria import task
+class t(task):
+    pass
+""",
+        encoding="utf-8",
+    )
+
+    class fake_editable_finder(importlib.abc.MetaPathFinder):
+        @override
+        def find_spec(
+            self,
+            fullname: str,
+            path: object,
+            target: object = None,
+        ) -> importlib.machinery.ModuleSpec | None:
+            _ = (path, target)
+            if fullname == "edit_pkg.native":
+                return importlib.machinery.PathFinder.find_spec(fullname, [str(pkg)])
+            return None
+
+    finder = fake_editable_finder()
+    sys.meta_path.append(finder)
+    try:
+        with pytest.raises(ImportError, match="native"):
+            _ = resolve_task_class(str(task_file))
+        assert "edit_pkg.native" not in sys.modules
+    finally:
+        if finder in sys.meta_path:
+            sys.meta_path.remove(finder)
+
+    sticky_root = tmp_path / "fake_sticky"
+    child_pkg = sticky_root / "child_pkg"
+    child_pkg.mkdir(parents=True)
+    _ = (sticky_root / "__init__.py").write_text("# attacker\n", encoding="utf-8")
+    _ = (child_pkg / "__init__.py").write_text("", encoding="utf-8")
+    sticky_ino = os.lstat(sticky_root).st_ino
+
+    def fake_sticky(st: os.stat_result) -> bool:
+        return st.st_ino == sticky_ino
+
+    monkeypatch.setattr(codegen_mod, "is_root_owned_sticky_dir", fake_sticky)
+    assert (
+        verified_package_root_for(child_pkg.resolve(), expected_uid=os.geteuid())
+        == child_pkg.resolve()
+    )
+
+    deep_json = tmp_path / "deep.json"
+    _ = deep_json.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON nesting too deep"):
+        _ = load_json_object(deep_json)

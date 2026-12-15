@@ -1047,7 +1047,10 @@ def load_json_object(
     text = read_regular_text(
         path, max_bytes=max_bytes, label=label, context=context, dir_fd=dir_fd
     )
-    parsed = cast(object, json.loads(text))
+    try:
+        parsed = cast(object, json.loads(text))
+    except RecursionError as err:
+        raise ValueError(f"JSON nesting too deep in {label or path}") from err
     match parsed:
         case dict():
             return cast(dict[str, object], parsed)

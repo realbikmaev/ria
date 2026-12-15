@@ -2,6 +2,7 @@ import argparse
 import ast
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import stat
 import sys
 import tempfile
 import time
+import tokenize
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,12 +30,15 @@ max_json_bytes = 2 * 1024 * 1024
 max_binary_bytes = 512 * 1024 * 1024
 user_agent = "ria-bump-agents"
 
-allowed_fetch_hosts = frozenset(
+allowed_initial_url_prefixes: tuple[str, ...] = (
+    "https://downloads.claude.ai/claude-code-releases/",
+    "https://api.github.com/repos/openai/codex/releases/",
+    "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/",
+    "https://github.com/openai/codex/releases/download/",
+    "https://github.com/google-antigravity/antigravity-cli/releases/download/",
+)
+allowed_redirect_hosts = frozenset(
     {
-        "downloads.claude.ai",
-        "storage.googleapis.com",
-        "api.github.com",
-        "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
     }
@@ -84,18 +89,22 @@ class agent_release:
     digests: dict[str, str]
 
 
-def validate_https_url(url: str) -> str:
-    if not url or any(ch.isspace() for ch in url):
+def validate_https_url(url: str, *, allow_redirect_hosts: bool = False) -> str:
+    if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
         raise ValueError(f"expected clean https URL, got {url!r}")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         raise ValueError(f"expected https URL, got {url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL cannot include embedded credentials")
+    if parsed.port not in {None, 443}:
+        raise ValueError(f"unexpected non-443 port in URL: {url!r}")
     host = (parsed.hostname or "").lower()
-    if host not in allowed_fetch_hosts:
-        raise ValueError(f"host {host!r} is not in allowed fetch hosts")
-    return url
+    if any(url.startswith(prefix) for prefix in allowed_initial_url_prefixes):
+        return url
+    if allow_redirect_hosts and host in allowed_redirect_hosts:
+        return url
+    raise ValueError(f"URL {url!r} is not in allowed fetch origins")
 
 
 def validate_version(raw: str, *, label: str) -> str:
@@ -105,13 +114,29 @@ def validate_version(raw: str, *, label: str) -> str:
     return cleaned
 
 
-def version_sort_key(version: str) -> tuple[tuple[int, ...], int, str]:
+def prerelease_sort_key(pre: str) -> tuple[tuple[int, int, str], ...]:
+    parts: list[tuple[int, int, str]] = []
+    for seg in pre.split("."):
+        if seg.isascii() and seg.isdigit():
+            parts.append((0, int(seg), ""))
+        else:
+            parts.append((1, 0, seg))
+    return tuple(parts)
+
+
+def version_sort_key(
+    version: str,
+) -> tuple[tuple[int, ...], int, tuple[tuple[int, int, str], ...]]:
     matched = version_re.fullmatch(version.strip())
     if matched is None:
         raise ValueError(f"invalid version for comparison: {version!r}")
     nums = tuple(int(part) for part in matched.group(1).split("."))
     pre = matched.group(2)
-    return (nums, 1 if pre is None else 0, pre or "")
+    return (
+        nums,
+        1 if pre is None else 0,
+        () if pre is None else prerelease_sort_key(pre),
+    )
 
 
 def validate_sha256(raw: str, *, label: str) -> str:
@@ -135,12 +160,13 @@ class strict_redirect_handler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        safe_url = validate_https_url(resolved)
+        safe_url = validate_https_url(resolved, allow_redirect_hosts=True)
         next_req = super().redirect_request(req, fp, code, msg, headers, safe_url)
         if next_req is None:
             return None
-        new_host = (urllib.parse.urlsplit(safe_url).hostname or "").lower()
-        if new_host != github_api_host:
+        parsed_new = urllib.parse.urlsplit(safe_url)
+        new_host = (parsed_new.hostname or "").lower()
+        if new_host != github_api_host or parsed_new.port not in {None, 443}:
             for header_map in (next_req.headers, next_req.unredirected_hdrs):
                 for key in list(header_map):
                     if key.lower() == "authorization":
@@ -180,23 +206,46 @@ def check_content_length(
         )
 
 
+def read_chunk_within_deadline(
+    resp: http.client.HTTPResponse,
+    *,
+    deadline: float,
+    url: str,
+    total_timeout_sec: float,
+) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(
+            f"response from {url} exceeded total deadline ({total_timeout_sec}s)"
+        )
+    fp = cast(object, getattr(resp, "fp", None))
+    raw = cast(object, getattr(fp, "raw", None)) if fp is not None else None
+    sock = cast(object, getattr(raw, "_sock", None)) if raw is not None else None
+    settimeout = getattr(sock, "settimeout", None)
+    if callable(settimeout):
+        _ = settimeout(min(request_timeout_sec, remaining))
+    read1 = getattr(resp, "read1", None)
+    if callable(read1):
+        return cast(bytes, read1(stream_chunk_bytes))
+    return resp.read(stream_chunk_bytes)
+
+
 def fetch_text(url: str, *, total_timeout_sec: float = max_text_total_sec) -> str:
     req = build_request(url)
     opener = build_strict_opener()
     deadline = time.monotonic() + total_timeout_sec
     chunks: list[bytes] = []
     total = 0
+    open_timeout = min(request_timeout_sec, max(0.001, deadline - time.monotonic()))
     with cast(
         http.client.HTTPResponse,
-        opener.open(req, timeout=request_timeout_sec),
+        opener.open(req, timeout=open_timeout),
     ) as resp:
         check_content_length(resp, max_bytes=max_json_bytes, url=url)
         while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError(
-                    f"response from {url} exceeded total deadline ({total_timeout_sec}s)"
-                )
-            chunk = resp.read(stream_chunk_bytes)
+            chunk = read_chunk_within_deadline(
+                resp, deadline=deadline, url=url, total_timeout_sec=total_timeout_sec
+            )
             if not chunk:
                 break
             total += len(chunk)
@@ -226,17 +275,16 @@ def fetch_sha256(
     deadline = time.monotonic() + total_timeout_sec
     hasher = hashlib.sha256()
     total = 0
+    open_timeout = min(request_timeout_sec, max(0.001, deadline - time.monotonic()))
     with cast(
         http.client.HTTPResponse,
-        opener.open(req, timeout=request_timeout_sec),
+        opener.open(req, timeout=open_timeout),
     ) as resp:
         check_content_length(resp, max_bytes=max_bytes, url=url)
         while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError(
-                    f"download from {url} exceeded total deadline ({total_timeout_sec}s)"
-                )
-            chunk = resp.read(stream_chunk_bytes)
+            chunk = read_chunk_within_deadline(
+                resp, deadline=deadline, url=url, total_timeout_sec=total_timeout_sec
+            )
             if not chunk:
                 break
             total += len(chunk)
@@ -363,6 +411,7 @@ def fetch_github_agent_release(
     expected_assets: Mapping[str, str],
     tag_prefix: str,
     label: str,
+    allow_tofu: bool = False,
 ) -> agent_release:
     payload = fetch_json_object(url)
     version, digests, download_urls, checksums_url = parse_github_release(
@@ -384,6 +433,14 @@ def fetch_github_agent_release(
         asset_url = download_urls.get(key)
         if asset_url is None:
             raise ValueError(f"{label} release {version} missing asset {filename!r}")
+        if not allow_tofu:
+            raise ValueError(
+                f"{label} release {version} asset {filename!r} has no upstream digest or checksum file; pass --allow-tofu to hash downloaded binary directly"
+            )
+        print(
+            f"WARNING: --allow-tofu enabled; hashing {label} {version} {filename} directly",
+            file=sys.stderr,
+        )
         digests[key] = validate_sha256(
             fetch_sha256(asset_url), label=f"{label} {filename}"
         )
@@ -400,39 +457,92 @@ def assignment_target_name(stmt: ast.stmt) -> str | None:
             return None
 
 
-def extract_current_versions(source: str) -> dict[str, str]:
+def extract_current_lock(source: str) -> dict[str, agent_release]:
     tree = ast.parse(source)
-    found: dict[str, str] = {}
+    values: dict[str, object] = {}
     for stmt in tree.body:
         name = assignment_target_name(stmt)
-        if name not in {"claude_code_version", "codex_version", "antigravity_version"}:
+        if name not in lock_assignment_names:
             continue
         value_node = (
             stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
         )
-        if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
-            found[name] = validate_version(value_node.value, label=name)
-    if len(found) != 3:
-        raise ValueError("ria/agent.py missing pinned version constants")
-    return found
+        if value_node is None:
+            continue
+        values[name] = cast(object, ast.literal_eval(value_node))
+    if set(values) != set(lock_assignment_names):
+        raise ValueError("ria/agent.py missing pinned lock constants")
+
+    claude_ver = validate_version(
+        cast(str, values["claude_code_version"]), label="claude-code"
+    )
+    codex_ver = validate_version(cast(str, values["codex_version"]), label="codex")
+    agy_ver = validate_version(
+        cast(str, values["antigravity_version"]), label="antigravity-cli"
+    )
+
+    raw_claude_map = cast(Mapping[object, object], values["claude_code_sha256"])
+    claude_digests: dict[str, str] = {}
+    for pair in raw_claude_map.values():
+        plat, sha = cast(tuple[str, str], pair)
+        claude_digests[plat] = validate_sha256(sha, label=f"claude-code {plat}")
+
+    raw_codex_map = cast(Mapping[str, str], values["codex_sha256"])
+    codex_digests = {
+        arch: validate_sha256(sha, label=f"codex {arch}")
+        for arch, sha in raw_codex_map.items()
+    }
+
+    raw_agy_map = cast(Mapping[object, object], values["antigravity_sha256"])
+    agy_digests: dict[str, str] = {}
+    for pair in raw_agy_map.values():
+        target, sha = cast(tuple[str, str], pair)
+        agy_digests[target] = validate_sha256(sha, label=f"antigravity-cli {target}")
+
+    return {
+        "claude-code": agent_release(version=claude_ver, digests=claude_digests),
+        "codex": agent_release(version=codex_ver, digests=codex_digests),
+        "antigravity-cli": agent_release(version=agy_ver, digests=agy_digests),
+    }
 
 
-def check_no_downgrade(
-    current: Mapping[str, str],
+def extract_current_versions(source: str) -> dict[str, str]:
+    lock = extract_current_lock(source)
+    return {
+        "claude_code_version": lock["claude-code"].version,
+        "codex_version": lock["codex"].version,
+        "antigravity_version": lock["antigravity-cli"].version,
+    }
+
+
+def check_lock_policy(
+    current: Mapping[str, agent_release],
     *,
     claude: agent_release,
     codex: agent_release,
     agy: agent_release,
+    allow_downgrade: bool,
+    allow_repin: bool,
 ) -> None:
     checks = (
-        ("claude-code", current["claude_code_version"], claude.version),
-        ("codex", current["codex_version"], codex.version),
-        ("antigravity-cli", current["antigravity_version"], agy.version),
+        ("claude-code", current["claude-code"], claude),
+        ("codex", current["codex"], codex),
+        ("antigravity-cli", current["antigravity-cli"], agy),
     )
-    for label, old_ver, new_ver in checks:
-        if version_sort_key(new_ver) < version_sort_key(old_ver):
+    for label, old_rel, new_rel in checks:
+        if not allow_downgrade and version_sort_key(new_rel.version) < version_sort_key(
+            old_rel.version
+        ):
             raise ValueError(
-                f"refusing downgrade for {label}: pinned {old_ver} -> upstream {new_ver}; pass --allow-downgrade to force"
+                f"refusing downgrade for {label}: pinned {old_rel.version} -> upstream {new_rel.version}; pass --allow-downgrade to force"
+            )
+        if (
+            not allow_repin
+            and new_rel.version == old_rel.version
+            and new_rel.digests != old_rel.digests
+        ):
+            raise ValueError(
+                f"refusing digest re-pin for unchanged {label} {new_rel.version}; pass --allow-repin to force"
             )
 
 
@@ -507,11 +617,29 @@ def update_agent_lock_source(
             )
 
     first_stmt = tree.body[base_idx]
-    last_stmt = tree.body[base_idx + len(lock_assignment_names) - 1]
+    last_idx = base_idx + len(lock_assignment_names) - 1
+    last_stmt = tree.body[last_idx]
     if last_stmt.end_lineno is None:
         raise ValueError("ria/agent.py AST missing end line number")
+    if base_idx > 0 and tree.body[base_idx - 1].end_lineno == first_stmt.lineno:
+        raise ValueError(
+            "ria/agent.py lock start line cannot share line with another statement"
+        )
+    if (
+        last_idx + 1 < len(tree.body)
+        and tree.body[last_idx + 1].lineno == last_stmt.end_lineno
+    ):
+        raise ValueError(
+            "ria/agent.py lock end line cannot share line with another statement"
+        )
 
-    lines = source.splitlines(keepends=True)
+    lines = io.StringIO(source, newline="").readlines()
+    region = "".join(lines[first_stmt.lineno - 1 : last_stmt.end_lineno])
+    for tok in tokenize.generate_tokens(io.StringIO(region).readline):
+        if tok.type == tokenize.COMMENT:
+            raise ValueError(
+                "ria/agent.py lock block contains comments that would be dropped"
+            )
     rendered = render_lock_section(claude=claude, codex=codex, agy=agy) + "\n"
     updated = (
         "".join(lines[: first_stmt.lineno - 1])
@@ -529,13 +657,14 @@ def update_agent_lock_source(
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    orig_mode = stat.S_IMODE(os.lstat(path).st_mode)
+    target = path.resolve()
+    orig_mode = stat.S_IMODE(os.stat(target).st_mode)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=path.parent,
+            dir=target.parent,
             prefix=".bump-agents-",
             delete=False,
         ) as tmp_file:
@@ -544,9 +673,9 @@ def atomic_write_text(path: Path, text: str) -> None:
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.chmod(tmp_path, orig_mode)
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, target)
         tmp_path = None
-        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(dir_fd)
         finally:
@@ -565,12 +694,14 @@ def fetch_latest_releases(
         expected_assets=dict(codex_targets),
         tag_prefix="rust-v",
         label="codex",
+        allow_tofu=allow_tofu,
     )
     agy = fetch_github_agent_release(
         agy_release_url,
         expected_assets={target: filename for _, _, target, filename in agy_targets},
         tag_prefix="",
         label="antigravity-cli",
+        allow_tofu=allow_tofu,
     )
     return claude, codex, agy
 
@@ -587,12 +718,17 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument(
         "--allow-tofu",
         action="store_true",
-        help="Allow hashing claude-code binaries directly if manifest.json fails.",
+        help="Allow hashing binaries directly if upstream digests or manifests are missing.",
     )
     _ = parser.add_argument(
         "--allow-downgrade",
         action="store_true",
         help="Allow pinning a version lower than the currently locked version.",
+    )
+    _ = parser.add_argument(
+        "--allow-repin",
+        action="store_true",
+        help="Allow replacing SHA-256 digests when the pinned version string did not change.",
     )
     _ = parser.add_argument(
         "--agent-file",
@@ -605,13 +741,20 @@ def main(argv: list[str] | None = None) -> int:
     check_only = cast(bool, ns.check)
     allow_tofu = cast(bool, ns.allow_tofu)
     allow_downgrade = cast(bool, ns.allow_downgrade)
+    allow_repin = cast(bool, ns.allow_repin)
 
     try:
         current_source = agent_file.read_text(encoding="utf-8")
-        current_versions = extract_current_versions(current_source)
+        current_lock = extract_current_lock(current_source)
         claude, codex, agy = fetch_latest_releases(allow_tofu=allow_tofu)
-        if not allow_downgrade:
-            check_no_downgrade(current_versions, claude=claude, codex=codex, agy=agy)
+        check_lock_policy(
+            current_lock,
+            claude=claude,
+            codex=codex,
+            agy=agy,
+            allow_downgrade=allow_downgrade,
+            allow_repin=allow_repin,
+        )
         updated_source = update_agent_lock_source(
             current_source, claude=claude, codex=codex, agy=agy
         )
@@ -628,10 +771,16 @@ def main(argv: list[str] | None = None) -> int:
     except (
         OSError,
         ValueError,
+        TypeError,
         TimeoutError,
         urllib.error.URLError,
+        http.client.HTTPException,
         json.JSONDecodeError,
         KeyError,
+        SyntaxError,
+        UnicodeError,
+        RuntimeError,
+        tokenize.TokenError,
     ) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

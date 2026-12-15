@@ -40,6 +40,7 @@ from ria.fs import (
     file_mode,
     has_unsafe_write_mode,
     is_env_secret_filename,
+    is_root_owned_sticky_dir,
     is_trusted_dir_stat,
     is_trusted_file_stat,
     max_metadata_file_bytes,
@@ -303,9 +304,14 @@ class checked_package_finder(importlib.abc.MetaPathFinder):
         try:
             for seg in rel_parts[:-1]:
                 cur_path = cur_path / seg
-                next_fd = open_dir_checked(
-                    seg, label=str(cur_path), context="task package", dir_fd=cur_fd
-                )
+                try:
+                    next_fd = open_dir_checked(
+                        seg, label=str(cur_path), context="task package", dir_fd=cur_fd
+                    )
+                except FileNotFoundError:
+                    raise ModuleNotFoundError(
+                        f"No module named {fullname!r}", name=fullname
+                    ) from None
                 os.close(cur_fd)
                 cur_fd = next_fd
                 if not is_trusted_dir_stat(
@@ -370,7 +376,9 @@ class checked_package_finder(importlib.abc.MetaPathFinder):
             try:
                 _ = os.stat(py_name, dir_fd=cur_fd, follow_symlinks=False)
             except FileNotFoundError:
-                return None
+                raise ModuleNotFoundError(
+                    f"No module named {fullname!r}", name=fullname
+                ) from None
             origin = str(cur_path / py_name)
             source_text, _ = read_verified_python_file(
                 cur_fd,
@@ -425,6 +433,7 @@ def verified_package_root_for(
     pkg: Path | None = None
     cur = canonical_parent
     while cur != cur.parent:
+        is_leaf = cur == canonical_parent
         cur_fd, cur_canonical = open_dir_no_symlinks(
             cur,
             context="task package",
@@ -438,6 +447,13 @@ def verified_package_root_for(
             try:
                 init_st = os.stat("__init__.py", dir_fd=cur_fd, follow_symlinks=False)
             except FileNotFoundError:
+                break
+            if not is_leaf and (
+                is_root_owned_sticky_dir(cur_st)
+                or not is_trusted_dir_stat(cur_st, expected_uid=expected_uid)
+                or stat.S_ISLNK(init_st.st_mode)
+                or not is_trusted_file_stat(init_st, expected_uid=expected_uid)
+            ):
                 break
             if stat.S_ISLNK(init_st.st_mode):
                 raise ValueError(
@@ -1079,6 +1095,14 @@ def stage_image_steps(
                         rel_name = f"{copy_index}_{src_path.name}"
                         copy_index += 1
                         if stat.S_ISDIR(src_st.st_mode):
+                            ctx_resolved = context_dir.resolve()
+                            if (
+                                ctx_resolved == canonical_src
+                                or ctx_resolved.is_relative_to(canonical_src)
+                            ):
+                                raise ValueError(
+                                    f"image.copy source overlaps build output directory: {canonical_src}"
+                                )
                             src_child_fd = open_dir_checked(
                                 src_path.name,
                                 label=str(canonical_src),
@@ -2051,7 +2075,6 @@ def build_task(
             finally:
                 os.close(tests_fd)
 
-            os.fchmod(stage_fd, exec_mode)
             os.close(stage_fd)
             stage_fd = -1
             remove_tree_at_fd(
