@@ -280,7 +280,19 @@ def test_submission_path_custody_validation() -> None:
     base = image.from_base(f"python@sha256:{valid_digest}")
     box = container(image=base)
 
-    for bad in ("", "/etc/passwd", "../escape.py", "a/../b", "."):
+    for bad in (
+        "",
+        "/etc/passwd",
+        "../escape.py",
+        "a/../b",
+        ".",
+        "./kernel.py",
+        "a/./b",
+        "my file.txt",
+        "a//b",
+        "a\\b",
+        "foo$bar",
+    ):
         with pytest.raises(ValidationError):
             _ = submission(path=bad)
 
@@ -288,7 +300,14 @@ def test_submission_path_custody_validation() -> None:
         _ = harbor(
             agent=stage(container=box),
             verifier=stage(container=box),
-            submissions=["kernel.py", "./kernel.py"],
+            submissions=["kernel.py", "kernel.py"],
+        )
+
+    with pytest.raises(ValidationError, match="overlapping submission paths"):
+        _ = harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            submissions=["out", "out/result.txt"],
         )
 
 

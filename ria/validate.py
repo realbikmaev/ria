@@ -1036,17 +1036,39 @@ def validate_modal_agent_user(agent_map: Mapping[str, object], *, label: str) ->
     match raw_user:
         case None:
             return
-        case bool() | int():
-            raise ValueError(
-                f"task.toml {label}.user cannot use numeric uid on -e modal: {raw_user!r}"
-            )
-        case str():
-            if ":" in raw_user or raw_user.strip().isdigit():
+        case bool() | int() | str():
+            try:
+                _ = validate_agent_user(raw_user)
+            except (TypeError, ValueError) as err:
                 raise ValueError(
-                    f"task.toml {label}.user cannot use numeric uid or user:group on -e modal: {raw_user!r}"
-                )
+                    f"task.toml {label}.user invalid on -e modal: {err}"
+                ) from err
         case _:
+            raise ValueError(
+                f"task.toml {label}.user must be a named non-root POSIX username on -e modal: {raw_user!r}"
+            )
+
+
+def validate_modal_verifier_user(
+    verifier_map: Mapping[str, object], *, label: str
+) -> None:
+    raw_user = verifier_map.get("user")
+    match raw_user:
+        case None:
             return
+        case str() if raw_user == "root":
+            return
+        case bool() | int() | str():
+            try:
+                _ = validate_agent_user(raw_user)
+            except (TypeError, ValueError) as err:
+                raise ValueError(
+                    f"task.toml {label}.user invalid on -e modal: {err}"
+                ) from err
+        case _:
+            raise ValueError(
+                f"task.toml {label}.user must be 'root' or a named non-root POSIX username on -e modal: {raw_user!r}"
+            )
 
 
 def reject_mcp_servers_key(node: object, *, label: str) -> None:
@@ -1107,6 +1129,8 @@ def validate_stage_hard_invariants(
         reject_non_separate_verifier_env(v_map, label=f"{prefix}verifier")
         validate_allowed_hosts_field(v_map, label=f"{prefix}verifier")
         validate_stage_env_keys(v_map, label=f"{prefix}verifier")
+        if env_backend == "modal":
+            validate_modal_verifier_user(v_map, label=f"{prefix}verifier")
         v_env_table = v_map.get("environment")
         if isinstance(v_env_table, Mapping):
             ve_map = cast(Mapping[str, object], v_env_table)

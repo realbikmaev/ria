@@ -259,7 +259,7 @@ def render_agent_post_user_layers(
         'ria_uid="$(printf \'%s\' "$ria_pw" | cut -d: -f3)"',
         'ria_gid="$(printf \'%s\' "$ria_pw" | cut -d: -f4)"',
         'ria_home="$(printf \'%s\' "$ria_pw" | cut -d: -f6)"',
-        'test -n "$ria_uid" && test -n "$ria_gid" && test -n "$ria_home"',
+        'test -n "$ria_uid" && test -n "$ria_gid" && test -n "$ria_home" && test "$ria_home" != "/" && test "$ria_home" != "/nonexistent" && test -d "$ria_home"',
         'mkdir -p "$ria_home/.local/bin"',
         f'ln -sf {runtime_bin_dir}/agy "$ria_home/.local/bin/agy"',
         'chown -h "$ria_uid:$ria_gid" "$ria_home/.local" "$ria_home/.local/bin" "$ria_home/.local/bin/agy"',

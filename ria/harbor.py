@@ -19,8 +19,9 @@ default_submission_max_bytes = 10 * 1024 * 1024
 ascii_space = 32
 ascii_del = 127
 min_hostname_labels = 2
+max_hostname_length = 253
 ascii_digits_re = re.compile(r"[0-9]+")
-posix_account_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+posix_account_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}")
 hostname_label_re = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 tld_label_re = re.compile(r"(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})")
 sidecar_name_re = re.compile(r"[a-z][a-z0-9-]{0,62}")
@@ -59,6 +60,7 @@ restricted_ipv6_networks: tuple[ipaddress.IPv6Network, ...] = tuple(
         "2001::/23",
         "2001:db8::/32",
         "2002::/16",
+        "3ffe::/16",
         "3fff::/20",
         "5f00::/16",
         "fc00::/7",
@@ -83,46 +85,41 @@ blocked_allowlist_hosts = frozenset(
 blocked_allowlist_suffixes = (
     ".localhost",
     ".localhost.localdomain",
+    ".localdomain",
     ".local",
     ".internal",
     ".metadata.goog",
+    ".home.arpa",
+    ".arpa",
+    ".svc",
 )
 
 reserved_metadata_keys = frozenset({"task_id", "harbor", "ria"})
-
-protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
+blocked_system_users = frozenset(
     {
-        ("schema_version",),
-        ("artifacts",),
-        ("steps",),
-        ("metadata", "task_id"),
-        ("metadata", "harbor"),
-        ("metadata", "ria"),
-        ("agent", "user"),
-        ("agent", "timeout_sec"),
-        ("agent", "network_mode"),
-        ("agent", "allowed_hosts"),
-        ("environment", "workdir"),
-        ("environment", "healthcheck"),
-        ("environment", "network_mode"),
-        ("environment", "allowed_hosts"),
-        ("environment", "docker_image"),
-        ("environment", "mcp_servers"),
-        ("environment", "env"),
-        ("verifier", "environment_mode"),
-        ("verifier", "user"),
-        ("verifier", "timeout_sec"),
-        ("verifier", "network_mode"),
-        ("verifier", "allowed_hosts"),
-        ("verifier", "collect"),
-        ("verifier", "env"),
-        ("verifier", "environment", "workdir"),
-        ("verifier", "environment", "network_mode"),
-        ("verifier", "environment", "allowed_hosts"),
-        ("verifier", "environment", "docker_image"),
-        ("verifier", "environment", "env"),
-        ("verifier", "environment", "healthcheck"),
-        ("verifier", "environment", "mcp_servers"),
+        "root",
+        "daemon",
+        "bin",
+        "sys",
+        "sync",
+        "games",
+        "man",
+        "lp",
+        "mail",
+        "news",
+        "uucp",
+        "proxy",
+        "www-data",
+        "backup",
+        "list",
+        "irc",
+        "gnats",
+        "nobody",
+        "nogroup",
+        "systemd-network",
+        "systemd-resolve",
+        "messagebus",
+        "_apt",
     }
 )
 
@@ -266,10 +263,6 @@ def validate_stage_env_key(key: str, *, label: str) -> str:
     return clean
 
 
-protected_extra_toml_ancestors: frozenset[tuple[str, ...]] = frozenset(
-    path[:depth] for path in protected_extra_toml_paths for depth in range(1, len(path))
-)
-
 reserved_agent_workdir_exact = frozenset(
     {
         PurePosixPath("/"),
@@ -387,7 +380,10 @@ def validate_allowed_host(host: str) -> str:
     if ip_check is False:
         return host
 
-    lowered = host.lower().rstrip(".")
+    lowered = host.lower()
+    if lowered.endswith(".."):
+        raise ValueError(f"invalid allowed hostname: {host!r}")
+    lowered = lowered.rstrip(".")
     if not lowered or any(ch in lowered for ch in ("/", ":", "@", "?", "#")):
         raise ValueError(f"invalid allowed hostname: {host!r}")
     if lowered in blocked_allowlist_hosts or lowered.endswith(
@@ -399,7 +395,7 @@ def validate_allowed_host(host: str) -> str:
 
     is_wildcard = lowered.startswith("*.")
     check_domain = lowered[2:] if is_wildcard else lowered
-    if "*" in check_domain:
+    if "*" in check_domain or len(check_domain) > max_hostname_length:
         raise ValueError(f"invalid wildcard host pattern: {host!r}")
     labels = check_domain.split(".")
     if len(labels) < min_hostname_labels:
@@ -410,6 +406,16 @@ def validate_allowed_host(host: str) -> str:
         raise ValueError(f"invalid allowed hostname: {host!r}")
     if not tld_label_re.fullmatch(labels[-1]):
         raise ValueError(f"invalid allowed hostname TLD: {host!r}")
+    for label in labels:
+        if label.startswith("xn--"):
+            try:
+                decoded = label.encode("ascii").decode("idna")
+            except UnicodeError as err:
+                raise ValueError(
+                    f"invalid punycode allowed hostname: {host!r}"
+                ) from err
+            if not decoded:
+                raise ValueError(f"invalid punycode allowed hostname: {host!r}")
     return host
 
 
@@ -464,8 +470,11 @@ def validate_account_token(token: str, *, label: str, allow_root: bool) -> None:
         return
     if not posix_account_re.fullmatch(token):
         raise ValueError(f"invalid {label}: {token!r}")
-    if not allow_root and token.lower() == "root":
-        raise ValueError("agent stage cannot run as root")
+    if token.lower() == "root":
+        if not allow_root:
+            raise ValueError("agent stage cannot run as root")
+        if token != "root":
+            raise ValueError(f"invalid {label}: {token!r} (use lowercase 'root')")
 
 
 def validate_stage_user(user: str | int, *, allow_root: bool) -> str | int:
@@ -526,6 +535,10 @@ def validate_agent_user(user: str | int) -> str:
                 raise ValueError(f"invalid agent user: {user!r}")
             if user.lower() == "root":
                 raise ValueError("agent stage cannot run as root")
+            if user.lower() in blocked_system_users:
+                raise ValueError(
+                    f"agent stage cannot run as reserved system user: {user!r}"
+                )
             return user
 
 
@@ -537,23 +550,104 @@ def validate_harbor_metadata(metadata: Mapping[str, object]) -> None:
             )
 
 
-def validate_extra_toml(
-    extra: Mapping[str, object], prefix: tuple[str, ...] = ()
-) -> None:
+def reject_mcp_servers_in_extra(node: object, prefix: tuple[str, ...]) -> None:
+    match node:
+        case Mapping():
+            for key, value in cast(Mapping[object, object], node).items():
+                if key == "mcp_servers":
+                    dotted = ".".join((*prefix, "mcp_servers"))
+                    raise ValueError(
+                        f"extra_toml cannot set disallowed or protected task.toml field: {dotted!r}"
+                    )
+                if isinstance(key, str):
+                    reject_mcp_servers_in_extra(value, (*prefix, key))
+        case list() | tuple():
+            for item in cast(Sequence[object], node):
+                reject_mcp_servers_in_extra(item, prefix)
+        case _:
+            pass
+
+
+def validate_extra_toml_env_table(table: object, prefix: tuple[str, ...]) -> None:
+    match table:
+        case Mapping():
+            env_map = cast(Mapping[object, object], table)
+        case _:
+            dotted = ".".join(prefix)
+            raise ValueError(
+                f"extra_toml cannot set disallowed or protected task.toml field: {dotted!r}"
+            )
+    for raw_key, value in env_map.items():
+        match raw_key:
+            case str() as key:
+                pass
+            case _:
+                raise TypeError(f"extra_toml key must be a string, got {raw_key!r}")
+        dotted = ".".join((*prefix, key))
+        match key:
+            case "build_timeout_sec":
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value <= 0
+                ):
+                    raise ValueError(
+                        f"extra_toml {dotted!r} must be a positive finite number"
+                    )
+            case "storage_mb":
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(
+                        f"extra_toml {dotted!r} must be a positive integer"
+                    )
+            case _:
+                raise ValueError(
+                    f"extra_toml cannot set disallowed or protected task.toml field: {dotted!r}"
+                )
+
+
+def validate_extra_toml(extra: Mapping[str, object]) -> None:
     for key, value in extra.items():
-        path = (*prefix, key)
-        if path in protected_extra_toml_paths:
-            dotted = ".".join(path)
-            raise ValueError(
-                f"extra_toml cannot override protected task.toml field: {dotted!r}"
-            )
-        if path in protected_extra_toml_ancestors and not isinstance(value, Mapping):
-            dotted = ".".join(path)
-            raise ValueError(
-                f"extra_toml cannot replace protected task.toml table: {dotted!r}"
-            )
-        if isinstance(value, Mapping):
-            validate_extra_toml(cast(Mapping[str, object], value), path)
+        match key:
+            case "metadata":
+                match value:
+                    case Mapping():
+                        meta_map = cast(Mapping[object, object], value)
+                    case _:
+                        raise ValueError(
+                            "extra_toml cannot set disallowed or protected task.toml field: 'metadata'"
+                        )
+                for meta_key, meta_value in meta_map.items():
+                    if (
+                        not isinstance(meta_key, str)
+                        or not meta_key
+                        or meta_key in reserved_metadata_keys
+                        or meta_key == "mcp_servers"
+                    ):
+                        raise ValueError(
+                            f"extra_toml cannot set disallowed or protected task.toml field: 'metadata.{meta_key}'"
+                        )
+                    reject_mcp_servers_in_extra(meta_value, ("metadata", meta_key))
+            case "environment":
+                validate_extra_toml_env_table(value, ("environment",))
+            case "verifier":
+                match value:
+                    case Mapping():
+                        verifier_map = cast(Mapping[object, object], value)
+                    case _:
+                        raise ValueError(
+                            "extra_toml cannot set disallowed or protected task.toml field: 'verifier'"
+                        )
+                for v_key, v_value in verifier_map.items():
+                    if v_key != "environment":
+                        raise ValueError(
+                            f"extra_toml cannot set disallowed or protected task.toml field: 'verifier.{v_key}'"
+                        )
+                    validate_extra_toml_env_table(v_value, ("verifier", "environment"))
+            case _:
+                raise ValueError(
+                    f"extra_toml cannot set disallowed or protected task.toml field: {key!r}"
+                )
 
 
 class setup_config(BaseModel):
@@ -666,15 +760,28 @@ class submission(BaseModel):
 
     @model_validator(mode="after")
     def check_submission(self) -> Self:
-        raw = self.path.strip()
-        if not raw or raw != self.path or has_control_chars(self.path):
-            raise ValueError(f"submission path must be non-empty, got {self.path!r}")
-        if raw.startswith("/"):
+        if (
+            not self.path
+            or self.path != self.path.strip()
+            or has_control_chars(self.path)
+            or any(ch.isspace() for ch in self.path)
+            or "\\" in self.path
+            or "$" in self.path
+        ):
+            raise ValueError(
+                f"submission path must be a clean relative POSIX path, got {self.path!r}"
+            )
+        if self.path.startswith("/"):
             raise ValueError(
                 f"submission path must be relative to agent workdir, got {self.path!r}"
             )
-        parsed = PurePosixPath(raw)
-        if not parsed.parts or parsed.parts == (".",) or ".." in parsed.parts:
+        if "//" in self.path:
+            raise ValueError(
+                f"submission path must not contain repeated slashes, got {self.path!r}"
+            )
+        trimmed = self.path.removesuffix("/")
+        raw_parts = trimmed.split("/")
+        if not raw_parts or any(part in {"", ".", ".."} for part in raw_parts):
             raise ValueError(f"invalid submission path: {self.path!r}")
         if isinstance(self.max_depth, bool) or self.max_depth <= 0:
             raise ValueError(f"max_depth must be > 0, got {self.max_depth}")
@@ -689,17 +796,22 @@ def normalize_submissions(
     entries: Sequence[str | submission],
 ) -> tuple[submission, ...]:
     normalized: list[submission] = []
-    seen_paths: set[str] = set()
+    seen_paths: list[PurePosixPath] = []
     for entry in entries:
         match entry:
             case str():
                 item = submission(path=entry)
             case submission():
                 item = entry
-        key = PurePosixPath(item.path).as_posix()
-        if key in seen_paths:
-            raise ValueError(f"duplicate submission path: {item.path!r}")
-        seen_paths.add(key)
+        parsed = PurePosixPath(item.path)
+        for prev in seen_paths:
+            if parsed == prev:
+                raise ValueError(f"duplicate submission path: {item.path!r}")
+            if paths_overlap(parsed, prev):
+                raise ValueError(
+                    f"overlapping submission paths: {prev.as_posix()!r} and {item.path!r}"
+                )
+        seen_paths.append(parsed)
         normalized.append(item)
     return tuple(normalized)
 

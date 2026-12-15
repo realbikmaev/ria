@@ -307,7 +307,8 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
         "/opt/venv/bin/python /ria/runtime/install.py && rm -rf /ria/runtime /opt/venv-src"
         in dockerfile
     )
-    assert 'test "$(id -u agent)" -ne 0' in dockerfile
+    assert 'test "$(id -u agent)" -ge 1000' in dockerfile
+    assert 'test "$(id -u agent)" -ne 65534' in dockerfile
     assert not (task_dir / "environment" / "ria" / ".env").exists()
     assert (task_dir / "environment" / "ria" / "src" / "sdpa" / "helper.py").is_file()
     assert (task_dir / "environment" / "ria" / "runtime" / "uv.lock").is_file()

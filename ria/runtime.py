@@ -52,6 +52,9 @@ sidecar_probe_connect_sec = 0.5
 sidecar_probe_poll_sec = 0.2
 reward_json_indent = 2
 max_misbehavior_chars = 512
+max_staged_dirs = 1024
+min_non_system_uid = 1000
+nobody_uid = 65534
 byte_escape_limit = 0x100
 bmp_escape_limit = 0x10000
 unsafe_diagnostic_categories = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
@@ -185,6 +188,8 @@ def resolve_non_root_uid_gid(user: str | int) -> tuple[int, int]:
     uid, gid = pw.pw_uid, pw.pw_gid
     if uid <= 0:
         raise RuntimeError(f"agent user {user!r} resolved to non-positive uid {uid}")
+    if uid < min_non_system_uid or uid == nobody_uid:
+        raise RuntimeError(f"agent user {user!r} resolved to reserved system uid {uid}")
     if gid <= 0:
         raise RuntimeError(f"agent user {user!r} resolved to non-positive gid {gid}")
     account_name = cast(str, getattr(pw, "pw_name", clean_user))
@@ -232,6 +237,72 @@ def assert_safe_agent_workdir(workdir: Path) -> None:
     _ = validate_stage_workdir(resolved.as_posix(), allow_system=False)
 
 
+def chown_dir_fd(
+    dir_fd: int,
+    uid: int,
+    gid: int,
+    *,
+    skipped_ids: frozenset[tuple[int, int]],
+    label: str,
+) -> None:
+    with os.scandir(dir_fd) as scanner:
+        names = sorted(entry.name for entry in scanner)
+    for name in names:
+        entry_label = f"{label}/{name}"
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if (st.st_dev, st.st_ino) in skipped_ids:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            child_fd = open_dir_checked(
+                name,
+                label=entry_label,
+                context="agent workdir chown",
+                dir_fd=dir_fd,
+            )
+            try:
+                child_st = os.fstat(child_fd)
+                if (child_st.st_dev, child_st.st_ino) in skipped_ids:
+                    continue
+                os.fchown(child_fd, uid, gid)
+                chown_dir_fd(
+                    child_fd,
+                    uid,
+                    gid,
+                    skipped_ids=skipped_ids,
+                    label=entry_label,
+                )
+            finally:
+                os.close(child_fd)
+            continue
+        if stat.S_ISREG(st.st_mode):
+            if st.st_nlink > 1:
+                raise RuntimeError(
+                    f"hardlinked regular file refused during chown: {entry_label}"
+                )
+            flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            file_fd = os.open(name, flags, dir_fd=dir_fd)
+            try:
+                file_st = os.fstat(file_fd)
+                if not stat.S_ISREG(file_st.st_mode):
+                    raise RuntimeError(
+                        f"non-regular file refused during chown: {entry_label}"
+                    )
+                if file_st.st_nlink > 1:
+                    raise RuntimeError(
+                        f"hardlinked regular file refused during chown: {entry_label}"
+                    )
+                if (file_st.st_dev, file_st.st_ino) in skipped_ids:
+                    continue
+                os.fchown(file_fd, uid, gid)
+            finally:
+                os.close(file_fd)
+            continue
+        raise RuntimeError(f"special file refused during chown: {entry_label}")
+
+
 def chown_tree(
     root: Path,
     user: str | int,
@@ -242,22 +313,29 @@ def chown_tree(
     if os.geteuid() != 0:
         return
     uid, gid = resolve_non_root_uid_gid(user)
-    skipped = {path.resolve() for path in skip}
-    os.lchown(root, uid, gid)
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        base = Path(dirpath)
-        resolved_base = base.resolve()
-        kept_dirs: list[str] = []
-        for name in dirnames:
-            if (resolved_base / name) in skipped:
-                continue
-            os.lchown(base / name, uid, gid)
-            kept_dirs.append(name)
-        dirnames[:] = kept_dirs
-        for name in filenames:
-            if (resolved_base / name) in skipped:
-                continue
-            os.lchown(base / name, uid, gid)
+    skipped_set: set[tuple[int, int]] = set()
+    for skip_path in skip:
+        try:
+            skip_st = os.lstat(skip_path)
+        except FileNotFoundError:
+            continue
+        skipped_set.add((skip_st.st_dev, skip_st.st_ino))
+    skipped_ids = frozenset(skipped_set)
+    root_fd = open_dir_checked(root, label=str(root), context="agent workdir chown")
+    try:
+        root_st = os.fstat(root_fd)
+        if (root_st.st_dev, root_st.st_ino) in skipped_ids:
+            return
+        os.fchown(root_fd, uid, gid)
+        chown_dir_fd(
+            root_fd,
+            uid,
+            gid,
+            skipped_ids=skipped_ids,
+            label=root.as_posix(),
+        )
+    finally:
+        os.close(root_fd)
 
 
 def open_submission_parent_fd(
@@ -335,7 +413,7 @@ def stage_one_submission(
                     max_depth=sub.max_depth,
                     max_files=sub.max_files,
                     max_bytes=sub.max_bytes,
-                    max_dirs=sub.max_files * sub.max_depth,
+                    max_dirs=min(sub.max_files, max_staged_dirs),
                 )
                 try:
                     target_fd = open_dir_checked(
@@ -477,8 +555,7 @@ def stage_one_sidecar_artifact(
                     max_depth=default_submission_max_depth,
                     max_files=default_submission_max_files,
                     max_bytes=default_submission_max_bytes,
-                    max_dirs=default_submission_max_files
-                    * default_submission_max_depth,
+                    max_dirs=min(default_submission_max_files, max_staged_dirs),
                 )
                 try:
                     target_fd = open_dir_checked(
@@ -549,6 +626,14 @@ def wait_for_sidecar_ports(
     run_phase: phase,
     timeout_sec: float,
 ) -> None:
+    if (
+        isinstance(timeout_sec, bool)
+        or not math.isfinite(timeout_sec)
+        or timeout_sec <= 0
+    ):
+        raise ValueError(
+            f"{run_phase} sidecar readiness timeout_sec must be finite and > 0, got {timeout_sec}"
+        )
     targets = [(name, port) for name, sc in sidecars.items() for port in sc.ports]
     if not targets:
         return
@@ -631,6 +716,19 @@ def assert_private_root_owned(path: Path, *, expect_dir: bool, label: str) -> No
         )
 
 
+def assert_normalized_absolute_runtime_paths(config_path: Path, task_spec: str) -> None:
+    if not config_path.is_absolute() or ".." in config_path.parts:
+        raise RuntimeError(
+            f"task config path must be an absolute normalized path: {config_path}"
+        )
+    raw_task_path, sep, _ = task_spec.rpartition(":")
+    spec_str = raw_task_path if sep else task_spec
+    if not spec_str.startswith("/") or ".." in spec_str.split("/"):
+        raise RuntimeError(
+            f"task spec path must be an absolute normalized path: {task_spec!r}"
+        )
+
+
 def agent_wipe_task_id(
     run_phase: phase,
     config_path: Path,
@@ -640,27 +738,44 @@ def agent_wipe_task_id(
 ) -> str | None:
     if run_phase is not phase.agent or os.geteuid() != 0 or marker_path is not None:
         return None
+    assert_normalized_absolute_runtime_paths(config_path, task_spec)
+    raw_task_path, sep, _ = task_spec.rpartition(":")
+    spec_file = PurePosixPath(raw_task_path if sep else task_spec)
+    ria_posix = PurePosixPath(default_marker_dir.as_posix())
+    touches_ria = config_path.is_relative_to(
+        default_marker_dir
+    ) or spec_file.is_relative_to(ria_posix)
     if config_path.parent != default_marker_dir or not config_path.name.endswith(
         ".json"
     ):
+        if touches_ria:
+            raise RuntimeError(
+                f"agent setup under {default_marker_dir} requires canonical config path: {config_path}"
+            )
         return None
     raw_id = config_path.name.removesuffix(".json")
     try:
         safe_id = validate_task_id(raw_id)
-    except ValueError:
+    except ValueError as err:
+        if touches_ria:
+            raise RuntimeError(
+                f"agent setup under {default_marker_dir} has invalid task config id: {config_path}"
+            ) from err
         return None
     if config_path != default_marker_dir / f"{safe_id}.json":
-        return None
-    raw_task_path, sep, _ = task_spec.rpartition(":")
-    spec_file = PurePosixPath(raw_task_path if sep else task_spec)
-    src_root = PurePosixPath(default_marker_dir.as_posix()) / "src"
+        raise RuntimeError(
+            f"agent setup under {default_marker_dir} requires canonical config path: {config_path}"
+        )
+    src_root = ria_posix / "src"
     if (
         not spec_file.is_absolute()
         or ".." in spec_file.parts
         or spec_file == src_root
         or not spec_file.is_relative_to(src_root)
     ):
-        return None
+        raise RuntimeError(
+            f"agent setup under {default_marker_dir} requires task source under {src_root}: {task_spec!r}"
+        )
     return safe_id
 
 
@@ -777,6 +892,18 @@ def wipe_agent_bundle(
         or (marker_st.st_mode & group_other_mask)
     ):
         raise RuntimeError(f"invalid setup marker custody: /ria/{marker_name}")
+    for entry in sorted(os.listdir(ria_dir_fd)):
+        if not entry.startswith(".ria-tmp-"):
+            continue
+        tmp_st = os.stat(entry, dir_fd=ria_dir_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISLNK(tmp_st.st_mode)
+            and stat.S_ISREG(tmp_st.st_mode)
+            and is_expected_root_uid(tmp_st.st_uid)
+            and stat.S_IMODE(tmp_st.st_mode) == private_file_mode
+            and tmp_st.st_nlink == 1
+        ):
+            os.unlink(entry, dir_fd=ria_dir_fd)
     remaining = sorted(os.listdir(ria_dir_fd))
     unexpected = [entry for entry in remaining if entry != marker_name]
     if unexpected:
@@ -788,6 +915,7 @@ def wipe_agent_bundle(
 def assert_ria_runtime_custody(config_path: Path, task_spec: str) -> None:
     if os.geteuid() != 0:
         return
+    assert_normalized_absolute_runtime_paths(config_path, task_spec)
     assert_private_root_owned(config_path, expect_dir=False, label="task config")
     checked_roots: list[Path] = []
     if (
@@ -808,6 +936,15 @@ def assert_ria_runtime_custody(config_path: Path, task_spec: str) -> None:
     for ria_root in checked_roots:
         if task_file.is_relative_to(ria_root):
             assert_private_root_owned(task_file, expect_dir=False, label="task source")
+            cur = task_file.parent
+            while cur != ria_root and cur.is_relative_to(ria_root):
+                assert_private_root_owned(cur, expect_dir=True, label="task source dir")
+                init_py = cur / "__init__.py"
+                if init_py.exists() or init_py.is_symlink():
+                    assert_private_root_owned(
+                        init_py, expect_dir=False, label="task package init"
+                    )
+                cur = cur.parent
             break
 
 
@@ -831,10 +968,11 @@ def execute_phase_setup(
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
     assert spec.verifier.workdir is not None
+    sanitize_env(blocked_roots=(Path(spec.agent.workdir), Path(spec.verifier.workdir)))
 
     match run_phase:
         case phase.agent:
-            if os.geteuid() != 0 and os.getegid() == 0:
+            if os.geteuid() != 0 and (os.getegid() == 0 or 0 in os.getgroups()):
                 raise RuntimeError("agent setup cannot run with gid 0")
             try:
                 _ = resolve_non_root_uid_gid(spec.agent.user)
@@ -857,23 +995,17 @@ def execute_phase_setup(
             chown_tree(workdir, spec.agent.user, skip=skip_paths)
         case phase.verifier:
             workdir = Path(spec.verifier.workdir)
-            prev_cwd = Path.cwd()
-            os.chdir("/")
-            try:
-                assert_no_symlink_components(workdir, label="verifier workdir")
-                workdir.mkdir(parents=True, exist_ok=True)
-                assert_no_symlink_components(
-                    workdir, label="verifier workdir", must_exist=True
-                )
-                wait_for_sidecar_ports(
-                    spec.verifier.sidecars,
-                    run_phase=run_phase,
-                    timeout_sec=spec.verifier.timeout_sec,
-                )
-                item.setup(run_phase, workdir)
-            finally:
-                if prev_cwd.is_dir():
-                    os.chdir(prev_cwd)
+            assert_no_symlink_components(workdir, label="verifier workdir")
+            workdir.mkdir(parents=True, exist_ok=True)
+            assert_no_symlink_components(
+                workdir, label="verifier workdir", must_exist=True
+            )
+            wait_for_sidecar_ports(
+                spec.verifier.sidecars,
+                run_phase=run_phase,
+                timeout_sec=spec.verifier.timeout_sec,
+            )
+            item.setup(run_phase, workdir)
 
     write_text_atomic(marker, "", mode=private_file_mode, prefix=".ria-tmp-")
 
@@ -886,42 +1018,68 @@ def run_setup(
     marker_path: Path | None = None,
 ) -> bool:
     """Run idempotent phase setup; returns True if executed, False if already done."""
-    marker = marker_path if marker_path is not None else default_marker_for(run_phase)
-    wipe_id = agent_wipe_task_id(
-        run_phase, config_path, task_spec, marker_path=marker_path
-    )
-    if wipe_id is not None:
-        with open_locked_ria_dir_fd(default_marker_dir) as (ria_fd, ria_dev):
-            try:
-                marker_st = os.stat(marker.name, dir_fd=ria_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                marker_st = None
-            if marker_st is not None:
-                if stat.S_ISLNK(marker_st.st_mode):
-                    raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
+    sanitize_env()
+    prev_cwd = Path.cwd()
+    if os.geteuid() == 0:
+        assert_normalized_absolute_runtime_paths(config_path, task_spec)
+    else:
+        if not config_path.is_absolute():
+            config_path = (prev_cwd / config_path).resolve()
+        if marker_path is not None and not marker_path.is_absolute():
+            marker_path = (prev_cwd / marker_path).resolve()
+        raw_task_path, sep, cls_name = task_spec.rpartition(":")
+        if sep and not Path(raw_task_path).is_absolute():
+            task_spec = f"{(prev_cwd / raw_task_path).resolve()}:{cls_name}"
+        elif not sep and not Path(task_spec).is_absolute():
+            task_spec = str((prev_cwd / task_spec).resolve())
+
+    os.chdir("/")
+    try:
+        marker = (
+            marker_path if marker_path is not None else default_marker_for(run_phase)
+        )
+        wipe_id = agent_wipe_task_id(
+            run_phase, config_path, task_spec, marker_path=marker_path
+        )
+        if wipe_id is not None:
+            with open_locked_ria_dir_fd(default_marker_dir) as (ria_fd, ria_dev):
+                try:
+                    marker_st = os.stat(
+                        marker.name, dir_fd=ria_fd, follow_symlinks=False
+                    )
+                except FileNotFoundError:
+                    marker_st = None
+                if marker_st is not None:
+                    if stat.S_ISLNK(marker_st.st_mode):
+                        raise RuntimeError(
+                            f"setup marker cannot be a symlink: {marker}"
+                        )
+                    wipe_agent_bundle(
+                        ria_fd,
+                        expected_dev=ria_dev,
+                        task_id=wipe_id,
+                        marker_name=marker.name,
+                    )
+                    return False
+                execute_phase_setup(run_phase, task_spec, config_path, marker)
                 wipe_agent_bundle(
                     ria_fd,
                     expected_dev=ria_dev,
                     task_id=wipe_id,
                     marker_name=marker.name,
                 )
-                return False
-            execute_phase_setup(run_phase, task_spec, config_path, marker)
-            wipe_agent_bundle(
-                ria_fd,
-                expected_dev=ria_dev,
-                task_id=wipe_id,
-                marker_name=marker.name,
-            )
-            return True
+                return True
 
-    if marker.is_symlink():
-        raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
-    if marker.exists():
-        return False
+        if marker.is_symlink():
+            raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
+        if marker.exists():
+            return False
 
-    execute_phase_setup(run_phase, task_spec, config_path, marker)
-    return True
+        execute_phase_setup(run_phase, task_spec, config_path, marker)
+        return True
+    finally:
+        if prev_cwd.is_dir():
+            os.chdir(prev_cwd)
 
 
 def record_misbehavior(

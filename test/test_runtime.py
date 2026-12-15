@@ -205,10 +205,25 @@ def test_chown_tree_skips_protected_qa_mirror(
     ready = workdir / "ready.txt"
     _ = ready.write_text("ok\n", encoding="utf-8")
 
-    chowned: list[tuple[Path, int, int]] = []
+    chowned_inodes: set[tuple[int, int]] = set()
 
-    def fake_lchown(path: Path, uid: int, gid: int) -> None:
-        chowned.append((Path(path), uid, gid))
+    def fake_fchown(fd: int, uid: int, gid: int) -> None:
+        assert (uid, gid) == (1000, 1000)
+        st = os.fstat(fd)
+        chowned_inodes.add((st.st_dev, st.st_ino))
+
+    def fake_chown(
+        path: str | bytes | os.PathLike[str],
+        uid: int,
+        gid: int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        assert (uid, gid) == (1000, 1000)
+        assert not follow_symlinks
+        st = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        chowned_inodes.add((st.st_dev, st.st_ino))
 
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(
@@ -216,15 +231,20 @@ def test_chown_tree_skips_protected_qa_mirror(
         "getpwnam",
         fake_agent_pw,
     )
-    monkeypatch.setattr(os, "lchown", fake_lchown)
+    monkeypatch.setattr(os, "fchown", fake_fchown)
+    monkeypatch.setattr(os, "chown", fake_chown)
 
     chown_tree(workdir, "agent", skip=(mirror,))
-    chowned_paths = {p.resolve() for p, _, _ in chowned}
-    assert workdir.resolve() in chowned_paths
-    assert ready.resolve() in chowned_paths
-    assert mirror.resolve() not in chowned_paths
-    assert (mirror / "task.toml").resolve() not in chowned_paths
-    assert (mirror / "tests" / "test.sh").resolve() not in chowned_paths
+    workdir_st = os.lstat(workdir)
+    ready_st = os.lstat(ready)
+    mirror_st = os.lstat(mirror)
+    mirror_toml_st = os.lstat(mirror / "task.toml")
+    mirror_test_st = os.lstat(mirror / "tests" / "test.sh")
+    assert (workdir_st.st_dev, workdir_st.st_ino) in chowned_inodes
+    assert (ready_st.st_dev, ready_st.st_ino) in chowned_inodes
+    assert (mirror_st.st_dev, mirror_st.st_ino) not in chowned_inodes
+    assert (mirror_toml_st.st_dev, mirror_toml_st.st_ino) not in chowned_inodes
+    assert (mirror_test_st.st_dev, mirror_test_st.st_ino) not in chowned_inodes
 
 
 def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
@@ -253,7 +273,7 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
     try:
         task_py_qa, cfg_path_qa = write_runtime_sdpa(tmp_path, workdir)
         os.chmod(cfg_path_qa, 0o600)
-        chowned: list[Path] = []
+        chowned_inodes: set[tuple[int, int]] = set()
         real_lstat = os.lstat
 
         mirror_str = str(mirror)
@@ -262,7 +282,13 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
         def fake_lstat(path: str | os.PathLike[str]) -> object:
             st = real_lstat(path)
             if os.fspath(path) in {mirror_str, cfg_str}:
-                return SimpleNamespace(st_mode=st.st_mode, st_uid=0)
+                return SimpleNamespace(
+                    st_mode=st.st_mode,
+                    st_uid=0,
+                    st_dev=st.st_dev,
+                    st_ino=st.st_ino,
+                    st_nlink=st.st_nlink,
+                )
             return st
 
         monkeypatch.setattr(os, "geteuid", lambda: 0)
@@ -273,11 +299,25 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
             fake_agent_pw,
         )
 
-        def record_lchown(path: Path, uid: int, gid: int) -> None:
+        def record_fchown(fd: int, uid: int, gid: int) -> None:
             _ = (uid, gid)
-            chowned.append(Path(path).resolve())
+            st = os.fstat(fd)
+            chowned_inodes.add((st.st_dev, st.st_ino))
 
-        monkeypatch.setattr(os, "lchown", record_lchown)
+        def record_chown(
+            path: str | bytes | os.PathLike[str],
+            uid: int,
+            gid: int,
+            *,
+            dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+        ) -> None:
+            _ = (uid, gid, follow_symlinks)
+            st = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            chowned_inodes.add((st.st_dev, st.st_ino))
+
+        monkeypatch.setattr(os, "fchown", record_fchown)
+        monkeypatch.setattr(os, "chown", record_chown)
 
         ran = run_setup(
             phase.agent,
@@ -286,9 +326,12 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
             marker_path=tmp_path / "ria" / ".setup-qa",
         )
         assert ran is True
-        assert (workdir / "ready.txt").resolve() in chowned
-        assert mirror.resolve() not in chowned
-        assert mirror_toml.resolve() not in chowned
+        ready_st = real_lstat(workdir / "ready.txt")
+        mirror_st = real_lstat(mirror)
+        mirror_toml_st = real_lstat(mirror_toml)
+        assert (ready_st.st_dev, ready_st.st_ino) in chowned_inodes
+        assert (mirror_st.st_dev, mirror_st.st_ino) not in chowned_inodes
+        assert (mirror_toml_st.st_dev, mirror_toml_st.st_ino) not in chowned_inodes
     finally:
         os.chmod(mirror, 0o755)
         os.chmod(mirror_toml, 0o644)
@@ -703,14 +746,14 @@ def test_run_setup_wipes_live_agent_ria_bundle_and_recovers_on_retry(
     def match_real_uid(uid: int) -> bool:
         return uid == real_uid
 
-    def noop_lchown(path: Path, uid: int, gid: int) -> None:
-        _ = (path, uid, gid)
+    def noop_fchown(fd: int, uid: int, gid: int) -> None:
+        _ = (fd, uid, gid)
 
     monkeypatch.setattr(runtime_mod, "default_marker_dir", fake_ria)
     monkeypatch.setattr(runtime_mod, "is_expected_root_uid", match_real_uid)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     monkeypatch.setattr(pwd, "getpwnam", fake_agent_pw)
-    monkeypatch.setattr(os, "lchown", noop_lchown)
+    monkeypatch.setattr(os, "fchown", noop_fchown)
 
     ran = run_setup(phase.agent, f"{task_py}:sdpa_rt", cfg_path)
     assert ran is True

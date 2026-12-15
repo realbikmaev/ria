@@ -672,7 +672,7 @@ dist_info.mkdir(parents=True)
 scripts.mkdir(parents=True, exist_ok=True)
 entry = scripts / "ria"
 entry.write_text(
-    f"#!{{sys.executable}}\\nfrom ria.ria import ria\\nif __name__ == '__main__':\\n    ria()\\n",
+    f"#!{{sys.executable}} -I\\nfrom ria.ria import ria\\nif __name__ == '__main__':\\n    ria()\\n",
     encoding="utf-8",
 )
 entry.chmod(0o755)
@@ -1158,6 +1158,13 @@ def render_venv_layers(
     return lines
 
 
+def render_group_nonzero_check(group_name: str) -> str:
+    if group_name.isdigit():
+        return f"test {int(group_name)} -ne 0"
+    quoted_group = shlex.quote(group_name)
+    return f'test "$(getent group {quoted_group} | cut -d: -f3)" -ne 0'
+
+
 def render_non_root_user_layer(user: str | int) -> list[str]:
     if user == "root" or user == 0:
         return []
@@ -1166,42 +1173,38 @@ def render_non_root_user_layer(user: str | int) -> list[str]:
         checks = [
             f'ria_user="$(getent passwd {quoted_uid} | cut -d: -f1)"',
             'test -n "$ria_user"',
-            'test "$(id -u "$ria_user")" -ne 0',
+            'test "$(id -u "$ria_user")" -ge 1000',
+            'test "$(id -u "$ria_user")" -ne 65534',
             'test "$(id -g "$ria_user")" -ne 0',
             'case " $(id -G "$ria_user") " in *" 0 "*) exit 1 ;; esac',
         ]
         return ["RUN " + " && ".join(checks)]
     user_name, sep, group_name = user.partition(":")
-    if user_name == "root" or user_name == "0":
+    if user_name == "root" or (user_name.isdigit() and int(user_name) == 0):
         return []
     if user_name.isdigit():
-        quoted_uid = shlex.quote(user_name)
+        quoted_uid = shlex.quote(str(int(user_name)))
         checks = [
             f'ria_user="$(getent passwd {quoted_uid} | cut -d: -f1)"',
             'test -n "$ria_user"',
-            'test "$(id -u "$ria_user")" -ne 0',
+            'test "$(id -u "$ria_user")" -ge 1000',
+            'test "$(id -u "$ria_user")" -ne 65534',
             'test "$(id -g "$ria_user")" -ne 0',
             'case " $(id -G "$ria_user") " in *" 0 "*) exit 1 ;; esac',
         ]
         if sep and group_name:
-            if group_name.isdigit():
-                checks.append(f"test {shlex.quote(group_name)} -ne 0")
-            else:
-                quoted_group = shlex.quote(group_name)
-                checks.append(
-                    f'test "$(getent group {quoted_group} | cut -d: -f3)" -ne 0'
-                )
+            checks.append(render_group_nonzero_check(group_name))
         return ["RUN " + " && ".join(checks)]
     quoted = shlex.quote(user_name)
     checks = [
-        f"(id -u {quoted} >/dev/null 2>&1 || useradd -m -s /bin/bash {quoted})",
-        f'test "$(id -u {quoted})" -ne 0',
+        f"(id -u {quoted} >/dev/null 2>&1 || (getent group {quoted} >/dev/null 2>&1 && useradd -m -N -s /bin/bash {quoted} || useradd -m -s /bin/bash {quoted}))",
+        f'test "$(id -u {quoted})" -ge 1000',
+        f'test "$(id -u {quoted})" -ne 65534',
         f'test "$(id -g {quoted})" -ne 0',
         f'case " $(id -G {quoted}) " in *" 0 "*) exit 1 ;; esac',
     ]
-    if sep and group_name and not group_name.isdigit():
-        quoted_group = shlex.quote(group_name)
-        checks.append(f'test "$(getent group {quoted_group} | cut -d: -f3)" -ne 0')
+    if sep and group_name:
+        checks.append(render_group_nonzero_check(group_name))
     return ["RUN " + " && ".join(checks)]
 
 

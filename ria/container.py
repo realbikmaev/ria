@@ -718,6 +718,13 @@ def check_container_resources(
         raise ValueError(f"storage_mb must be > 0, got {storage_mb}")
     if gpu_types and (gpus is None or gpus <= 0):
         raise ValueError("gpu_types requires gpus > 0")
+    for gpu_type in gpu_types:
+        if not gpu_type.strip() or any(
+            ord(ch) < ascii_space or ord(ch) == ascii_del for ch in gpu_type
+        ):
+            raise ValueError(
+                f"gpu_types entries must be non-empty strings without control chars, got {gpu_type!r}"
+            )
     for key in env:
         _ = validate_env_key(key, label=env_label)
 
