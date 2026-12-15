@@ -16,8 +16,12 @@ from ria.codegen import (
 )
 from ria.compose import compose_filenames, parse_compose_manifest
 from ria.container import (
+    buildkit_ws,
+    buildkit_ws_set,
     dockerfile_unpinned_refs_text,
+    env_key_re,
     is_digest_pinned_ref,
+    parse_dockerfile,
     validate_env_key,
 )
 from ria.fs import (
@@ -29,12 +33,13 @@ from ria.fs import (
 )
 from ria.harbor import (
     has_control_chars,
+    is_blocked_agent_env_key,
     sidecar_artifact_root,
+    validate_agent_env_key,
     validate_agent_user,
     validate_allowed_hosts,
     validate_sidecar_name,
     validate_stage_env_key,
-    validate_stage_user,
     validate_stage_workdir,
 )
 
@@ -610,13 +615,8 @@ def check_strict_verifier_table(
     if verifier_map.get("environment_mode") != "separate":
         violations.append("task.toml [verifier].environment_mode must be 'separate'")
     verifier_user = verifier_map.get("user")
-    if not isinstance(verifier_user, (str, int)):
-        violations.append("task.toml [verifier].user is required")
-    else:
-        try:
-            _ = validate_stage_user(verifier_user, allow_root=True)
-        except (TypeError, ValueError) as err:
-            violations.append(f"task.toml [verifier].user invalid: {err}")
+    if verifier_user != "root":
+        violations.append("task.toml [verifier].user must be 'root' in strict mode")
     if not is_positive_finite_number(verifier_map.get("timeout_sec")):
         violations.append(
             "task.toml [verifier].timeout_sec must be a positive finite number"
@@ -1019,16 +1019,144 @@ def reject_non_separate_verifier_env(
             )
 
 
-def validate_stage_env_keys(table: Mapping[str, object], *, label: str) -> None:
+def validate_stage_env_keys(
+    table: Mapping[str, object], *, label: str, is_agent_env: bool = False
+) -> None:
     raw_env = table.get("env")
     if not isinstance(raw_env, Mapping):
         return
     for key in cast(Mapping[object, object], raw_env):
         match key:
             case str():
-                _ = validate_stage_env_key(key, label=f"task.toml {label}.env")
+                if is_agent_env:
+                    _ = validate_agent_env_key(key, label=f"task.toml {label}.env")
+                else:
+                    _ = validate_stage_env_key(key, label=f"task.toml {label}.env")
             case _:
                 raise ValueError(f"task.toml {label}.env key must be a string: {key!r}")
+
+
+def tokenize_dockerfile_env_words(body: str, *, escape_char: str) -> list[str] | None:
+    tokens: list[str] = []
+    n = len(body)
+    idx = 0
+    while idx < n:
+        while idx < n and body[idx] in buildkit_ws_set:
+            idx += 1
+        if idx >= n:
+            break
+        chars: list[str] = []
+        in_single = False
+        in_double = False
+        while idx < n:
+            ch = body[idx]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                else:
+                    chars.append(ch)
+                idx += 1
+                continue
+            if in_double:
+                if ch == escape_char and idx + 1 < n:
+                    nxt = body[idx + 1]
+                    if nxt in {'"', escape_char, "$"}:
+                        chars.append(nxt)
+                    else:
+                        chars.append(ch)
+                        chars.append(nxt)
+                    idx += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                    idx += 1
+                    continue
+                chars.append(ch)
+                idx += 1
+                continue
+            if ch in buildkit_ws_set:
+                break
+            if ch == "'":
+                in_single = True
+                idx += 1
+                continue
+            if ch == '"':
+                in_double = True
+                idx += 1
+                continue
+            if ch == escape_char:
+                if idx + 1 >= n:
+                    return None
+                chars.append(body[idx + 1])
+                idx += 2
+                continue
+            chars.append(ch)
+            idx += 1
+        if in_single or in_double:
+            return None
+        tokens.append("".join(chars))
+    return tokens
+
+
+def validate_agent_dockerfile_env_keys(df_text: str, *, label: str) -> None:
+    parsed = parse_dockerfile(df_text)
+    for entry in parsed.entries:
+        if entry.kind != "instruction":
+            continue
+        line = entry.logical_line.lstrip(buildkit_ws)
+        parts = line.split(None, 1)
+        if not parts:
+            continue
+        opcode = parts[0].upper()
+        rest = parts[1].lstrip(buildkit_ws) if len(parts) > 1 else ""
+        if opcode == "ONBUILD":
+            sub_parts = rest.split(None, 1)
+            if not sub_parts:
+                continue
+            opcode = sub_parts[0].upper()
+            rest = sub_parts[1].lstrip(buildkit_ws) if len(sub_parts) > 1 else ""
+        if opcode not in {"ENV", "ARG"} or not rest:
+            continue
+        pairs: list[tuple[str, str]] = []
+        if opcode == "ARG":
+            tokens = tokenize_dockerfile_env_words(rest, escape_char=parsed.escape_char)
+            if tokens is None:
+                raise ValueError(f"{label} has unparseable ARG instruction")
+            for tok in tokens:
+                key, _, val = tok.partition("=")
+                pairs.append((key, val))
+        else:
+            first_word = rest.split(None, 1)[0]
+            if "=" in first_word:
+                tokens = tokenize_dockerfile_env_words(
+                    rest, escape_char=parsed.escape_char
+                )
+                if tokens is None:
+                    raise ValueError(f"{label} has unparseable ENV instruction")
+                for tok in tokens:
+                    if "=" not in tok:
+                        raise ValueError(f"{label} has malformed ENV instruction")
+                    key, _, val = tok.partition("=")
+                    pairs.append((key, val))
+            else:
+                legacy = rest.split(None, 1)
+                if len(legacy) == 2:
+                    pairs.append((legacy[0], legacy[1]))
+        for key, val in pairs:
+            if not env_key_re.fullmatch(key):
+                continue
+            if key == "PATH":
+                continue
+            if (
+                opcode == "ENV"
+                and key == "AGY_CLI_DISABLE_AUTO_UPDATE"
+                and val.strip().strip('"').strip("'").lower() == "true"
+            ):
+                continue
+            if is_blocked_agent_env_key(key):
+                raise ValueError(
+                    f"{label} cannot set restricted agent {opcode} key: {key!r}"
+                )
 
 
 def validate_modal_agent_user(agent_map: Mapping[str, object], *, label: str) -> None:
@@ -1104,10 +1232,11 @@ def validate_stage_hard_invariants(
         if env_backend == "modal":
             validate_modal_agent_user(agent_map, label=f"{prefix}agent")
     solution_table = container_map.get("solution")
-    if isinstance(solution_table, Mapping) and "mcp_servers" in cast(
-        Mapping[object, object], solution_table
-    ):
-        raise ValueError(f"task.toml {prefix}solution.mcp_servers is forbidden")
+    if isinstance(solution_table, Mapping):
+        sol_map = cast(Mapping[str, object], solution_table)
+        if "mcp_servers" in sol_map:
+            raise ValueError(f"task.toml {prefix}solution.mcp_servers is forbidden")
+        validate_stage_env_keys(sol_map, label=f"{prefix}solution")
     env_table = container_map.get("environment")
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
@@ -1115,7 +1244,9 @@ def validate_stage_hard_invariants(
         if raw_mcp is not None and raw_mcp != []:
             raise ValueError(f"task.toml {prefix}environment.mcp_servers is forbidden")
         validate_allowed_hosts_field(env_map, label=f"{prefix}environment")
-        validate_stage_env_keys(env_map, label=f"{prefix}environment")
+        validate_stage_env_keys(
+            env_map, label=f"{prefix}environment", is_agent_env=True
+        )
         validate_docker_image_pin(
             env_map,
             label=f"{prefix}environment",
@@ -1174,33 +1305,38 @@ def validate_task_hard_invariants(
                     dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                     env_backend=env_backend,
                 )
-    if not dangerously_allow_unpinned_containers:
-        for subdir_label, sub_dir in stage_dirs:
-            stage_fd = open_dir_checked(
-                sub_dir, label=subdir_label, context=f"task {subdir_label}"
-            )
-            try:
-                with os.scandir(stage_fd) as scanner:
-                    names = sorted(entry.name for entry in scanner)
-                for name in names:
-                    if name.lower() != "dockerfile":
-                        continue
-                    rel_label = f"{subdir_label}/{name}"
-                    df_text = read_regular_text(
-                        name,
-                        max_bytes=max_metadata_file_bytes,
-                        label=rel_label,
-                        context="Dockerfile",
-                        dir_fd=stage_fd,
-                    )
+    for subdir_label, sub_dir in stage_dirs:
+        is_agent_env_dir = subdir_label == "environment" or subdir_label.endswith(
+            "/environment"
+        )
+        stage_fd = open_dir_checked(
+            sub_dir, label=subdir_label, context=f"task {subdir_label}"
+        )
+        try:
+            with os.scandir(stage_fd) as scanner:
+                names = sorted(entry.name for entry in scanner)
+            for name in names:
+                if name.lower() != "dockerfile":
+                    continue
+                rel_label = f"{subdir_label}/{name}"
+                df_text = read_regular_text(
+                    name,
+                    max_bytes=max_metadata_file_bytes,
+                    label=rel_label,
+                    context="Dockerfile",
+                    dir_fd=stage_fd,
+                )
+                if is_agent_env_dir:
+                    validate_agent_dockerfile_env_keys(df_text, label=rel_label)
+                if not dangerously_allow_unpinned_containers:
                     unpinned = dockerfile_unpinned_refs_text(df_text)
                     if unpinned:
                         refs = ", ".join(repr(ref) for ref in unpinned)
                         raise ValueError(
                             f"{rel_label} has unpinned image ref(s): {refs}; pin an @sha256:<digest> or pass --dangerously-allow-unpinned-containers"
                         )
-            finally:
-                os.close(stage_fd)
+        finally:
+            os.close(stage_fd)
 
 
 def emit_vanilla_warning_banner(task_dir: Path, violations: Sequence[str]) -> None:

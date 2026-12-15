@@ -23,7 +23,9 @@ from ria.fs import (
     copy_regular_file,
     file_mode,
     group_other_mask,
+    is_trusted_ancestor_stat,
     open_dir_checked,
+    open_dir_no_symlinks,
     private_dir_mode,
     private_file_mode,
     tree_limits,
@@ -47,6 +49,7 @@ from ria.task import phase, task
 default_marker_dir = Path("/ria")
 default_reward = Path("/logs/verifier/reward.json")
 default_sidecar_artifact_root = Path("/sidecar")
+default_safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 sidecar_probe_host = "127.0.0.1"
 sidecar_probe_connect_sec = 0.5
 sidecar_probe_poll_sec = 0.2
@@ -64,6 +67,54 @@ def default_marker_for(run_phase: phase) -> Path:
     return default_marker_dir / f".setup.{run_phase}"
 
 
+def resolve_trusted_dir_path(raw_path: Path, *, euid: int, context: str) -> Path | None:
+    if not raw_path.is_absolute() or ".." in raw_path.parts:
+        return None
+    cur = Path("/")
+    for part in raw_path.parts[1:]:
+        if part in {"", "."}:
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            if st.st_uid not in {0, euid}:
+                return None
+            break
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if not is_trusted_ancestor_stat(st, expected_uid=euid):
+            return None
+    try:
+        resolved = raw_path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    try:
+        dir_fd, canonical = open_dir_no_symlinks(
+            resolved,
+            context=context,
+            allow_create=False,
+            require_trusted_ancestors=True,
+            require_trusted_target=False,
+            expected_uid=euid,
+        )
+    except (ValueError, OSError):
+        return None
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
+            return None
+        if st.st_uid not in {0, euid}:
+            return None
+        return canonical
+    finally:
+        os.close(dir_fd)
+
+
 def resolve_trusted_path_entry(
     entry: str,
     *,
@@ -72,20 +123,43 @@ def resolve_trusted_path_entry(
 ) -> str | None:
     if not entry or not entry.startswith("/"):
         return None
-    resolved = Path(entry).resolve()
-    if any(resolved == root or resolved.is_relative_to(root) for root in blocked):
+    canonical = resolve_trusted_dir_path(Path(entry), euid=euid, context="PATH entry")
+    if canonical is None:
         return None
-    try:
-        st = os.stat(resolved)
-    except OSError:
+    if any(canonical == root or canonical.is_relative_to(root) for root in blocked):
         return None
-    if not stat.S_ISDIR(st.st_mode):
-        return None
-    if st.st_mode & (stat.S_IWOTH | stat.S_IWGRP):
-        return None
-    if st.st_uid not in {0, euid}:
-        return None
-    return resolved.as_posix()
+    return canonical.as_posix()
+
+
+def is_trusted_sys_path_entry(
+    entry: str,
+    *,
+    blocked: Sequence[Path],
+    euid: int,
+) -> bool:
+    if not entry or not entry.startswith("/"):
+        return False
+    raw_path = Path(entry)
+    if ".." in raw_path.parts:
+        return False
+    if raw_path.is_dir():
+        canonical = resolve_trusted_dir_path(
+            raw_path, euid=euid, context="sys.path entry"
+        )
+        if canonical is None:
+            return False
+        return not any(
+            canonical == root or canonical.is_relative_to(root) for root in blocked
+        )
+    canonical_parent = resolve_trusted_dir_path(
+        raw_path.parent, euid=euid, context="sys.path entry"
+    )
+    if canonical_parent is None:
+        return False
+    candidate = canonical_parent / raw_path.name
+    return not any(
+        candidate == root or candidate.is_relative_to(root) for root in blocked
+    )
 
 
 def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
@@ -95,17 +169,26 @@ def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     os.environ["PYTHONSAFEPATH"] = "1"
     os.environ["PYTHONNOUSERSITE"] = "1"
 
-    raw_path = os.environ.get("PATH", "")
-    if not raw_path:
-        return
     blocked = [root.resolve() for root in blocked_roots]
     euid = os.geteuid()
+    sys.path[:] = [
+        entry
+        for entry in sys.path
+        if is_trusted_sys_path_entry(entry, blocked=blocked, euid=euid)
+    ]
+
+    raw_path = os.environ.get("PATH", "")
     clean_entries: list[str] = []
-    for entry in raw_path.split(os.pathsep):
-        resolved_entry = resolve_trusted_path_entry(entry, blocked=blocked, euid=euid)
-        if resolved_entry is not None:
-            clean_entries.append(resolved_entry)
-    os.environ["PATH"] = os.pathsep.join(clean_entries)
+    if raw_path:
+        for entry in raw_path.split(os.pathsep):
+            resolved_entry = resolve_trusted_path_entry(
+                entry, blocked=blocked, euid=euid
+            )
+            if resolved_entry is not None:
+                clean_entries.append(resolved_entry)
+    os.environ["PATH"] = (
+        os.pathsep.join(clean_entries) if clean_entries else default_safe_path
+    )
 
 
 def remove_path_force(path: Path) -> None:

@@ -3,6 +3,7 @@ import os
 import pwd
 import shutil
 import socket
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -291,6 +292,7 @@ def test_run_setup_blocks_symlinked_workdir_and_preserves_qa_mirror(
                 )
             return st
 
+        monkeypatch.setattr(sys, "path", list(sys.path))
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(os, "lstat", fake_lstat)
         monkeypatch.setattr(
@@ -749,6 +751,7 @@ def test_run_setup_wipes_live_agent_ria_bundle_and_recovers_on_retry(
     def noop_fchown(fd: int, uid: int, gid: int) -> None:
         _ = (fd, uid, gid)
 
+    monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(runtime_mod, "default_marker_dir", fake_ria)
     monkeypatch.setattr(runtime_mod, "is_expected_root_uid", match_real_uid)
     monkeypatch.setattr(os, "geteuid", lambda: 0)

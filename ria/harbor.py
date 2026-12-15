@@ -160,6 +160,7 @@ blocked_host_env_prefixes = (
     "BUILDKIT_",
     "BUILDX_",
     "AGY_CLI_",
+    "CLOUD_CODE_",
 )
 blocked_host_env_names = frozenset(
     {
@@ -229,7 +230,34 @@ blocked_host_env_names = frozenset(
 )
 
 
-dangerous_env_prefixes = ("LD_", "PYTHON", "BASH_FUNC_")
+agent_env_blocked_prefixes = (
+    "AGY_",
+    "GEMINI_",
+    "CLOUD_CODE_",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CLAUDE_",
+    "CODEX_",
+    "OPENROUTER_",
+)
+agent_env_blocked_names = frozenset(
+    {
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "DATABRICKS_HOST",
+        "TETRATE_HOST",
+        "GOOGLE_HOST",
+        "OLLAMA_HOST",
+        "SNOWFLAKE_HOST",
+        "LANGFUSE_HOST",
+    }
+)
+
+dangerous_env_prefixes = ("LD_", "PYTHON", "BASH_FUNC_", "GIT_", "UV_", "PIP_")
 dangerous_env_names = frozenset(
     {
         "BASH_ENV",
@@ -242,8 +270,41 @@ dangerous_env_names = frozenset(
         "SHELLOPTS",
         "BASHOPTS",
         "PS4",
+        "PROMPT_COMMAND",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HOSTALIASES",
+        "RES_OPTIONS",
     }
 )
+sidecar_whole_env_var_re = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+
+def has_only_paired_dollars(text: str) -> bool:
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] == "$":
+            if idx + 1 >= length or text[idx + 1] != "$":
+                return False
+            idx += 2
+            continue
+        idx += 1
+    return True
 
 
 def is_blocked_host_env_key(key: str) -> bool:
@@ -256,10 +317,26 @@ def is_blocked_host_env_key(key: str) -> bool:
     )
 
 
+def is_blocked_agent_env_key(key: str) -> bool:
+    upper = key.upper()
+    return (
+        is_blocked_host_env_key(key)
+        or upper in agent_env_blocked_names
+        or upper.startswith(agent_env_blocked_prefixes)
+    )
+
+
 def validate_stage_env_key(key: str, *, label: str) -> str:
     clean = validate_env_key(key, label=label)
     if is_blocked_host_env_key(clean):
         raise ValueError(f"{label} cannot set restricted env key: {clean!r}")
+    return clean
+
+
+def validate_agent_env_key(key: str, *, label: str) -> str:
+    clean = validate_env_key(key, label=label)
+    if is_blocked_agent_env_key(clean):
+        raise ValueError(f"{label} cannot set restricted agent env key: {clean!r}")
     return clean
 
 
@@ -699,6 +776,19 @@ def validate_stage_sidecars(sidecars: Mapping[str, sidecar]) -> None:
                     f"sidecar port {port} collides between {used_ports[port]!r} and {name!r}"
                 )
             used_ports[port] = name
+        for env_key, env_val in sc.env.items():
+            _ = validate_stage_env_key(env_key, label=f"sidecar {name!r} env var")
+            if "$" in env_val:
+                whole_match = sidecar_whole_env_var_re.fullmatch(env_val)
+                if whole_match is not None:
+                    if is_blocked_host_env_key(whole_match.group(1)):
+                        raise ValueError(
+                            f"sidecar {name!r} env var {env_key!r} cannot interpolate restricted host env var: {whole_match.group(1)!r}"
+                        )
+                elif not has_only_paired_dollars(env_val):
+                    raise ValueError(
+                        f"sidecar {name!r} env var {env_key!r} uses disallowed '$' interpolation syntax: {env_val!r}; use '${{VAR}}' or escape literal '$' as '$$'"
+                    )
         expected_root = sidecar_artifact_root / name
         for raw_artifact in sc.artifacts:
             clean = validate_stage_workdir(raw_artifact, allow_system=True)
@@ -843,6 +933,17 @@ class harbor(BaseModel):
             else default_verifier_user,
             allow_root=True,
         )
+        if verifier_user != default_verifier_user:
+            raise ValueError(
+                f"verifier stage must run as 'root' in separate mode, got {verifier_user!r}"
+            )
+        for key in self.agent.container.env:
+            _ = validate_agent_env_key(key, label="agent container env var")
+        for key in self.agent.env:
+            _ = validate_agent_env_key(key, label="agent stage env var")
+        for step in self.agent.container.image.steps:
+            if step.kind == "env" and step.args[0] != "PATH":
+                _ = validate_agent_env_key(step.args[0], label="agent image env var")
         verifier_workdir = validate_stage_workdir(
             self.verifier.workdir or agent_workdir, allow_system=True
         )

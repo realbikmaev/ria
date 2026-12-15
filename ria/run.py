@@ -221,176 +221,8 @@ agy_oauth_conflict_keys = frozenset(
         "AGY_LLM_GATEWAY_KEY",
     }
 )
-agy_oauth_truthy_values = frozenset({"1", "true", "yes", "on"})
-agy_oauth_falsy_values = frozenset({"0", "false", "no", "off", ""})
-agy_oauth_adapter_source = """import os
-import shlex
-from pathlib import Path
-from typing import Any, override
-
-from harbor.agents.agent_auth_resolution import without_inferred_endpoint
-from harbor.agents.installed.antigravity_cli import AntigravityCli
-from harbor.agents.installed.base import with_prompt_template
-from harbor.environments.base import BaseEnvironment
-from harbor.models.agent.context import AgentContext
-
-
-class AntigravityOAuthCli(AntigravityCli):
-    @staticmethod
-    @override
-    def name() -> str:
-        return "antigravity-cli"
-
-    @classmethod
-    @override
-    def check_model_credentials(
-        cls, connection: Any, *, kwargs: Any, env: Any, explicit_env: Any = None
-    ) -> None:
-        return
-
-    @classmethod
-    @override
-    def resolve_model_connection_config(
-        cls, model_name: Any, resolve_env: Any, **connection_kwargs: Any
-    ) -> Any:
-        access = super().resolve_model_connection_config(
-            model_name, resolve_env, **connection_kwargs
-        )
-        return without_inferred_endpoint(access)
-
-    @with_prompt_template
-    async def run(
-        self,
-        instruction: str,
-        environment: BaseEnvironment,
-        context: AgentContext,
-    ) -> None:
-        _ = context
-        if not self.model_name:
-            raise ValueError("Model name is required")
-        provider, model = self._parse_model_name(self.model_name)
-        if not self.skip_model_parsing and provider not in (None, "google", "gemini"):
-            raise ValueError(
-                f"Antigravity OAuth requires a Google/Gemini model, got {provider!r}"
-            )
-        token_raw = os.environ.get("RIA_AGY_OAUTH_TOKEN_PATH", "").strip()
-        if not token_raw:
-            raise ValueError("RIA_AGY_OAUTH_TOKEN_PATH is not set")
-        token_path = Path(token_raw)
-
-        ident = await self.exec_as_agent(
-            environment,
-            command='printf "%s\\t%s\\t%s\\n" "$(id -u)" "$(id -g)" "$HOME"',
-        )
-        parts = (ident.stdout or "").strip().split("\\t", 2)
-        if (
-            len(parts) != 3
-            or not parts[0].isdigit()
-            or not parts[1].isdigit()
-            or not parts[2].startswith("/")
-        ):
-            raise ValueError("failed to resolve container agent identity for agy OAuth")
-        uid_s, gid_s, remote_home = parts
-        remote_dir = f"{remote_home.rstrip('/')}/.gemini/antigravity-cli"
-        remote_token = f"{remote_dir}/antigravity-oauth-token"
-        await self.exec_as_agent(
-            environment,
-            command=f"umask 077 && mkdir -p {shlex.quote(remote_dir)} && chmod 700 {shlex.quote(remote_dir)}",
-        )
-        await environment.upload_file(token_path, remote_token)
-        marker_created = False
-        try:
-            await self.exec_as_root(
-                environment,
-                command=f"chown {uid_s}:{gid_s} {shlex.quote(remote_token)} && chmod 600 {shlex.quote(remote_token)}",
-            )
-            env = {
-                "GEMINI_CLI_TRUST_WORKSPACE": "true",
-                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
-                **self._forwarded_cli_env(),
-                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-            }
-            skills_command = self._build_register_skills_command()
-            if skills_command:
-                await self.exec_as_agent(environment, command=skills_command)
-            await self.exec_as_agent(
-                environment,
-                command=self._build_settings_command(
-                    model, register_model=False, activate_mcp=False
-                ),
-            )
-            register_model = False
-            if model:
-                register_model = True
-                try:
-                    listing = await self.exec_as_agent(
-                        environment,
-                        command="$HOME/.local/bin/agy models </dev/null",
-                        env=env,
-                        timeout_sec=self._MODEL_LIST_TIMEOUT_SEC,
-                    )
-                    known = self._parse_known_models(listing.stdout or "")
-                    if known:
-                        register_model = not self._model_is_known(model, known)
-                except Exception:
-                    self.logger.debug("agy models listing failed; registering model")
-            await self.exec_as_agent(
-                environment,
-                command=self._build_settings_command(
-                    model, register_model=register_model
-                ),
-            )
-            cli_flags = self.build_cli_flags()
-            cmd_parts = [
-                "$HOME/.local/bin/agy",
-                "--dangerously-skip-permissions",
-                f"--print-timeout {self._PRINT_TIMEOUT}",
-                "--output-format stream-json",
-                '--add-dir "$PWD"',
-            ]
-            if model:
-                cmd_parts.append(f"--model {shlex.quote(model)}")
-            if self.options.reasoning_effort:
-                cmd_parts.append(
-                    f"--effort {shlex.quote(self.options.reasoning_effort)}"
-                )
-            if cli_flags:
-                cmd_parts.append(cli_flags)
-            cmd_parts.append(f"--prompt={shlex.quote(instruction)}")
-            run_cmd = " ".join(cmd_parts)
-            full_cmd = (
-                f"{run_cmd} 2>/logs/agent/{self._STDERR_LOG_FILENAME} </dev/null"
-                f" | tee /logs/agent/{self._STREAM_LOG_FILENAME};"
-                f" rc=$?; if [ $rc -ne 0 ]; then"
-                f" tail -c {self._STDERR_REPLAY_BYTES}"
-                f" /logs/agent/{self._STDERR_LOG_FILENAME} >&2; fi; exit $rc"
-            )
-            try:
-                await self.exec_as_agent(
-                    environment, command=f"touch {self._RUN_MARKER}"
-                )
-                marker_created = True
-            except Exception:
-                self.logger.debug("run marker creation failed; collecting unscoped")
-            await self.exec_as_agent(environment, command=full_cmd, env=env)
-        finally:
-            try:
-                await self.exec_as_agent(
-                    environment,
-                    command=self._build_collect_trajectory_command(
-                        scoped=marker_created
-                    ),
-                )
-            except Exception:
-                self.logger.debug("trajectory collection failed")
-            try:
-                await self.exec_as_root(
-                    environment,
-                    command=f"rm -f {shlex.quote(remote_token)}",
-                )
-            except Exception:
-                self.logger.debug("oauth token cleanup failed")
-"""
+agy_oauth_truthy_values = frozenset({"1", "true"})
+agy_oauth_falsy_values = frozenset({"0", "false", ""})
 blocked_agent_names = frozenset({"acp"})
 endpoint_env_url_names = frozenset(
     {
@@ -1482,6 +1314,10 @@ def validate_agy_oauth_token_file(candidate: Path) -> Path:
                     raise ValueError(
                         f"untrusted agy consumer OAuth token file refused: {token_label}"
                     )
+                if stat.S_IMODE(file_st.st_mode) & 0o077:
+                    raise ValueError(
+                        f"agy consumer OAuth token file must not be group/world accessible (chmod 600): {token_label}"
+                    )
                 raw_text = read_bounded_text(
                     reader,
                     max_bytes=max_metadata_file_bytes,
@@ -1537,6 +1373,11 @@ def resolve_agy_oauth_token_if_enabled(
     expanded_shared: Mapping[str, str],
     expanded_preset: Mapping[str, str],
 ) -> Path | None:
+    for shared_key in sorted(agy_oauth_env_keys):
+        if shared_key in expanded_shared:
+            raise ValueError(
+                f"{shared_key!r} must be set under [agent.<preset>].env, not shared [env]"
+            )
     if preset.agent != "antigravity-cli":
         return None
     raw_path_val = expanded_preset.get("AGY_OAUTH_TOKEN_PATH", "").strip()
@@ -1550,7 +1391,7 @@ def resolve_agy_oauth_token_if_enabled(
             force_enabled = False
         else:
             raise ValueError(
-                "AGY_FORCE_OAUTH must be a boolean value (1/true/yes/on or 0/false/no/off)"
+                "AGY_FORCE_OAUTH must be a boolean value (1/true or 0/false)"
             )
     if not raw_path_val and not force_enabled:
         return None
@@ -1573,6 +1414,11 @@ def resolve_agy_oauth_token_if_enabled(
 
 
 def stage_agy_oauth_adapter(harbor_cwd: Path) -> Path:
+    adapter_src = read_regular_text(
+        Path(__file__).resolve().with_name("agy_oauth.py"),
+        max_bytes=max_metadata_file_bytes,
+        context="agy oauth adapter",
+    )
     adapter_dir = harbor_cwd / "agy_adapter"
     dir_fd, canonical_dir = open_dir_no_symlinks(
         adapter_dir,
@@ -1587,7 +1433,7 @@ def stage_agy_oauth_adapter(harbor_cwd: Path) -> Path:
         write_regular_text_pinned(
             dir_fd,
             "ria_agy_oauth.py",
-            agy_oauth_adapter_source,
+            adapter_src,
             mode=private_file_mode,
             overwrite=False,
             label=str(canonical_dir / "ria_agy_oauth.py"),

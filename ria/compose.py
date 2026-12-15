@@ -9,7 +9,12 @@ from typing import cast
 
 from ria.container import is_digest_pinned_ref
 from ria.fs import open_dir_checked, read_regular_text
-from ria.harbor import has_control_chars, validate_sidecar_name
+from ria.harbor import (
+    has_control_chars,
+    has_only_paired_dollars,
+    validate_sidecar_name,
+    validate_stage_env_key,
+)
 
 compose_filenames = (
     "docker-compose.yaml",
@@ -771,19 +776,6 @@ def validate_compose_local_path(raw: str, *, filename: str, label: str) -> str:
     return cleaned
 
 
-def has_only_paired_dollars(text: str) -> bool:
-    idx = 0
-    length = len(text)
-    while idx < length:
-        if text[idx] == "$":
-            if idx + 1 >= length or text[idx + 1] != "$":
-                return False
-            idx += 2
-            continue
-        idx += 1
-    return True
-
-
 def validate_compose_service_build(
     raw_build: object,
     *,
@@ -864,6 +856,9 @@ def validate_compose_service_environment(
             raise ValueError(
                 f"{filename} service {service_name!r} environment uses invalid key: {raw_key!r}"
             )
+        _ = validate_stage_env_key(
+            raw_key, label=f"{filename} service {service_name!r} environment"
+        )
         match raw_val:
             case bool():
                 val_str = "true" if raw_val else "false"
