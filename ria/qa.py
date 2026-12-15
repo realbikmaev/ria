@@ -109,6 +109,34 @@ class ac_node:
     hit_key: str | None
 
 
+def copy_task_tree_from_fd(
+    src_fd: int,
+    dst: Path,
+    *,
+    skip_env_files: bool = False,
+    skip_dir: Callable[[PurePosixPath], bool] | None = None,
+    max_depth: int = max_task_tree_depth,
+    max_files: int = max_task_tree_files,
+    max_dirs: int = max_task_tree_dirs,
+    max_bytes: int = max_task_tree_bytes,
+) -> None:
+    """Copy a task directory from an already-pinned directory fd without following symlinks."""
+    copy_dir_fd_checked(
+        src_fd,
+        dst,
+        limits=tree_limits(
+            max_depth=max_depth,
+            max_files=max_files,
+            max_dirs=max_dirs,
+            max_bytes=max_bytes,
+        ),
+        context="task tree",
+        skip_file=is_env_secret_filename if skip_env_files else None,
+        skip_dir=skip_dir,
+        preserve_exec=True,
+    )
+
+
 def copy_task_tree_safe(
     src: Path,
     dst: Path,

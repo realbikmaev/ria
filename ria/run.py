@@ -83,7 +83,11 @@ from ria.harbor import (
     validate_allowed_host,
     validate_allowed_hosts,
 )
-from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
+from ria.qa import (
+    copy_task_tree_from_fd,
+    copy_task_tree_safe,
+    stage_qa_task_in_tempdir,
+)
 from ria.validate import (
     collect_strict_task_violations,
     emit_vanilla_warning_banner,
@@ -948,6 +952,7 @@ def is_trusted_config_dir_stat(st: os.stat_result, *, fd: int | None = None) -> 
 def is_trusted_config_file_stat(st: os.stat_result, *, fd: int | None = None) -> bool:
     return (
         stat.S_ISREG(st.st_mode)
+        and st.st_nlink == 1
         and not has_unsafe_write_mode(st, fd=fd)
         and st.st_uid == os.geteuid()
     )
@@ -975,6 +980,68 @@ def is_trusted_config_file(path: Path) -> bool:
         os.close(fd)
 
 
+def open_trusted_config_dir_fd(directory: Path, *, context: str) -> tuple[int, Path]:
+    if ".." in directory.parts:
+        raise ValueError(f"{context} path cannot contain '..': {directory}")
+    raw_abs = directory if directory.is_absolute() else (Path.cwd() / directory)
+    try:
+        dir_fd, canonical = open_dir_no_symlinks(
+            raw_abs,
+            context=context,
+            allow_create=False,
+            require_trusted_ancestors=True,
+            require_trusted_target=True,
+        )
+    except ValueError as err:
+        msg = str(err)
+        if "symlink" in msg:
+            raise ValueError(
+                f"{context} cannot be a symlink or traverse symlinks: {directory} ({msg})"
+            ) from err
+        if "untrusted" in msg:
+            raise ValueError(
+                f"untrusted config directory refused: {directory} ({msg})"
+            ) from err
+        raise
+    try:
+        if not is_trusted_config_dir_stat(os.fstat(dir_fd), fd=dir_fd):
+            raise ValueError(f"untrusted config directory refused: {canonical}")
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd, canonical
+
+
+def read_trusted_config_text_at_fd(
+    dir_fd: int,
+    directory: Path,
+    filename: str,
+    *,
+    context: str,
+) -> str | None:
+    if not is_trusted_config_dir_stat(os.fstat(dir_fd), fd=dir_fd):
+        raise ValueError(f"untrusted config directory refused: {directory}")
+    label = str(directory / filename)
+    try:
+        with open_regular_file_checked(
+            filename,
+            max_bytes=max_metadata_file_bytes,
+            label=label,
+            context=context,
+            dir_fd=dir_fd,
+        ) as (reader, file_st):
+            if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
+                raise ValueError(f"untrusted config file refused: {label}")
+            return read_bounded_text(
+                reader,
+                max_bytes=max_metadata_file_bytes,
+                label=label,
+                context=context,
+            )
+    except FileNotFoundError:
+        return None
+
+
 def read_trusted_config_text(
     directory: Path,
     filename: str,
@@ -982,46 +1049,29 @@ def read_trusted_config_text(
     context: str,
 ) -> str | None:
     try:
-        dir_fd = open_dir_checked(directory, label=str(directory), context=context)
+        dir_fd, canonical = open_trusted_config_dir_fd(directory, context=context)
     except FileNotFoundError:
         return None
     try:
-        if not is_trusted_config_dir_stat(os.fstat(dir_fd), fd=dir_fd):
-            raise ValueError(f"untrusted config directory refused: {directory}")
-        label = str(directory / filename)
-        try:
-            with open_regular_file_checked(
-                filename,
-                max_bytes=max_metadata_file_bytes,
-                label=label,
-                context=context,
-                dir_fd=dir_fd,
-            ) as (reader, file_st):
-                if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
-                    raise ValueError(f"untrusted config file refused: {label}")
-                return read_bounded_text(
-                    reader,
-                    max_bytes=max_metadata_file_bytes,
-                    label=label,
-                    context=context,
-                )
-        except FileNotFoundError:
-            return None
+        return read_trusted_config_text_at_fd(
+            dir_fd, canonical, filename, context=context
+        )
     finally:
         os.close(dir_fd)
 
 
-def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path | None:
-    """Locate repo root containing `ria.toml` strictly from `cwd` and its ancestors."""
-    resolved_task = task_dir.resolve()
-    resolved_cwd = (cwd if cwd is not None else Path.cwd()).resolve()
-    if resolved_cwd == resolved_task or resolved_cwd.is_relative_to(resolved_task):
+def open_project_root_fd(
+    canonical_task: Path, *, cwd: Path | None = None
+) -> tuple[int, Path] | None:
+    raw_cwd = cwd if cwd is not None else Path.cwd()
+    resolved_cwd = raw_cwd.resolve()
+    if resolved_cwd == canonical_task or resolved_cwd.is_relative_to(canonical_task):
         raise ValueError(
-            f"refusing to run from inside task directory {resolved_task}; pass --root outside the task or run from outside the task"
+            f"refusing to run from inside task directory {canonical_task}; pass --root outside the task or run from outside the task"
         )
     base = resolved_cwd if resolved_cwd.is_dir() else resolved_cwd.parent
     for candidate in (base, *base.parents):
-        if candidate == resolved_task or candidate.is_relative_to(resolved_task):
+        if candidate == canonical_task or candidate.is_relative_to(canonical_task):
             continue
         cfg_file = candidate / "ria.toml"
         try:
@@ -1030,26 +1080,94 @@ def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path | None
             continue
         except OSError as err:
             raise ValueError(f"unreadable ancestor config: {cfg_file}") from err
-        if not is_trusted_config_dir(candidate) or not is_trusted_config_file(cfg_file):
-            raise ValueError(
-                f"untrusted ancestor config refused: {cfg_file}; fix owner/permissions or pass --root"
+        try:
+            dir_fd, canonical = open_trusted_config_dir_fd(
+                candidate, context="ancestor config"
             )
-        return candidate
+        except (ValueError, OSError) as err:
+            raise ValueError(
+                f"untrusted ancestor config refused: {cfg_file}; fix owner/permissions or pass --root ({err})"
+            ) from err
+        try:
+            with open_regular_file_checked(
+                "ria.toml",
+                max_bytes=max_metadata_file_bytes,
+                label=str(canonical / "ria.toml"),
+                context="ancestor config",
+                dir_fd=dir_fd,
+            ) as (reader, file_st):
+                if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
+                    raise ValueError(
+                        f"untrusted ancestor config refused: {cfg_file}; fix owner/permissions or pass --root"
+                    )
+        except (ValueError, OSError) as err:
+            os.close(dir_fd)
+            if isinstance(err, ValueError) and "untrusted ancestor config" in str(err):
+                raise
+            raise ValueError(
+                f"untrusted ancestor config refused: {cfg_file}; fix owner/permissions or pass --root ({err})"
+            ) from err
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        return dir_fd, canonical
     return None
 
 
-def validate_explicit_project_root(root: Path, *, resolved_task: Path) -> Path:
+def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path | None:
+    """Locate repo root containing `ria.toml` strictly from `cwd` and its ancestors."""
+    resolved_task = task_dir.resolve()
+    opened = open_project_root_fd(resolved_task, cwd=cwd)
+    if opened is None:
+        return None
+    dir_fd, canonical = opened
+    os.close(dir_fd)
+    return canonical
+
+
+def open_explicit_project_root_fd(
+    root: Path, *, resolved_task: Path
+) -> tuple[int, Path]:
     if root.is_symlink():
         raise ValueError(f"--root cannot be a symlink: {root}")
-    resolved_root = root.resolve()
-    if resolved_root == resolved_task or resolved_root.is_relative_to(resolved_task):
-        raise ValueError(f"--root cannot be at or inside task directory: {root}")
-    if not is_trusted_config_dir(resolved_root):
-        raise ValueError(f"untrusted --root directory: {resolved_root}")
-    cfg_file = resolved_root / "ria.toml"
-    if not is_trusted_config_file(cfg_file):
-        raise ValueError(f"--root must contain a trusted regular ria.toml: {cfg_file}")
-    return resolved_root
+    dir_fd, canonical = open_trusted_config_dir_fd(root, context="--root")
+    try:
+        if canonical == resolved_task or canonical.is_relative_to(resolved_task):
+            raise ValueError(f"--root cannot be at or inside task directory: {root}")
+        cfg_file = canonical / "ria.toml"
+        try:
+            with open_regular_file_checked(
+                "ria.toml",
+                max_bytes=max_metadata_file_bytes,
+                label=str(cfg_file),
+                context="--root",
+                dir_fd=dir_fd,
+            ) as (reader, file_st):
+                if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
+                    raise ValueError(
+                        f"--root must contain a trusted regular ria.toml: {cfg_file}"
+                    )
+        except FileNotFoundError as err:
+            raise ValueError(
+                f"--root must contain a trusted regular ria.toml: {cfg_file}"
+            ) from err
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return dir_fd, canonical
+
+
+def validate_explicit_project_root(root: Path, *, resolved_task: Path) -> Path:
+    dir_fd, canonical = open_explicit_project_root_fd(root, resolved_task=resolved_task)
+    os.close(dir_fd)
+    return canonical
+
+
+def load_config_from_fd(dir_fd: int, root: Path) -> ria_config:
+    text = read_trusted_config_text_at_fd(dir_fd, root, "ria.toml", context="toml file")
+    if text is None:
+        return ria_config()
+    return ria_config.model_validate(cast(dict[str, object], tomllib.loads(text)))
 
 
 def load_config(root: Path) -> ria_config:
@@ -1072,6 +1190,28 @@ def sanitize_dotenv_for_host(dotenv: Mapping[str, str]) -> dict[str, str]:
     return {
         key: value for key, value in dotenv.items() if not is_blocked_host_env_key(key)
     }
+
+
+def load_env_lookup_from_fd(
+    dir_fd: int | None, project_root: Path | None
+) -> dict[str, str]:
+    if dir_fd is not None and project_root is not None:
+        raw_dotenv = read_trusted_config_text_at_fd(
+            dir_fd, project_root, ".env", context="dotenv"
+        )
+        dotenv = (
+            sanitize_dotenv_for_host(parse_dotenv(raw_dotenv))
+            if raw_dotenv is not None
+            else {}
+        )
+    else:
+        dotenv = {}
+    safe_os_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not is_blocked_host_env_key(key)
+    }
+    return {**dotenv, **safe_os_env}
 
 
 def load_env_lookup(project_root: Path | None) -> dict[str, str]:
@@ -2047,21 +2187,59 @@ def ensure_private_job_dir(job_dir: Path) -> Path:
         require_trusted_ancestors=True,
         require_trusted_target=True,
     )
-    os.close(dir_fd)
+    try:
+        os.fchmod(dir_fd, private_dir_mode)
+    finally:
+        os.close(dir_fd)
     return canonical
+
+
+def open_task_dir_fd(task_dir: Path) -> tuple[int, Path]:
+    if ".." in task_dir.parts:
+        raise ValueError(f"task directory path cannot contain '..': {task_dir}")
+    raw_abs = task_dir if task_dir.is_absolute() else (Path.cwd() / task_dir)
+    try:
+        return open_dir_no_symlinks(
+            raw_abs, context="task directory", allow_create=False
+        )
+    except FileNotFoundError as err:
+        raise FileNotFoundError(
+            f"task.toml not found in missing task directory: {task_dir / 'task.toml'}"
+        ) from err
+
+
+def open_config_context(
+    stack: ExitStack,
+    canonical_task: Path,
+    *,
+    root: Path | None,
+) -> tuple[int | None, Path | None, Path]:
+    if root is not None:
+        config_fd, config_root = open_explicit_project_root_fd(
+            root, resolved_task=canonical_task
+        )
+        _ = stack.callback(os.close, config_fd)
+        return config_fd, config_root, config_root
+    opened = open_project_root_fd(canonical_task)
+    if opened is not None:
+        config_fd, config_root = opened
+        _ = stack.callback(os.close, config_fd)
+        return config_fd, config_root, config_root
+    return None, None, Path.cwd().resolve()
 
 
 def resolve_task_context(
     task_dir: Path, *, root: Path | None
 ) -> tuple[Path, str, Path | None, Path]:
-    resolved_task = task_dir.resolve()
-    task_id = read_task_id(resolved_task)
+    task_fd, canonical_task = open_task_dir_fd(task_dir)
+    os.close(task_fd)
+    task_id = read_task_id(canonical_task)
     if root is not None:
-        config_root = validate_explicit_project_root(root, resolved_task=resolved_task)
-        return resolved_task, task_id, config_root, config_root
-    config_root = find_project_root(resolved_task)
+        config_root = validate_explicit_project_root(root, resolved_task=canonical_task)
+        return canonical_task, task_id, config_root, config_root
+    config_root = find_project_root(canonical_task)
     job_base = config_root if config_root is not None else Path.cwd().resolve()
-    return resolved_task, task_id, config_root, job_base
+    return canonical_task, task_id, config_root, job_base
 
 
 def resolve_job_dir(
@@ -2424,41 +2602,73 @@ def run_task(
             "--qa cannot be combined with --dangerously-allow-vanilla-tasks"
         )
     _ = validate_backend_identifier(env)
-    resolved_task, task_id, config_root, job_base = resolve_task_context(
-        task_dir, root=root
-    )
-    cfg = load_config(config_root) if config_root is not None else ria_config()
-    preset = resolve_preset(
-        agent, cfg, searched_cwd=job_base if config_root is None else None
-    )
-    if not dangerously_allow_vanilla_tasks:
-        validate_strict_agent_preset(
-            preset,
-            resolved_model=model,
-            shared_env_templates=cfg.env,
-        )
-    lookup_env = load_env_lookup(config_root)
-    job_dir = resolve_job_dir(job_base, task_id, tag="qa" if qa else "", into=into)
-    if not dry_run:
-        require_harbor_cli()
-        job_dir = ensure_private_job_dir(job_dir)
-
     with ExitStack() as stack:
-        target = stage_task_for_run(
-            stack,
-            resolved_task,
-            task_id,
-            qa=qa,
-            allowed_vars=frozenset(cfg.env.keys()),
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        task_fd, canonical_task = open_task_dir_fd(task_dir)
+        task_fd_open = True
+
+        def close_task_fd() -> None:
+            nonlocal task_fd_open
+            if task_fd_open:
+                task_fd_open = False
+                os.close(task_fd)
+
+        _ = stack.callback(close_task_fd)
+        config_fd, config_root, job_base = open_config_context(
+            stack, canonical_task, root=root
         )
+        cfg = (
+            load_config_from_fd(config_fd, config_root)
+            if config_fd is not None and config_root is not None
+            else ria_config()
+        )
+        preset = resolve_preset(
+            agent, cfg, searched_cwd=job_base if config_root is None else None
+        )
+        if not dangerously_allow_vanilla_tasks:
+            validate_strict_agent_preset(
+                preset,
+                resolved_model=model,
+                shared_env_templates=cfg.env,
+            )
+        lookup_env = load_env_lookup_from_fd(config_fd, config_root)
+
+        tmp_raw_root = stack.enter_context(
+            tempfile.TemporaryDirectory(prefix="ria-run-")
+        )
+        os.chmod(tmp_raw_root, private_dir_mode)
+        raw_snapshot = Path(tmp_raw_root) / "staged-src"
+        copy_task_tree_from_fd(task_fd, raw_snapshot)
+        close_task_fd()
+
+        task_id = read_task_id(raw_snapshot)
+        job_dir = resolve_job_dir(job_base, task_id, tag="qa" if qa else "", into=into)
+        if not dry_run:
+            require_harbor_cli()
+            job_dir = ensure_private_job_dir(job_dir)
+
+        if qa:
+            tmp_qa_root = stack.enter_context(
+                tempfile.TemporaryDirectory(prefix="ria-qa-")
+            )
+            target = stage_qa_task_in_tempdir(
+                raw_snapshot,
+                task_id,
+                tmp_qa_root,
+                allowed_vars=frozenset(cfg.env.keys()),
+                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            )
+        else:
+            target = Path(tmp_raw_root) / task_id
+            if target != raw_snapshot:
+                _ = raw_snapshot.rename(target)
+
         harbor_cwd = None if dry_run else enter_isolated_harbor_cwd(stack)
         task_toml = load_task_toml(target)
         referenced_shared = collect_task_referenced_env_vars(
             target, task_toml, strict=not dangerously_allow_vanilla_tasks
         )
         cmd, child_env, env_keys = build_harbor_command(
-            resolved_task if dry_run else target,
+            canonical_task if dry_run else target,
             job_dir,
             preset,
             env_backend=env,
@@ -2483,7 +2693,7 @@ def run_task(
             preset=preset,
             resolved_model=model,
             shared_env_templates=cfg.env,
-            display_task_dir=resolved_task,
+            display_task_dir=canonical_task,
             resolve_hosts=not dry_run,
         )
         if not dangerously_allow_vanilla_tasks:
@@ -2719,6 +2929,7 @@ def run_harbor_with_optional_log(
     )
     log_fd = -1
     try:
+        os.fchmod(case_fd, private_dir_mode)
         try:
             log_fd = os.open(
                 log_path.name, safe_write_flags, private_file_mode, dir_fd=case_fd
@@ -2818,7 +3029,9 @@ def run_one_test_case(
 def execute_test_cases(
     scripts: Sequence[test_script],
     *,
-    resolved_task: Path,
+    verified_snapshot: Path,
+    tmp_base: Path,
+    display_task_dir: Path,
     suite_job_dir: Path,
     env: str,
     child_env: Mapping[str, str],
@@ -2829,68 +3042,63 @@ def execute_test_cases(
     workers: int,
 ) -> tuple[test_case_result, ...]:
     capture_log = True
-    with tempfile.TemporaryDirectory(prefix="ria-test-") as tmp_root:
-        tmp_base = Path(tmp_root)
-        os.chmod(tmp_base, private_dir_mode)
-        verified_snapshot = tmp_base / "verified-task"
-        copy_task_tree_safe(resolved_task, verified_snapshot)
-        validate_task_before_harbor(
-            verified_snapshot,
-            child_env=child_env,
-            allowed_vars=allowed_compose_vars,
-            env_backend=env,
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
-            warn_vanilla=True,
-            display_task_dir=resolved_task,
-            resolve_hosts=True,
-        )
+    validate_task_before_harbor(
+        verified_snapshot,
+        child_env=child_env,
+        allowed_vars=allowed_compose_vars,
+        env_backend=env,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
+        warn_vanilla=True,
+        display_task_dir=display_task_dir,
+        resolve_hosts=True,
+    )
 
-        abort_event = threading.Event()
-        indexed = list(enumerate(scripts))
-        if workers == 1:
-            return tuple(
-                run_one_test_case(
-                    idx,
-                    script,
-                    verified_snapshot=verified_snapshot,
-                    tmp_base=tmp_base,
-                    suite_job_dir=suite_job_dir,
-                    env=env,
-                    child_env=child_env,
-                    capture_log=capture_log,
-                    abort_event=abort_event,
-                )
-                for idx, script in indexed
+    abort_event = threading.Event()
+    indexed = list(enumerate(scripts))
+    if workers == 1:
+        return tuple(
+            run_one_test_case(
+                idx,
+                script,
+                verified_snapshot=verified_snapshot,
+                tmp_base=tmp_base,
+                suite_job_dir=suite_job_dir,
+                env=env,
+                child_env=child_env,
+                capture_log=capture_log,
+                abort_event=abort_event,
             )
-        ordered: list[test_case_result | None] = [None] * len(indexed)
-        pool = ThreadPoolExecutor(max_workers=workers)
-        try:
-            future_to_idx: dict[Future[test_case_result], int] = {
-                pool.submit(
-                    run_one_test_case,
-                    idx,
-                    script,
-                    verified_snapshot=verified_snapshot,
-                    tmp_base=tmp_base,
-                    suite_job_dir=suite_job_dir,
-                    env=env,
-                    child_env=child_env,
-                    capture_log=capture_log,
-                    abort_event=abort_event,
-                ): idx
-                for idx, script in indexed
-            }
-            for future in as_completed(future_to_idx):
-                ordered[future_to_idx[future]] = future.result()
-        except BaseException:
-            abort_event.set()
-            pool.shutdown(wait=True, cancel_futures=True)
-            raise
-        else:
-            pool.shutdown(wait=True)
-        return tuple(res for res in ordered if res is not None)
+            for idx, script in indexed
+        )
+    ordered: list[test_case_result | None] = [None] * len(indexed)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        future_to_idx: dict[Future[test_case_result], int] = {
+            pool.submit(
+                run_one_test_case,
+                idx,
+                script,
+                verified_snapshot=verified_snapshot,
+                tmp_base=tmp_base,
+                suite_job_dir=suite_job_dir,
+                env=env,
+                child_env=child_env,
+                capture_log=capture_log,
+                abort_event=abort_event,
+            ): idx
+            for idx, script in indexed
+        }
+        for future in as_completed(future_to_idx):
+            ordered[future_to_idx[future]] = future.result()
+    except BaseException:
+        abort_event.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+    return tuple(res for res in ordered if res is not None)
 
 
 def run_tests(
@@ -2912,51 +3120,86 @@ def run_tests(
         raise ValueError(f"jobs must be <= {max_test_jobs}, got {jobs}")
     _ = validate_backend_identifier(env)
 
-    resolved_task, task_id, config_root, job_base = resolve_task_context(
-        task_dir, root=root
-    )
-    cfg = load_config(config_root) if config_root is not None else ria_config()
-    if not dangerously_allow_vanilla_tasks:
-        for key, template in cfg.env.items():
-            for src_name in sorted(extract_plain_env_refs(template)):
-                if src_name != key:
-                    raise ValueError(
-                        f"ria.toml [env].{key} cannot alias host env var {src_name!r} in strict mode; use identity passthrough ${{{key}}}"
-                    )
-    lookup_env = load_env_lookup(config_root)
-    expanded_shared = expand_env(cfg.env, lookup_env)
-    validate_endpoint_env_values(expanded_shared, resolve_dns=True)
-    host_env = select_harbor_host_env(env, os.environ)
-    _ = merge_disjoint_env_maps(("host_env", host_env), ("[env]", expanded_shared))
-    allowed_compose_vars = frozenset(expanded_shared.keys())
-    referenced_shared = collect_task_referenced_env_vars(
-        resolved_task,
-        load_task_toml(resolved_task),
-        strict=not dangerously_allow_vanilla_tasks,
-    )
-    scoped_shared = {k: v for k, v in expanded_shared.items() if k in referenced_shared}
-    child_env = merge_disjoint_env_maps(
-        ("host_env", host_env),
-        ("[env]", scoped_shared),
-    )
+    with ExitStack() as stack:
+        task_fd, canonical_task = open_task_dir_fd(task_dir)
+        task_fd_open = True
 
-    tests_dir = tests if tests is not None else discover_tests_dir(job_base)
-    scripts = collect_test_scripts(tests_dir)
-    require_harbor_cli()
+        def close_task_fd() -> None:
+            nonlocal task_fd_open
+            if task_fd_open:
+                task_fd_open = False
+                os.close(task_fd)
 
-    suite_job_dir = ensure_private_job_dir(
-        resolve_job_dir(job_base, task_id, tag="test", into=into)
-    )
-    cases = execute_test_cases(
-        scripts,
-        resolved_task=resolved_task,
-        suite_job_dir=suite_job_dir,
-        env=env,
-        child_env=child_env,
-        allowed_compose_vars=allowed_compose_vars,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
-        workers=min(jobs, len(scripts)),
-    )
-    return test_suite_result(task_id=task_id, job_dir=suite_job_dir, cases=cases)
+        _ = stack.callback(close_task_fd)
+        config_fd, config_root, job_base = open_config_context(
+            stack, canonical_task, root=root
+        )
+        cfg = (
+            load_config_from_fd(config_fd, config_root)
+            if config_fd is not None and config_root is not None
+            else ria_config()
+        )
+        validate_endpoint_env_templates(cfg.env, label="ria.toml [env]")
+        if not dangerously_allow_vanilla_tasks:
+            for key, template in cfg.env.items():
+                for src_name in sorted(extract_plain_env_refs(template)):
+                    if is_blocked_host_env_key(src_name):
+                        raise ValueError(
+                            f"ria.toml [env].{key} cannot reference restricted host variable: {src_name!r}"
+                        )
+                    if src_name != key:
+                        raise ValueError(
+                            f"ria.toml [env].{key} cannot alias host env var {src_name!r} in strict mode; use identity passthrough ${{{key}}}"
+                        )
+        lookup_env = load_env_lookup_from_fd(config_fd, config_root)
+
+        tmp_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ria-test-"))
+        tmp_base = Path(tmp_root)
+        os.chmod(tmp_base, private_dir_mode)
+        verified_snapshot = tmp_base / "verified-task"
+        copy_task_tree_from_fd(task_fd, verified_snapshot)
+        close_task_fd()
+
+        task_id = read_task_id(verified_snapshot)
+        task_toml = load_task_toml(verified_snapshot)
+
+        expanded_shared = expand_env(cfg.env, lookup_env)
+        validate_endpoint_env_values(expanded_shared, resolve_dns=True)
+        host_env = select_harbor_host_env(env, os.environ)
+        _ = merge_disjoint_env_maps(("host_env", host_env), ("[env]", expanded_shared))
+        allowed_compose_vars = frozenset(expanded_shared.keys())
+        referenced_shared = collect_task_referenced_env_vars(
+            verified_snapshot,
+            task_toml,
+            strict=not dangerously_allow_vanilla_tasks,
+        )
+        scoped_shared = {
+            k: v for k, v in expanded_shared.items() if k in referenced_shared
+        }
+        child_env = merge_disjoint_env_maps(
+            ("host_env", host_env),
+            ("[env]", scoped_shared),
+        )
+
+        tests_dir = tests if tests is not None else discover_tests_dir(job_base)
+        scripts = collect_test_scripts(tests_dir)
+        require_harbor_cli()
+
+        suite_job_dir = ensure_private_job_dir(
+            resolve_job_dir(job_base, task_id, tag="test", into=into)
+        )
+        cases = execute_test_cases(
+            scripts,
+            verified_snapshot=verified_snapshot,
+            tmp_base=tmp_base,
+            display_task_dir=canonical_task,
+            suite_job_dir=suite_job_dir,
+            env=env,
+            child_env=child_env,
+            allowed_compose_vars=allowed_compose_vars,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
+            workers=min(jobs, len(scripts)),
+        )
+        return test_suite_result(task_id=task_id, job_dir=suite_job_dir, cases=cases)

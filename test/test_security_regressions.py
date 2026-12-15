@@ -7203,3 +7203,122 @@ ALIAS_VAR = "${WANDB_API_KEY}"
     with pytest.raises(ValueError, match="cannot alias host env var"):
         _ = run_task(task_dir, agent="oracle", dry_run=False, root=project)
     assert dns_calls == []
+
+
+def test_host_fs_custody_private_job_dir_pinned_config_and_symlink_task_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ria.run as run_mod
+    from ria.run import ensure_private_job_dir
+
+    pre_job = tmp_path / "pre_0755_job"
+    pre_job.mkdir(mode=0o755)
+    os.chmod(pre_job, 0o755)
+    tightened = ensure_private_job_dir(pre_job)
+    assert stat.S_IMODE(os.lstat(tightened).st_mode) == 0o700
+
+    pre_log_dir = tmp_path / "pre_0755_log"
+    pre_log_dir.mkdir(mode=0o755)
+    os.chmod(pre_log_dir, 0o755)
+    rc = run_harbor_with_optional_log(
+        [sys.executable, "-c", "print('ok')"],
+        {},
+        cwd=tmp_path,
+        log_path=pre_log_dir / "harbor.log",
+    )
+    assert rc == 0
+    assert stat.S_IMODE(os.lstat(pre_log_dir).st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(pre_log_dir / "harbor.log").st_mode) == 0o600
+
+    project = init_project("sdpa", into=tmp_path)
+    task_dir = write_minimal_task(project, "custody_task")
+
+    leaf_sym_task = tmp_path / "sym_task_leaf"
+    os.symlink(task_dir, leaf_sym_task)
+    with pytest.raises(ValueError, match="symlink"):
+        _ = run_task(leaf_sym_task, agent="oracle", dry_run=True)
+    with pytest.raises(ValueError, match="symlink"):
+        _ = run_task(leaf_sym_task, agent="oracle", qa=True, dry_run=True)
+
+    mid_sym_parent = tmp_path / "sym_task_parent"
+    os.symlink(task_dir.parent, mid_sym_parent)
+    with pytest.raises(ValueError, match="symlink"):
+        _ = run_task(mid_sym_parent / task_dir.name, agent="oracle", dry_run=True)
+
+    with pytest.raises(ValueError, match="cannot contain '\\.\\.'"):
+        _ = run_task(task_dir / ".." / task_dir.name, agent="oracle", dry_run=True)
+
+    ww_anc = tmp_path / "ww_ancestor"
+    nested_proj = ww_anc / "proj"
+    nested_proj.mkdir(parents=True)
+    _ = (nested_proj / "ria.toml").write_text("[env]\n", encoding="utf-8")
+    os.chmod(ww_anc, 0o777)
+    try:
+        with pytest.raises(ValueError, match="untrusted ancestor config refused"):
+            _ = find_project_root(task_dir, cwd=nested_proj)
+        with pytest.raises(ValueError, match="untrusted config directory refused"):
+            _ = run_task(task_dir, agent="oracle", dry_run=True, root=nested_proj)
+    finally:
+        os.chmod(ww_anc, 0o755)
+
+    real_parent = tmp_path / "real_root_parent"
+    real_root = real_parent / "proj"
+    real_root.mkdir(parents=True)
+    _ = (real_root / "ria.toml").write_text("[env]\n", encoding="utf-8")
+    sym_parent = tmp_path / "sym_root_parent"
+    os.symlink(real_parent, sym_parent)
+    with pytest.raises(ValueError, match="symlink"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True, root=sym_parent / "proj")
+
+    hardlink_proj = tmp_path / "hl_proj"
+    hardlink_proj.mkdir()
+    hl_toml = hardlink_proj / "ria.toml"
+    _ = hl_toml.write_text("[env]\n", encoding="utf-8")
+    os.link(hl_toml, hardlink_proj / "ria.toml.alias")
+    with pytest.raises(ValueError, match="hardlink refused|trusted regular"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True, root=hardlink_proj)
+
+    p1 = tmp_path / "splice_p1"
+    p2 = tmp_path / "splice_p2"
+    p1.mkdir()
+    p2.mkdir()
+    _ = (p1 / "ria.toml").write_text(
+        '[env]\nSHARED_TOK = "${SHARED_TOK}"\n', encoding="utf-8"
+    )
+    _ = (p1 / ".env").write_text("SHARED_TOK=PROJ1_REAL\n", encoding="utf-8")
+    _ = (p2 / ".env").write_text("SHARED_TOK=PROJ2_SPLICED_SECRET\n", encoding="utf-8")
+    _ = (task_dir / "task.toml").write_text(
+        (task_dir / "task.toml").read_text(encoding="utf-8")
+        + '\n[environment.env]\nUSE_TOK = "${SHARED_TOK}"\n',
+        encoding="utf-8",
+    )
+
+    real_load_cfg_fd = run_mod.load_config_from_fd
+
+    def swap_after_config(dir_fd: int, root_path: Path) -> run_mod.ria_config:
+        res = real_load_cfg_fd(dir_fd, root_path)
+        _ = shutil.move(str(p1), str(tmp_path / "splice_p1_moved"))
+        _ = shutil.move(str(p2), str(p1))
+        return res
+
+    seen_env: dict[str, str] = {}
+
+    def fake_run_splice(
+        cmd: list[str],
+        *,
+        env: Mapping[str, str] | None = None,
+        cwd: Path | str | None = None,
+        stdin: object = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (cwd, stdin, check)
+        if env is not None:
+            seen_env.update(env)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("ria.run.load_config_from_fd", swap_after_config)
+    monkeypatch.setattr("ria.run.shutil.which", fake_which)
+    monkeypatch.setattr("ria.run.subprocess.run", fake_run_splice)
+    _ = run_task(task_dir, agent="oracle", dry_run=False, root=p1)
+    assert seen_env.get("SHARED_TOK") == "PROJ1_REAL"
