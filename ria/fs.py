@@ -31,7 +31,10 @@ safe_dir_open_flags = (
     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 )
 task_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-dotenv_export_re = re.compile(r"^export\s+")
+dotenv_decl_prefix_re = re.compile(r"(?:export|readonly|declare|typeset)(?=[ \t])")
+dotenv_flag_re = re.compile(r"-[A-Za-z0-9_-]+(?=[ \t]|$)")
+dotenv_assign_head_re = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
+dotenv_ident_word_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?=[ \t;\n#]|$)")
 dotenv_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
@@ -420,31 +423,64 @@ def copy_tree_checked(
         os.close(root_fd)
 
 
-def decode_double_quoted_dotenv(raw: str) -> str:
-    idx = 1
-    escaped = False
-    while idx < len(raw):
-        ch = raw[idx]
-        if escaped:
-            escaped = False
-        elif ch == "\\":
-            escaped = True
-        elif ch == '"':
-            quoted = raw[: idx + 1]
-            try:
-                parsed = cast(object, json.loads(quoted))
-                return parsed if isinstance(parsed, str) else raw[1:idx]
-            except json.JSONDecodeError:
-                return raw[1:idx]
+def read_dotenv_shell_word(text: str, idx: int) -> tuple[str, int]:
+    n = len(text)
+    out: list[str] = []
+    while idx < n:
+        ch = text[idx]
+        if ch in {" ", "\t", "\n", ";"}:
+            break
+        if ch == "#" and not out:
+            break
+        if ch == "'":
+            idx += 1
+            end = text.find("'", idx)
+            if end == -1:
+                out.append(text[idx:])
+                return "".join(out), n
+            out.append(text[idx:end])
+            idx = end + 1
+            continue
+        if ch == '"':
+            idx += 1
+            while idx < n:
+                inner = text[idx]
+                if inner == '"':
+                    idx += 1
+                    break
+                if inner == "\\" and idx + 1 < n:
+                    nxt = text[idx + 1]
+                    match nxt:
+                        case "\n":
+                            pass
+                        case "n":
+                            out.append("\n")
+                        case "r":
+                            out.append("\r")
+                        case "t":
+                            out.append("\t")
+                        case '"' | "\\" | "$" | "`":
+                            out.append(nxt)
+                        case _:
+                            out.append("\\")
+                            out.append(nxt)
+                    idx += 2
+                    continue
+                out.append(inner)
+                idx += 1
+            continue
+        if ch == "\\":
+            if idx + 1 < n:
+                nxt = text[idx + 1]
+                if nxt != "\n":
+                    out.append(nxt)
+                idx += 2
+            else:
+                idx += 1
+            continue
+        out.append(ch)
         idx += 1
-    return raw[1:]
-
-
-def decode_single_quoted_dotenv(raw: str) -> str:
-    closing = raw.find("'", 1)
-    if closing != -1:
-        return raw[1:closing]
-    return raw[1:]
+    return "".join(out), idx
 
 
 def strip_unquoted_dotenv_comment(raw: str) -> str:
@@ -454,28 +490,78 @@ def strip_unquoted_dotenv_comment(raw: str) -> str:
     return raw.rstrip()
 
 
-def parse_dotenv_value(raw_value: str) -> str:
-    stripped = raw_value.strip()
-    if not stripped:
-        return ""
-    if stripped.startswith('"'):
-        return decode_double_quoted_dotenv(stripped)
-    if stripped.startswith("'"):
-        return decode_single_quoted_dotenv(stripped)
-    return strip_unquoted_dotenv_comment(stripped)
+def first_word_has_quote_or_escape(text: str, idx: int) -> bool:
+    n = len(text)
+    pos = idx
+    while pos < n and text[pos] not in {" ", "\t", "\n", ";"}:
+        if text[pos] in {'"', "'", "\\"}:
+            return True
+        pos += 1
+    return False
 
 
 def parse_dotenv_entries(text: str) -> list[tuple[str, str]]:
+    clean = text.removeprefix("\ufeff").replace("\r\n", "\n")
+    n = len(clean)
+    idx = 0
     entries: list[tuple[str, str]] = []
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    while idx < n:
+        while idx < n and clean[idx] in {" ", "\t", "\n", ";"}:
+            idx += 1
+        if idx >= n:
+            break
+        if clean[idx] == "#":
+            nl = clean.find("\n", idx)
+            idx = n if nl == -1 else nl + 1
             continue
-        raw_key, raw_value = line.split("=", 1)
-        key = dotenv_export_re.sub("", raw_key.strip()).strip()
-        if not key or not dotenv_key_re.fullmatch(key):
-            continue
-        entries.append((key, parse_dotenv_value(raw_value)))
+
+        has_decl_prefix = False
+        decl_match = dotenv_decl_prefix_re.match(clean, idx)
+        if decl_match is not None:
+            has_decl_prefix = True
+            idx = decl_match.end()
+            while True:
+                while idx < n and clean[idx] in {" ", "\t"}:
+                    idx += 1
+                flag_match = dotenv_flag_re.match(clean, idx)
+                if flag_match is None:
+                    break
+                idx = flag_match.end()
+
+        while idx < n:
+            while idx < n and clean[idx] in {" ", "\t"}:
+                idx += 1
+            if idx >= n or clean[idx] in {"\n", ";"}:
+                break
+            if clean[idx] == "#":
+                nl = clean.find("\n", idx)
+                idx = n if nl == -1 else nl
+                break
+            head_match = dotenv_assign_head_re.match(clean, idx)
+            if head_match is None:
+                if has_decl_prefix:
+                    ident_match = dotenv_ident_word_re.match(clean, idx)
+                    if ident_match is not None:
+                        idx = ident_match.end()
+                        continue
+                nl = clean.find("\n", idx)
+                idx = n if nl == -1 else nl
+                break
+            key = head_match.group(1)
+            idx = head_match.end()
+            if idx >= n or clean[idx] == "\n":
+                entries.append((key, ""))
+                break
+            if has_decl_prefix or first_word_has_quote_or_escape(clean, idx):
+                value, idx = read_dotenv_shell_word(clean, idx)
+                entries.append((key, value))
+                continue
+            nl = clean.find("\n", idx)
+            line_end = n if nl == -1 else nl
+            value = strip_unquoted_dotenv_comment(clean[idx:line_end])
+            entries.append((key, value))
+            idx = line_end
+            break
     return entries
 
 

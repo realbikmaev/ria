@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shutil
@@ -6,6 +7,7 @@ import sys
 import time
 import tomllib
 import types
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast, override
@@ -2994,3 +2996,154 @@ class sidecar_secret_sdpa_task(task):
     )
     with pytest.raises(ValueError, match="exceeds max_bytes limit"):
         _ = stage_qa_task(task_dir, tmp_path / "qa_big")
+
+
+def test_dotenv_multiline_bom_envrc_and_env_dir_secret_scan(tmp_path: Path) -> None:
+    sample = """\ufeffDUMMY_BOM=dummy-bom-secret-1111
+DUMMY_PEM="-----BEGIN PRIVATE KEY-----
+dummy-pem-body-2221
+-----END PRIVATE KEY-----"
+DUMMY_JSON='{
+  "token": "dummy-multi-2222"
+}'
+DUMMY_EMPTY="
+dummy-line2-secret-2223
+"
+DUMMY_ESC="abc\\$def-3333"
+DUMMY_BT="abc\\`def-3334"
+DUMMY_SQ='ab'\\''secret-4444'
+DUMMY_CAT='ab'"secret-4445"
+declare -x DUMMY_DECL=dummy-decl-5551
+typeset -x DUMMY_TYPE=dummy-type-5552
+readonly DUMMY_RO=dummy-ro-5553
+export A="x" B="dummy-multi-assign-6666"
+export C=x D=dummy-unquoted-multi-6667
+"""
+    parsed = parse_dotenv(sample)
+    assert parsed["DUMMY_BOM"] == "dummy-bom-secret-1111"
+    assert "dummy-pem-body-2221" in parsed["DUMMY_PEM"]
+    assert "dummy-multi-2222" in parsed["DUMMY_JSON"]
+    assert "dummy-line2-secret-2223" in parsed["DUMMY_EMPTY"]
+    assert parsed["DUMMY_ESC"] == "abc$def-3333"
+    assert parsed["DUMMY_BT"] == "abc`def-3334"
+    assert parsed["DUMMY_SQ"] == "ab'secret-4444"
+    assert parsed["DUMMY_CAT"] == "absecret-4445"
+    assert parsed["DUMMY_DECL"] == "dummy-decl-5551"
+    assert parsed["DUMMY_TYPE"] == "dummy-type-5552"
+    assert parsed["DUMMY_RO"] == "dummy-ro-5553"
+    assert parsed["B"] == "dummy-multi-assign-6666"
+    assert parsed["D"] == "dummy-unquoted-multi-6667"
+
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    prod_dir = built.written[0]
+    _ = (prod_dir / "environment" / "ria" / ".env").write_text(sample, encoding="utf-8")
+    env_d = prod_dir / "environment" / "ria" / ".env.d"
+    env_d.mkdir()
+    _ = (env_d / "secrets.conf").write_text(
+        "CONF_KEY=dummy-envdir-secret-7777\n", encoding="utf-8"
+    )
+    instr_path = prod_dir / "instruction.md"
+    orig_instr = instr_path.read_text(encoding="utf-8")
+    for leaked in (
+        "dummy-bom-secret-1111",
+        "dummy-pem-body-2221",
+        "dummy-multi-2222",
+        "dummy-line2-secret-2223",
+        "abc$def-3333",
+        "abc`def-3334",
+        "ab'secret-4444",
+        "absecret-4445",
+        "dummy-decl-5551",
+        "dummy-type-5552",
+        "dummy-ro-5553",
+        "dummy-multi-assign-6666",
+        "dummy-unquoted-multi-6667",
+        "dummy-envdir-secret-7777",
+    ):
+        _ = instr_path.write_text(f"{orig_instr}\n{leaked}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
+            _ = stage_qa_task(prod_dir, tmp_path / "qa_leak")
+
+
+def test_qa_redacts_config_json_overrides_toml_numbers_and_encoded_needles(
+    tmp_path: Path,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"),
+        into=project / "tasks",
+        overrides=[
+            "verifier.env="
+            + json.dumps(
+                {
+                    "PLAIN_KEY": "plain-ascii-secret-2020",
+                    "ESC_KEY": 'dummy"secret\\1234',
+                    "MULTI_KEY": "dummy-line1\ndummy-line2-2020",
+                    "UNI_KEY": "dummy_caf\u00e9_2020",
+                }
+            ),
+            "verifier.container.env=" + json.dumps({"DUMMY_CENV": "dummy\tcenv-2020"}),
+            "verifier.sidecars="
+            + json.dumps(
+                {
+                    "judge": {
+                        "image": {"base": pinned_image},
+                        "env": {"DB_PASS": 'db"pass\\2020'},
+                    }
+                }
+            ),
+        ],
+        lint=False,
+    )
+    prod_dir = built.written[0]
+    toml_path = prod_dir / "task.toml"
+    _ = toml_path.write_text(
+        toml_path.read_text(encoding="utf-8")
+        + """
+[metadata.env]
+PIN = 987654
+RATE = 1234.56
+""",
+        encoding="utf-8",
+    )
+
+    qa_dir = stage_qa_task(prod_dir, tmp_path / "qa_ok")
+    mirror = qa_dir / "environment" / "task"
+    for cfg_path in (
+        mirror / "environment" / "ria" / f"{prod_dir.name}.json",
+        mirror / "tests" / "ria" / f"{prod_dir.name}.json",
+    ):
+        cfg_text = cfg_path.read_text(encoding="utf-8")
+        for leaked in (
+            "plain-ascii-secret-2020",
+            'dummy\\"secret\\\\1234',
+            "dummy-line2-2020",
+            "dummy_caf",
+            "cenv-2020",
+            "pass",
+        ):
+            assert leaked not in cfg_text, (cfg_path, leaked)
+    mirror_toml = (mirror / "task.toml").read_text(encoding="utf-8")
+    assert "987654" not in mirror_toml
+    assert "1234.56" not in mirror_toml
+
+    instr_path = prod_dir / "instruction.md"
+    orig_instr = instr_path.read_text(encoding="utf-8")
+    uni_secret = "dummy_caf\u00e9_2020"
+    raw_bytes = uni_secret.encode("utf-8")
+    encoded_variants = [
+        json.dumps("dummy-line1\ndummy-line2-2020", ensure_ascii=True)[1:-1],
+        json.dumps(uni_secret, ensure_ascii=True)[1:-1],
+        base64.b64encode(raw_bytes).decode("ascii"),
+        base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("="),
+        raw_bytes.hex(),
+        raw_bytes.hex().upper(),
+        urllib.parse.quote(uni_secret, safe=""),
+    ]
+    for encoded in encoded_variants:
+        _ = instr_path.write_text(f"{orig_instr}\n{encoded}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
+            _ = stage_qa_task(prod_dir, tmp_path / "qa_encoded_leak")

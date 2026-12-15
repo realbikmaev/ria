@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import urllib.parse
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -53,6 +55,7 @@ min_secret_scan_len = 4
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
 darwin_system_symlinks = frozenset({Path("/var"), Path("/tmp")})
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+percent_hex_re = re.compile(r"%[0-9A-F]{2}")
 dockerfile_env_or_arg_re = re.compile(
     r"^[ \t]*(ONBUILD[ \t]+)?(ENV|ARG)(?:[ \t]+(.*))?$", re.IGNORECASE
 )
@@ -127,13 +130,14 @@ def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
     for root, dirnames, filenames in os.walk(src, followlinks=False):
         base = Path(root)
         rel_base = base.relative_to(src)
+        in_secret_dir = any(is_env_secret_filename(part) for part in rel_base.parts)
         dirnames[:] = [
             name
             for name in sorted(dirnames)
             if PurePosixPath(*(rel_base / name).parts) != qa_mirror_rel_dir
         ]
         for name in sorted(filenames):
-            if not is_env_secret_filename(name):
+            if not in_secret_dir and not is_env_secret_filename(name):
                 continue
             env_path = base / name
             remaining = max_total_dotenv_bytes - total_bytes
@@ -148,9 +152,21 @@ def collect_dotenv_secret_entries(src: Path) -> list[tuple[str, str]]:
                 raise ValueError(
                     f"QA dotenv secret scan exceeds total byte cap ({max_total_dotenv_bytes})"
                 )
-            for key, value in parse_dotenv_entries(text):
-                if len(value) >= min_secret_scan_len:
-                    found.append((key, value))
+            parsed_entries = parse_dotenv_entries(text)
+            if parsed_entries:
+                for key, value in parsed_entries:
+                    if len(value) >= min_secret_scan_len:
+                        found.append((key, value))
+            elif in_secret_dir:
+                rel_label = (rel_base / name).as_posix()
+                for raw_line in text.removeprefix("\ufeff").splitlines():
+                    cleaned = raw_line.strip()
+                    if (
+                        cleaned
+                        and not cleaned.startswith("#")
+                        and len(cleaned) >= min_secret_scan_len
+                    ):
+                        found.append((rel_label, cleaned))
     return found
 
 
@@ -202,6 +218,71 @@ def scan_file_for_secrets(file_path: Path, automaton: list[ac_node]) -> str | No
     return None
 
 
+def collect_json_secret_leaves(node: object, add: Callable[[str], None]) -> None:
+    match node:
+        case dict():
+            for val in cast(dict[object, object], node).values():
+                collect_json_secret_leaves(val, add)
+        case list():
+            for elem in cast(list[object], node):
+                collect_json_secret_leaves(elem, add)
+        case str():
+            add(node)
+        case _:
+            pass
+
+
+def expand_secret_needles(val: str) -> list[bytes]:
+    candidates: list[str] = []
+    seen_str: set[str] = set()
+
+    def add_candidate(item: str) -> None:
+        if len(item) >= min_secret_scan_len and item not in seen_str:
+            seen_str.add(item)
+            candidates.append(item)
+
+    add_candidate(val)
+    if "\n" in val or "\r" in val:
+        for line in val.splitlines():
+            add_candidate(line)
+            add_candidate(line.strip())
+    stripped_val = val.strip()
+    if stripped_val.startswith(("{", "[")):
+        try:
+            parsed_json = cast(object, json.loads(stripped_val))
+        except (json.JSONDecodeError, RecursionError):
+            parsed_json = None
+        if parsed_json is not None:
+            collect_json_secret_leaves(parsed_json, add_candidate)
+
+    patterns: list[bytes] = []
+    for candidate in candidates:
+        raw_bytes = candidate.encode("utf-8")
+        b64_std = base64.b64encode(raw_bytes)
+        b64_url = base64.urlsafe_b64encode(raw_bytes)
+        hex_low = raw_bytes.hex().encode("ascii")
+        url_enc = urllib.parse.quote(candidate, safe="")
+        variants = [
+            raw_bytes,
+            json.dumps(candidate, ensure_ascii=True)[1:-1].encode("utf-8"),
+            json.dumps(candidate, ensure_ascii=False)[1:-1].encode("utf-8"),
+            b64_std,
+            b64_std.rstrip(b"="),
+            b64_url,
+            b64_url.rstrip(b"="),
+            hex_low,
+            hex_low.upper(),
+            url_enc.encode("ascii"),
+        ]
+        if "%" in url_enc:
+            lowered_url = percent_hex_re.sub(
+                lambda m: m.group(0).lower(), url_enc
+            ).encode("ascii")
+            variants.append(lowered_url)
+        patterns.extend(variants)
+    return patterns
+
+
 def verify_no_setup_secrets_leaked(
     src: Path,
     snapshot_dir: Path,
@@ -215,10 +296,10 @@ def verify_no_setup_secrets_leaked(
     for key, val in raw_entries:
         if len(val) < min_secret_scan_len:
             continue
-        encoded = val.encode("utf-8")
-        if encoded not in seen_values:
-            seen_values.add(encoded)
-            needles.append((key, encoded))
+        for encoded in expand_secret_needles(val):
+            if len(encoded) >= min_secret_scan_len and encoded not in seen_values:
+                seen_values.add(encoded)
+                needles.append((key, encoded))
     if not needles:
         return
 
@@ -310,13 +391,25 @@ def redact_toml_secret_node(
             if key in {"env", "headers"} and isinstance(value, dict):
                 env_dict = cast(dict[str, object], value)
                 for env_key, raw_val in list(env_dict.items()):
-                    if isinstance(raw_val, str) and not placeholder_env_re.fullmatch(
-                        raw_val.strip()
-                    ):
-                        if len(raw_val) >= min_secret_scan_len:
-                            redacted.append((f"{child_path}.{env_key}", raw_val))
-                        env_dict[env_key] = redacted_placeholder
-                        changed = True
+                    match raw_val:
+                        case None | bool():
+                            continue
+                        case str():
+                            if not placeholder_env_re.fullmatch(raw_val.strip()):
+                                if len(raw_val) >= min_secret_scan_len:
+                                    redacted.append(
+                                        (f"{child_path}.{env_key}", raw_val)
+                                    )
+                                env_dict[env_key] = redacted_placeholder
+                                changed = True
+                        case int() | float():
+                            val_str = str(raw_val)
+                            if len(val_str) >= min_secret_scan_len:
+                                redacted.append((f"{child_path}.{env_key}", val_str))
+                            env_dict[env_key] = redacted_placeholder
+                            changed = True
+                        case _:
+                            continue
             elif redact_toml_secret_node(value, child_path, redacted):
                 changed = True
     elif isinstance(node, list):
@@ -324,6 +417,241 @@ def redact_toml_secret_node(
             if redact_toml_secret_node(elem, f"{path}[{idx}]", redacted):
                 changed = True
     return changed
+
+
+def redact_scalar_override_secret(
+    raw_val: object,
+    *,
+    label: str,
+    redacted: list[tuple[str, str]],
+) -> tuple[object, bool]:
+    match raw_val:
+        case None | bool():
+            return raw_val, False
+        case str():
+            if not raw_val or placeholder_env_re.fullmatch(raw_val.strip()):
+                return raw_val, False
+            if len(raw_val) >= min_secret_scan_len:
+                redacted.append((label, raw_val))
+            return redacted_placeholder, True
+        case int() | float():
+            val_str = str(raw_val)
+            if len(val_str) >= min_secret_scan_len:
+                redacted.append((label, val_str))
+            return redacted_placeholder, True
+        case _:
+            return raw_val, False
+
+
+def redact_config_override_node(
+    node: object,
+    *,
+    path: str,
+    redacted: list[tuple[str, str]],
+    in_secret_map: bool = False,
+    in_image_secret: bool = False,
+) -> bool:
+    changed = False
+    match node:
+        case dict():
+            mapping = cast(dict[str, object], node)
+            if (
+                in_image_secret
+                and mapping.get("kind") == "env"
+                and isinstance(mapping.get("args"), list)
+            ):
+                args_list = cast(list[object], mapping["args"])
+                if len(args_list) == 2 and isinstance(args_list[0], str):
+                    env_key = args_list[0]
+                    if env_key != "PATH":
+                        new_val, val_changed = redact_scalar_override_secret(
+                            args_list[1],
+                            label=f"{path}.{env_key}",
+                            redacted=redacted,
+                        )
+                        if val_changed:
+                            args_list[1] = new_val
+                            changed = True
+                    return changed
+            for key, value in list(mapping.items()):
+                child_path = f"{path}.{key}"
+                if in_secret_map:
+                    if isinstance(value, (dict, list)):
+                        if redact_config_override_node(
+                            cast(object, value),
+                            path=child_path,
+                            redacted=redacted,
+                            in_secret_map=True,
+                            in_image_secret=in_image_secret,
+                        ):
+                            changed = True
+                    else:
+                        new_val, val_changed = redact_scalar_override_secret(
+                            value, label=child_path, redacted=redacted
+                        )
+                        if val_changed:
+                            mapping[key] = new_val
+                            changed = True
+                    continue
+                lower_key = str(key).lower()
+                if lower_key in {"env", "headers"}:
+                    if redact_config_override_node(
+                        value,
+                        path=child_path,
+                        redacted=redacted,
+                        in_secret_map=True,
+                        in_image_secret=in_image_secret,
+                    ):
+                        changed = True
+                    continue
+                next_img_secret = in_image_secret or lower_key in {
+                    "verifier",
+                    "sidecars",
+                }
+                if redact_config_override_node(
+                    value,
+                    path=child_path,
+                    redacted=redacted,
+                    in_secret_map=False,
+                    in_image_secret=next_img_secret,
+                ):
+                    changed = True
+        case list():
+            items = cast(list[object], node)
+            for idx, elem in enumerate(items):
+                elem_path = f"{path}[{idx}]"
+                if in_secret_map:
+                    if isinstance(elem, (dict, list)):
+                        if redact_config_override_node(
+                            cast(object, elem),
+                            path=elem_path,
+                            redacted=redacted,
+                            in_secret_map=True,
+                            in_image_secret=in_image_secret,
+                        ):
+                            changed = True
+                    else:
+                        new_val, val_changed = redact_scalar_override_secret(
+                            elem, label=elem_path, redacted=redacted
+                        )
+                        if val_changed:
+                            items[idx] = new_val
+                            changed = True
+                elif redact_config_override_node(
+                    elem,
+                    path=elem_path,
+                    redacted=redacted,
+                    in_secret_map=False,
+                    in_image_secret=in_image_secret,
+                ):
+                    changed = True
+        case _:
+            pass
+    return changed
+
+
+def redact_config_overrides_dict(
+    overrides: dict[str, object],
+    *,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+) -> bool:
+    changed = False
+    for key, value in list(overrides.items()):
+        child_path = f"{rel_label}.overrides.{key}"
+        parts = [part.lower() for part in key.split(".")]
+        has_secret_key = "env" in parts or "headers" in parts
+        if has_secret_key:
+            if isinstance(value, (dict, list)):
+                if redact_config_override_node(
+                    cast(object, value),
+                    path=child_path,
+                    redacted=redacted,
+                    in_secret_map=True,
+                    in_image_secret=True,
+                ):
+                    changed = True
+            else:
+                new_val, val_changed = redact_scalar_override_secret(
+                    value, label=child_path, redacted=redacted
+                )
+                if val_changed:
+                    overrides[key] = new_val
+                    changed = True
+            continue
+        in_img_secret = "verifier" in parts or "sidecars" in parts
+        if redact_config_override_node(
+            value,
+            path=child_path,
+            redacted=redacted,
+            in_secret_map=False,
+            in_image_secret=in_img_secret,
+        ):
+            changed = True
+    return changed
+
+
+def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
+    redacted: list[tuple[str, str]] = []
+    for stage_dir in discover_mirror_stage_dirs(snapshot_dir, verifier_only=False):
+        stage_label = stage_dir.relative_to(snapshot_dir).as_posix()
+        stage_fd = open_dir_checked(stage_dir, label=stage_label, context="QA mirror")
+        try:
+            try:
+                ria_st = os.stat("ria", dir_fd=stage_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(ria_st.st_mode):
+                raise ValueError(f"symlink refused in QA mirror: {stage_label}/ria")
+            if not stat.S_ISDIR(ria_st.st_mode):
+                continue
+            ria_fd = open_dir_checked(
+                "ria",
+                label=f"{stage_label}/ria",
+                context="QA mirror",
+                dir_fd=stage_fd,
+            )
+            try:
+                with os.scandir(ria_fd) as scanner:
+                    names = sorted(entry.name for entry in scanner)
+                for name in names:
+                    if not name.endswith(".json"):
+                        continue
+                    rel_label = f"{stage_label}/ria/{name}"
+                    entry_st = os.stat(name, dir_fd=ria_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(entry_st.st_mode):
+                        raise ValueError(f"symlink refused in QA mirror: {rel_label}")
+                    if not stat.S_ISREG(entry_st.st_mode):
+                        continue
+                    text = read_regular_text(
+                        name,
+                        max_bytes=max_metadata_file_bytes,
+                        label=rel_label,
+                        context="config json",
+                        dir_fd=ria_fd,
+                    )
+                    parsed = cast(object, json.loads(text))
+                    if not isinstance(parsed, dict):
+                        continue
+                    parsed_map = cast(dict[str, object], parsed)
+                    raw_overrides = parsed_map.get("overrides")
+                    if not isinstance(raw_overrides, dict):
+                        continue
+                    overrides_map = cast(dict[str, object], raw_overrides)
+                    if redact_config_overrides_dict(
+                        overrides_map, rel_label=rel_label, redacted=redacted
+                    ):
+                        write_regular_text_pinned(
+                            ria_fd,
+                            name,
+                            json.dumps(parsed_map, indent=2) + "\n",
+                            label=rel_label,
+                        )
+            finally:
+                os.close(ria_fd)
+        finally:
+            os.close(stage_fd)
+    return redacted
 
 
 def redact_mirror_task_toml_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
@@ -1042,9 +1370,15 @@ def mirror_task_without_secrets(resolved_dst: Path) -> Path:
         skip_dir=is_skipped_qa_mirror_dir,
     )
     toml_secrets = redact_mirror_task_toml_secrets(snapshot_dir)
+    config_secrets = redact_mirror_config_json_secrets(snapshot_dir)
     compose_secrets, custom_dockerfiles = redact_mirror_compose_secrets(snapshot_dir)
     dockerfile_secrets = sanitize_mirror_dockerfiles(snapshot_dir, custom_dockerfiles)
-    redacted_secrets = [*toml_secrets, *compose_secrets, *dockerfile_secrets]
+    redacted_secrets = [
+        *toml_secrets,
+        *config_secrets,
+        *compose_secrets,
+        *dockerfile_secrets,
+    ]
     verify_no_setup_secrets_leaked(
         resolved_dst, snapshot_dir, extra_secrets=redacted_secrets
     )
