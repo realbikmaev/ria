@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -218,9 +219,11 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        stdin: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         _ = check
+        assert stdin == subprocess.DEVNULL
         seen_cwds.append(cwd)
         if env is not None:
             seen_env.clear()
@@ -438,11 +441,13 @@ def test_run_tests_discovers_scripts_and_scores_pass_and_fail(
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        stdin: object = None,
         stdout: object = None,
         stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         _ = (env, cwd, stdout, stderr, check)
+        assert stdin == subprocess.DEVNULL
         staged = Path(cmd[cmd.index("-p") + 1])
         out_dir = Path(cmd[cmd.index("-o") + 1])
         script_body = (staged / "solution" / "solve.sh").read_text(encoding="utf-8")
@@ -491,12 +496,14 @@ def test_run_tests_runs_cases_concurrently_and_preserves_order(
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        stdin: object = None,
         stdout: object = None,
         stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         nonlocal active, peak_active
         _ = (env, cwd, stdout, stderr, check)
+        assert stdin == subprocess.DEVNULL
         with lock:
             active += 1
             peak_active = max(peak_active, active)
@@ -537,11 +544,13 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        stdin: object = None,
         stdout: object = None,
         stderr: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         _ = (env, cwd, stdout, stderr, check)
+        assert stdin == subprocess.DEVNULL
         out_dir = Path(cmd[cmd.index("-o") + 1])
         if out_dir.name.startswith("pass-"):
             write_trial_result(out_dir, reward=0.0)
@@ -555,6 +564,11 @@ def test_run_tests_flags_cheating_fail_script_and_broken_pass_script(
     suite = run_tests(task_dir, jobs=1, root=project)
     assert not suite.ok
     assert [case.passed for case in suite.cases] == [False, False]
+    assert all((case.job_dir / "harbor.log").is_file() for case in suite.cases)
+    assert all(
+        stat.S_IMODE(os.lstat(case.job_dir / "harbor.log").st_mode) == 0o600
+        for case in suite.cases
+    )
 
 
 def test_cli_lifecycle_order_and_dry_run_command(

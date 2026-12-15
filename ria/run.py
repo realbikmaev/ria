@@ -2161,7 +2161,13 @@ def run_task(
         if dry_run:
             return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
         assert harbor_cwd is not None
-        proc = subprocess.run(cmd, env=child_env, cwd=harbor_cwd, check=False)
+        proc = subprocess.run(
+            cmd,
+            env=child_env,
+            cwd=harbor_cwd,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
 
     reward, exc = read_trial_outcome(job_dir)
     return run_result(tuple(cmd), job_dir, env_keys, proc.returncode, reward, exc)
@@ -2359,7 +2365,13 @@ def run_harbor_with_optional_log(
     log_path: Path | None,
 ) -> int:
     if log_path is None:
-        return subprocess.run(cmd, env=child_env, cwd=cwd, check=False).returncode
+        return subprocess.run(
+            cmd,
+            env=child_env,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        ).returncode
     case_fd, canonical_case = open_dir_no_symlinks(
         log_path.parent,
         context="harbor log",
@@ -2387,6 +2399,7 @@ def run_harbor_with_optional_log(
                 cmd,
                 env=child_env,
                 cwd=cwd,
+                stdin=subprocess.DEVNULL,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 check=False,
@@ -2478,7 +2491,7 @@ def execute_test_cases(
     dangerously_allow_modal_compose: bool = False,
     workers: int,
 ) -> tuple[test_case_result, ...]:
-    capture_log = workers > 1
+    capture_log = True
     with tempfile.TemporaryDirectory(prefix="ria-test-") as tmp_root:
         tmp_base = Path(tmp_root)
         os.chmod(tmp_base, private_dir_mode)

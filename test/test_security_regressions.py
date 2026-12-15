@@ -1413,9 +1413,11 @@ HIJACK = "1"
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        stdin: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         _ = (env, check)
+        assert stdin == subprocess.DEVNULL
         seen_cwds.append(cwd)
         return subprocess.CompletedProcess(cmd, 0)
 
@@ -4664,9 +4666,11 @@ kwargs = {{ skip_install = true }}
         *,
         env: Mapping[str, str] | None = None,
         cwd: Path | str | None = None,
+        stdin: object = None,
         check: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         _ = (cwd, check)
+        assert stdin == subprocess.DEVNULL
         seen_cmd.extend(cmd)
         if env is not None:
             seen_env.update(env)
