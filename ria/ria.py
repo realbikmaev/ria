@@ -36,6 +36,7 @@ def cmd_build(
         bool, Parameter(negative="")
     ] = False,
     dangerously_allow_raw_dockerfile: Annotated[bool, Parameter(negative="")] = False,
+    dangerously_allow_extra_toml: Annotated[bool, Parameter(negative="")] = False,
     into: Path | None = None,
     overrides: Annotated[
         tuple[str, ...],
@@ -52,6 +53,7 @@ def cmd_build(
         with_hints=with_hints,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+        dangerously_allow_extra_toml=dangerously_allow_extra_toml,
         overrides=overrides,
     )
     print(result.gen.stats())

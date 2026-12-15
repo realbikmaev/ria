@@ -2580,6 +2580,7 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
             (
                 "--dangerously-allow-unpinned-containers",
                 "--dangerously-allow-raw-dockerfile",
+                "--dangerously-allow-extra-toml",
             ),
         ),
         (
@@ -2612,6 +2613,7 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
         ["build", "x.py", "--allow-raw-dockerfile"],
         ["build", "x.py", "--no-dangerously-allow-unpinned-containers"],
         ["build", "x.py", "--no-dangerously-allow-raw-dockerfile"],
+        ["build", "x.py", "--no-dangerously-allow-extra-toml"],
         ["run", "t", "--allow-unpinned"],
         ["run", "t", "--no-dangerously-allow-vanilla-tasks"],
         ["test", "t", "--no-dangerously-allow-vanilla-tasks"],
@@ -4035,3 +4037,76 @@ SAFE_GRADE_FLAG = "grade-flag-beta-2222"
         == 0
     )
     assert "[environment] uses unsupported key" in capsys.readouterr().err
+
+
+def test_extra_toml_requires_dangerously_allow_extra_toml(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    task_py = tmp_path / "extra_task.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class sdpa_extra(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "nvfp4 extra toml test"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base("{pinned_image}"))
+        return harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            extra_toml={{"custom": {{"note": "blackwell"}}}},
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="dangerously-allow-extra-toml"):
+        _ = build_tasks(str(task_py), into=tmp_path / "out_denied", lint=False)
+
+    _ = capsys.readouterr()
+    built = build_tasks(
+        str(task_py),
+        into=tmp_path / "out_allowed",
+        lint=False,
+        dangerously_allow_extra_toml=True,
+    )
+    err = capsys.readouterr().err
+    assert "WARNING: --dangerously-allow-extra-toml enabled for nvfp4" in err
+    assert "custom" in err
+    parsed = tomllib.loads((built.written[0] / "task.toml").read_text(encoding="utf-8"))
+    assert parsed["custom"] == {"note": "blackwell"}
+
+    bad_task_py = tmp_path / "extra_protected.py"
+    _ = bad_task_py.write_text(
+        task_py.read_text(encoding="utf-8").replace(
+            'extra_toml={"custom": {"note": "blackwell"}}',
+            'extra_toml={"agent": {"user": "root"}}',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="protected task.toml"):
+        _ = build_tasks(
+            str(bad_task_py),
+            into=tmp_path / "out_bad",
+            lint=False,
+            dangerously_allow_extra_toml=True,
+        )

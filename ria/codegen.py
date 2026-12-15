@@ -1561,7 +1561,13 @@ def render_verifier_table(spec: harbor) -> dict[str, object]:
     return table
 
 
-def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
+def render_task_toml(
+    item: task,
+    spec: harbor,
+    *,
+    task_spec: str,
+    dangerously_allow_extra_toml: bool = False,
+) -> str:
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
     validate_harbor_metadata(spec.metadata)
@@ -1605,7 +1611,16 @@ def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     }
     root["verifier"] = render_verifier_table(spec)
     if spec.extra_toml:
+        if not dangerously_allow_extra_toml:
+            raise ValueError(
+                "harbor.extra_toml is forbidden by default; remove extra_toml or pass --dangerously-allow-extra-toml"
+            )
         validate_extra_toml(spec.extra_toml)
+        keys_text = ", ".join(sorted(spec.extra_toml))
+        print(
+            f"WARNING: --dangerously-allow-extra-toml enabled for {safe_id}; merging custom extra_toml keys: {keys_text}",
+            file=sys.stderr,
+        )
         root = deep_merge(root, spec.extra_toml)
     return dump_toml(root)
 
@@ -1854,6 +1869,7 @@ def build_task(
     seed: int | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
+    dangerously_allow_extra_toml: bool = False,
 ) -> Path:
     """Emit a single vanilla Harbor `tasks/<id>/` directory."""
     safe_id = validate_task_id(item.id)
@@ -1906,7 +1922,12 @@ def build_task(
             write_regular_text_pinned(
                 stage_fd,
                 "task.toml",
-                render_task_toml(item, spec, task_spec=source.container_spec),
+                render_task_toml(
+                    item,
+                    spec,
+                    task_spec=source.container_spec,
+                    dangerously_allow_extra_toml=dangerously_allow_extra_toml,
+                ),
                 mode=file_mode,
                 overwrite=False,
                 label=str(tmp_stage / "task.toml"),
@@ -2116,6 +2137,7 @@ def build_tasks(
     lint: bool = True,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
+    dangerously_allow_extra_toml: bool = False,
     overrides: Sequence[str] = (),
 ) -> build_result:
     """Resolve a task template, enumerate tasks, emit Harbor dirs, and lint."""
@@ -2134,6 +2156,7 @@ def build_tasks(
             overrides=harbor_overrides,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+            dangerously_allow_extra_toml=dangerously_allow_extra_toml,
         )
         for item in gen.tasks
     ]

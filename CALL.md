@@ -140,6 +140,7 @@
   |---|---|---|
   | `--dangerously-allow-unpinned-containers` | `build`, `run`, `test` | Allows tag-only external image refs in Dockerfiles, `docker_image`, and Compose. |
   | `--dangerously-allow-raw-dockerfile` | `build` | Allows `image.from_dockerfile(...)` with `ria` hardening layers still applied. |
+  | `--dangerously-allow-extra-toml` | `build` | Allows non-empty `harbor.extra_toml` merges (emits loud stderr warning; still enforces `protected_extra_toml_paths`). |
   | `--dangerously-allow-vanilla-tasks` | `run`, `test` | Relaxes `ria`-specific task invariants for external Harbor tasks. Orthogonal to unpinned containers. |
 - **Strict fail-closed contract (`dangerously_allow_vanilla_tasks=False`).**
   1. `[agent]` required: explicit non-root `user` (`validate_agent_user`), finite `timeout_sec > 0`, explicit `network_mode in {"no-network", "allowlist"}` with matching validated `allowed_hosts`.
