@@ -58,7 +58,12 @@ from ria.fs import (
     write_regular_text_pinned,
 )
 from ria.generator import generator
-from ria.harbor import harbor, submission, validate_extra_toml
+from ria.harbor import (
+    harbor,
+    submission,
+    validate_extra_toml,
+    validate_harbor_metadata,
+)
 from ria.task import task
 from ria.toml import dump_toml, dump_yaml
 
@@ -1530,6 +1535,7 @@ def render_verifier_table(spec: harbor) -> dict[str, object]:
 def render_task_toml(item: task, spec: harbor, *, task_spec: str) -> str:
     assert spec.agent.user is not None
     assert spec.agent.workdir is not None
+    validate_harbor_metadata(spec.metadata)
     safe_id = validate_task_id(item.id)
     metadata: dict[str, object] = {**spec.metadata, "task_id": safe_id}
     if spec.agent.container.image.base is not None:

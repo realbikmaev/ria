@@ -40,6 +40,7 @@ from ria.fs import (
 )
 from ria.harbor import (
     has_control_chars,
+    is_blocked_host_env_key,
     validate_allowed_hosts,
 )
 from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
@@ -153,113 +154,6 @@ backend_host_env_names: dict[str, frozenset[str]] = {
         }
     ),
 }
-
-blocked_host_env_prefixes = (
-    "LD_",
-    "DYLD_",
-    "PYTHON",
-    "UV_",
-    "PIP_",
-    "GIT_",
-    "DOCKER_",
-    "COMPOSE_",
-    "MODAL_",
-    "HARBOR_",
-    "XDG_",
-    "BASH_FUNC_",
-    "NVIDIA_NAT_",
-    "LC_",
-    "AWS_",
-    "SSH_",
-    "AZURE_",
-    "GCP_",
-    "GCLOUD_",
-    "GOOGLE_CLOUD_",
-    "CLOUDFLARE_",
-    "STRIPE_",
-    "TURSO_",
-    "FLY_",
-    "SOPS_",
-    "VAULT_",
-    "OP_",
-    "BW_",
-    "NPM_",
-    "TWILIO_",
-    "SLACK_",
-    "TELEGRAM_",
-)
-blocked_host_env_names = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "SHELL",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "BASH_ENV",
-        "ENV",
-        "CDPATH",
-        "IFS",
-        "PROMPT_COMMAND",
-        "SHELLOPTS",
-        "BASHOPTS",
-        "PS4",
-        "ZDOTDIR",
-        "NODE_OPTIONS",
-        "NODE_PATH",
-        "NODE_EXTRA_CA_CERTS",
-        "PERL5OPT",
-        "PERL5LIB",
-        "RUBYOPT",
-        "RUBYLIB",
-        "JAVA_TOOL_OPTIONS",
-        "_JAVA_OPTIONS",
-        "JDK_JAVA_OPTIONS",
-        "VIRTUAL_ENV",
-        "GCONV_PATH",
-        "GLIBC_TUNABLES",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-        "SSLKEYLOGFILE",
-        "REQUESTS_CA_BUNDLE",
-        "CURL_CA_BUNDLE",
-        "CURL_HOME",
-        "NETRC",
-        "HOSTALIASES",
-        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
-        "KUBECONFIG",
-        "SBX_TOKEN_FILE",
-        "RUNTA_CONFIG",
-        "SWEAGENT_CONFIG",
-        "VIBE_API_KEY_ENV",
-        "ANTIGRAVITY_SDK_WHEEL_PATH",
-        "CODEX_AUTH_JSON_PATH",
-        "CODEX_FORCE_AUTH_JSON",
-        "GEMINI_OAUTH_CREDS_PATH",
-        "GEMINI_FORCE_OAUTH",
-        "CLAUDE_FORCE_OAUTH",
-        "CLAUDE_CONFIG_DIR",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-    }
-)
-
-
-def is_blocked_host_env_key(key: str) -> bool:
-    upper = key.upper()
-    return (
-        key in blocked_host_env_names
-        or upper in blocked_host_env_names
-        or key.startswith(blocked_host_env_prefixes)
-        or upper.startswith(blocked_host_env_prefixes)
-    )
 
 
 def validate_agent_identifier(agent: str) -> str:

@@ -52,13 +52,18 @@ restricted_ipv6_networks: tuple[ipaddress.IPv6Network, ...] = tuple(
         "::/128",
         "::1/128",
         "::ffff:0:0/96",
+        "::ffff:0:0:0/96",
         "64:ff9b::/96",
         "64:ff9b:1::/48",
         "100::/64",
         "2001::/23",
         "2001:db8::/32",
+        "2002::/16",
+        "3fff::/20",
+        "5f00::/16",
         "fc00::/7",
         "fe80::/10",
+        "fec0::/10",
         "ff00::/8",
     )
 )
@@ -75,16 +80,26 @@ blocked_allowlist_hosts = frozenset(
         "host.containers.internal",
     }
 )
-blocked_allowlist_suffixes = (".localhost", ".local", ".internal")
+blocked_allowlist_suffixes = (
+    ".localhost",
+    ".localhost.localdomain",
+    ".local",
+    ".internal",
+    ".metadata.goog",
+)
+
+reserved_metadata_keys = frozenset({"task_id", "harbor", "ria"})
 
 protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
     {
+        ("schema_version",),
         ("artifacts",),
         ("steps",),
         ("metadata", "task_id"),
         ("metadata", "harbor"),
         ("metadata", "ria"),
         ("agent", "user"),
+        ("agent", "timeout_sec"),
         ("agent", "network_mode"),
         ("agent", "allowed_hosts"),
         ("environment", "workdir"),
@@ -96,6 +111,7 @@ protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
         ("environment", "env"),
         ("verifier", "environment_mode"),
         ("verifier", "user"),
+        ("verifier", "timeout_sec"),
         ("verifier", "network_mode"),
         ("verifier", "allowed_hosts"),
         ("verifier", "collect"),
@@ -104,8 +120,120 @@ protected_extra_toml_paths: frozenset[tuple[str, ...]] = frozenset(
         ("verifier", "environment", "network_mode"),
         ("verifier", "environment", "allowed_hosts"),
         ("verifier", "environment", "docker_image"),
+        ("verifier", "environment", "env"),
+        ("verifier", "environment", "healthcheck"),
+        ("verifier", "environment", "mcp_servers"),
     }
 )
+
+blocked_host_env_prefixes = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "UV_",
+    "PIP_",
+    "GIT_",
+    "DOCKER_",
+    "COMPOSE_",
+    "MODAL_",
+    "HARBOR_",
+    "XDG_",
+    "BASH_FUNC_",
+    "NVIDIA_NAT_",
+    "LC_",
+    "AWS_",
+    "SSH_",
+    "AZURE_",
+    "GCP_",
+    "GCLOUD_",
+    "GOOGLE_CLOUD_",
+    "CLOUDFLARE_",
+    "STRIPE_",
+    "TURSO_",
+    "FLY_",
+    "SOPS_",
+    "VAULT_",
+    "OP_",
+    "BW_",
+    "NPM_",
+    "TWILIO_",
+    "SLACK_",
+    "TELEGRAM_",
+)
+blocked_host_env_names = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "ZDOTDIR",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "VIRTUAL_ENV",
+        "GCONV_PATH",
+        "GLIBC_TUNABLES",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSLKEYLOGFILE",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "CURL_HOME",
+        "NETRC",
+        "HOSTALIASES",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        "KUBECONFIG",
+        "SBX_TOKEN_FILE",
+        "RUNTA_CONFIG",
+        "SWEAGENT_CONFIG",
+        "VIBE_API_KEY_ENV",
+        "ANTIGRAVITY_SDK_WHEEL_PATH",
+        "CODEX_AUTH_JSON_PATH",
+        "CODEX_FORCE_AUTH_JSON",
+        "GEMINI_OAUTH_CREDS_PATH",
+        "GEMINI_FORCE_OAUTH",
+        "CLAUDE_FORCE_OAUTH",
+        "CLAUDE_CONFIG_DIR",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    }
+)
+
+
+def is_blocked_host_env_key(key: str) -> bool:
+    upper = key.upper()
+    return (
+        key in blocked_host_env_names
+        or upper in blocked_host_env_names
+        or key.startswith(blocked_host_env_prefixes)
+        or upper.startswith(blocked_host_env_prefixes)
+    )
+
+
 protected_extra_toml_ancestors: frozenset[tuple[str, ...]] = frozenset(
     path[:depth] for path in protected_extra_toml_paths for depth in range(1, len(path))
 )
@@ -154,6 +282,8 @@ def is_restricted_ip_address(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
     if isinstance(addr, ipaddress.IPv6Address):
+        if addr.is_site_local:
+            return True
         if addr.ipv4_mapped is not None and is_restricted_ip_address(addr.ipv4_mapped):
             return True
         if any(addr in bad for bad in restricted_ipv6_networks):
@@ -175,6 +305,8 @@ def is_restricted_ip_network(
     net: ipaddress.IPv4Network | ipaddress.IPv6Network,
 ) -> bool:
     if isinstance(net, ipaddress.IPv6Network):
+        if net.is_site_local:
+            return True
         if any(net.overlaps(bad) for bad in restricted_ipv6_networks):
             return True
     elif any(net.overlaps(bad) for bad in restricted_ipv4_networks):
@@ -192,11 +324,13 @@ def is_restricted_ip_network(
 
 
 def is_restricted_ip_or_network(raw: str) -> bool | None:
+    if "%" in raw:
+        return True
     try:
         addr = ipaddress.ip_address(raw)
     except ValueError:
         try:
-            net = ipaddress.ip_network(raw, strict=False)
+            net = ipaddress.ip_network(raw, strict=True)
         except ValueError:
             return None
         return is_restricted_ip_network(net)
@@ -337,6 +471,14 @@ def validate_stage_user(user: str | int, *, allow_root: bool) -> str | int:
 
 def validate_agent_user(user: str | int) -> str | int:
     return validate_stage_user(user, allow_root=False)
+
+
+def validate_harbor_metadata(metadata: Mapping[str, object]) -> None:
+    for key in metadata:
+        if key in reserved_metadata_keys:
+            raise ValueError(
+                f"harbor metadata cannot set reserved top-level key: {key!r}"
+            )
 
 
 def validate_extra_toml(
@@ -534,6 +676,7 @@ class harbor(BaseModel):
         verifier_workdir = validate_stage_workdir(
             self.verifier.workdir or agent_workdir, allow_system=True
         )
+        validate_harbor_metadata(self.metadata)
         validate_extra_toml(self.extra_toml)
         normalized_subs = normalize_submissions(self.submissions)
 

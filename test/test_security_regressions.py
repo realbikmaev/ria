@@ -60,6 +60,7 @@ from ria.fs import (
     tree_limits,
     write_executable,
 )
+from ria.harbor import validate_allowed_host, validate_extra_toml
 from ria.qa import (
     copy_task_tree_safe,
     sanitize_dockerfile_text,
@@ -3431,3 +3432,86 @@ class overlap_sdpa(task):
     run_harbor_lint([prod_dir])
     assert seen_stop_files == [(True, 0o600)]
     assert str(prod_dir.resolve()) not in seen_lint_args
+
+
+def test_harbor_allowlist_ipv6_scope_and_metadata_verifier_env_hardening(
+    tmp_path: Path,
+) -> None:
+    for bad_host in (
+        "fec0::1",
+        "fec0::/10",
+        "2002::/15",
+        "3ffe::/15",
+        "3000::/4",
+        "5f00::1",
+        "::ffff:0:0:1",
+        "*.metadata.goog",
+        "sub.metadata.goog",
+        "*.localhost.localdomain",
+        "sub.localhost.localdomain",
+        "2606:4700:4700::1111%eth0",
+        "2606:4700:4700::1111%a;b",
+        "2606:4700:4700::1111%eth0/64",
+        "2606:4700:4700::1111/64",
+        "1.1.1.1/8",
+    ):
+        with pytest.raises(ValueError):
+            _ = validate_allowed_host(bad_host)
+
+    assert validate_allowed_host("1.1.1.0/24") == "1.1.1.0/24"
+    assert validate_allowed_host("2606:4700:4700::/48") == "2606:4700:4700::/48"
+    assert validate_allowed_host("api.experientiallabs.ai") == "api.experientiallabs.ai"
+
+    box = container(image=image.from_base(pinned_image))
+    bad_metas: list[dict[str, object]] = [
+        {"harbor": {"lint": {"select": []}}},
+        {"ria": {"agents": ["terminus-2"]}},
+        {"task_id": "forged"},
+    ]
+    for bad_meta in bad_metas:
+        with pytest.raises(ValidationError):
+            _ = harbor(
+                agent=stage(container=box),
+                verifier=stage(container=box),
+                metadata=bad_meta,
+            )
+
+    bad_extras: list[dict[str, object]] = [
+        {"schema_version": None},
+        {"agent": {"timeout_sec": 1}},
+        {"verifier": {"timeout_sec": 1}},
+        {"verifier": {"environment": {"env": {"DOCKER_HOST": "tcp://127.0.0.1:2375"}}}},
+        {"verifier": {"environment": {"healthcheck": {"command": "true"}}}},
+        {"verifier": {"environment": {"mcp_servers": []}}},
+    ]
+    for bad_extra in bad_extras:
+        with pytest.raises(ValueError, match="protected task.toml"):
+            validate_extra_toml(bad_extra)
+
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    task_dir = built.written[0]
+    toml_path = task_dir / "task.toml"
+    orig_toml = toml_path.read_text(encoding="utf-8")
+
+    _ = toml_path.write_text(
+        orig_toml + '\n[verifier.environment.env]\nSAFE_FLAG = "1"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="strict mode"):
+        _ = run_task(task_dir, agent="oracle", dry_run=True)
+
+    _ = toml_path.write_text(
+        orig_toml
+        + '\n[verifier.environment.env]\nDOCKER_HOST = "tcp://127.0.0.1:2375"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="blocked host env key"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            dry_run=True,
+            dangerously_allow_vanilla_tasks=True,
+        )

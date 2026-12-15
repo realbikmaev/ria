@@ -24,6 +24,7 @@ from ria.fs import (
 )
 from ria.harbor import (
     has_control_chars,
+    is_blocked_host_env_key,
     validate_agent_user,
     validate_allowed_hosts,
     validate_sidecar_name,
@@ -516,6 +517,10 @@ def check_strict_verifier_table(
         violations.append(
             "task.toml [verifier.environment].docker_image is forbidden in strict mode"
         )
+    if v_env_map.get("env") is not None:
+        violations.append(
+            "task.toml [verifier.environment].env is forbidden in strict mode"
+        )
     if v_env_map.get("healthcheck") is not None:
         violations.append(
             "task.toml [verifier.environment].healthcheck is forbidden in strict mode"
@@ -802,6 +807,26 @@ def reject_non_separate_verifier_env(
         raise ValueError(
             f"task.toml {label}.env cannot inject verifier secrets when effective {label}.environment_mode is not 'separate'"
         )
+    v_env_table = verifier_map.get("environment")
+    if isinstance(v_env_table, Mapping):
+        nested_env = cast(Mapping[str, object], v_env_table).get("env")
+        if isinstance(nested_env, Mapping) and bool(
+            cast(Mapping[object, object], nested_env)
+        ):
+            raise ValueError(
+                f"task.toml {label}.environment.env cannot inject verifier secrets when effective {label}.environment_mode is not 'separate'"
+            )
+
+
+def validate_stage_env_keys(table: Mapping[str, object], *, label: str) -> None:
+    raw_env = table.get("env")
+    if not isinstance(raw_env, Mapping):
+        return
+    for key in cast(Mapping[object, object], raw_env):
+        if not isinstance(key, str) or is_blocked_host_env_key(key):
+            raise ValueError(
+                f"task.toml {label}.env cannot set blocked host env key: {key!r}"
+            )
 
 
 def validate_stage_hard_invariants(
@@ -819,6 +844,7 @@ def validate_stage_hard_invariants(
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
         validate_allowed_hosts_field(env_map, label=f"{prefix}environment")
+        validate_stage_env_keys(env_map, label=f"{prefix}environment")
         validate_docker_image_pin(
             env_map,
             label=f"{prefix}environment",
@@ -829,10 +855,12 @@ def validate_stage_hard_invariants(
         v_map = cast(Mapping[str, object], verifier_table)
         reject_non_separate_verifier_env(v_map, label=f"{prefix}verifier")
         validate_allowed_hosts_field(v_map, label=f"{prefix}verifier")
+        validate_stage_env_keys(v_map, label=f"{prefix}verifier")
         v_env_table = v_map.get("environment")
         if isinstance(v_env_table, Mapping):
             ve_map = cast(Mapping[str, object], v_env_table)
             validate_allowed_hosts_field(ve_map, label=f"{prefix}verifier.environment")
+            validate_stage_env_keys(ve_map, label=f"{prefix}verifier.environment")
             validate_docker_image_pin(
                 ve_map,
                 label=f"{prefix}verifier.environment",
