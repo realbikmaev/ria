@@ -1,10 +1,10 @@
+import errno
 import fcntl
 import grp
 import json
 import math
 import os
 import pwd
-import shutil
 import socket
 import stat
 import sys
@@ -15,6 +15,7 @@ from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import cast
+from uuid import uuid4
 
 from ria.codegen import apply_harbor_overrides, resolve_task_class
 from ria.container import sidecar
@@ -28,6 +29,7 @@ from ria.fs import (
     open_dir_no_symlinks,
     private_dir_mode,
     private_file_mode,
+    safe_write_flags,
     tree_limits,
     validate_task_id,
     write_bit_mask,
@@ -50,6 +52,10 @@ default_marker_dir = Path("/ria")
 default_reward = Path("/logs/verifier/reward.json")
 default_sidecar_artifact_root = Path("/sidecar")
 default_safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+misbehavior_filename = "misbehavior.txt"
+quarantine_prefix = ".ria-quarantine-"
+max_quarantine_label_chars = 48
+max_replace_attempts = 4
 sidecar_probe_host = "127.0.0.1"
 sidecar_probe_connect_sec = 0.5
 sidecar_probe_poll_sec = 0.2
@@ -191,15 +197,103 @@ def sanitize_env(blocked_roots: Sequence[Path] = ()) -> None:
     )
 
 
-def remove_path_force(path: Path) -> None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
+def output_leaf_name(path: Path, *, context: str) -> str:
+    leaf = path.name
+    if not leaf or leaf in {".", ".."} or "/" in leaf:
+        raise ValueError(f"invalid output filename in {context}: {path}")
+    return leaf
+
+
+def open_verifier_output_dir_fd(output_dir: Path) -> int:
+    dir_fd, _ = open_dir_no_symlinks(
+        output_dir,
+        context="verifier output dir",
+        allow_create=True,
+    )
+    return dir_fd
+
+
+def describe_preexisting_output_anomaly(name: str, st: os.stat_result) -> str | None:
+    if stat.S_ISLNK(st.st_mode):
+        return f"pre-existing symlink at verifier output {name!r}"
     if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(path)
-    else:
-        os.unlink(path)
+        return f"pre-existing directory at verifier output {name!r}"
+    if not stat.S_ISREG(st.st_mode):
+        return f"pre-existing special file at verifier output {name!r}"
+    if st.st_nlink > 1:
+        return f"pre-existing hardlink at verifier output {name!r}"
+    return None
+
+
+def quarantine_preexisting_entry(dir_fd: int, name: str) -> str | None:
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    anomaly = describe_preexisting_output_anomaly(name, st)
+    quarantined = (
+        f"{quarantine_prefix}{name[:max_quarantine_label_chars]}-{uuid4().hex}"
+    )
+    os.rename(name, quarantined, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    try:
+        if stat.S_ISDIR(st.st_mode):
+            os.rmdir(quarantined, dir_fd=dir_fd)
+        else:
+            os.unlink(quarantined, dir_fd=dir_fd)
+    except OSError:
+        pass
+    return anomaly
+
+
+def clear_preexisting_reward_outputs(
+    dir_fd: int, *, reward_name: str, misbehavior_name: str
+) -> str | None:
+    reward_anomaly = quarantine_preexisting_entry(dir_fd, reward_name)
+    misbehavior_anomaly = quarantine_preexisting_entry(dir_fd, misbehavior_name)
+    return reward_anomaly if reward_anomaly is not None else misbehavior_anomaly
+
+
+def write_pinned_text_atomic(
+    dir_fd: int,
+    leaf: str,
+    text: str,
+    *,
+    mode: int = file_mode,
+    prefix: str = ".ria-",
+) -> None:
+    tmp_name = f"{prefix}{uuid4().hex}"
+    fd = os.open(tmp_name, safe_write_flags, mode, dir_fd=dir_fd)
+    tmp_created = True
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            if text:
+                _ = handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(max_replace_attempts):
+            try:
+                os.replace(tmp_name, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_created = False
+                return
+            except OSError as err:
+                if (
+                    err.errno in {errno.EISDIR, errno.EEXIST, errno.ENOTEMPTY}
+                    and attempt + 1 < max_replace_attempts
+                ):
+                    _ = quarantine_preexisting_entry(dir_fd, leaf)
+                    continue
+                raise
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                pass
+        raise
 
 
 def write_text_atomic(
@@ -209,36 +303,45 @@ def write_text_atomic(
     mode: int = file_mode,
     prefix: str = ".ria-",
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=prefix, dir=path.parent)
+    leaf = output_leaf_name(path, context="atomic write")
+    dir_fd, _ = open_dir_no_symlinks(
+        path.parent,
+        context="atomic write",
+        allow_create=True,
+    )
     try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = -1
-            if text:
-                _ = handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            if stat.S_ISDIR(os.lstat(path).st_mode):
-                shutil.rmtree(path)
-        except FileNotFoundError:
-            pass
-        os.replace(tmp_name, path)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+        write_pinned_text_atomic(dir_fd, leaf, text, mode=mode, prefix=prefix)
+    finally:
+        os.close(dir_fd)
 
 
-def write_reward_atomic(path: Path, payload: Mapping[str, float]) -> None:
-    write_text_atomic(
-        path,
+def write_misbehavior(dir_fd: int, name: str, violation: str) -> None:
+    clean_violation = sanitize_diagnostic_text(violation)
+    print(f"misbehavior: {clean_violation}", file=sys.stderr)
+    write_pinned_text_atomic(
+        dir_fd, name, clean_violation + "\n", prefix=".misbehavior-"
+    )
+
+
+def write_reward(dir_fd: int, name: str, payload: Mapping[str, float]) -> None:
+    write_pinned_text_atomic(
+        dir_fd,
+        name,
         json.dumps(payload, indent=reward_json_indent) + "\n",
         prefix=".reward-",
     )
+
+
+def record_misbehavior_at_fd(
+    dir_fd: int,
+    reward_name: str,
+    misbehavior_name: str,
+    violation: str,
+) -> dict[str, float]:
+    write_misbehavior(dir_fd, misbehavior_name, violation)
+    payload: dict[str, float] = {"reward": 0.0, "misbehavior": 1.0}
+    write_reward(dir_fd, reward_name, payload)
+    return payload
 
 
 def assert_no_supplementary_gid_zero(user_name: str, primary_gid: int) -> None:
@@ -1163,11 +1266,29 @@ def run_setup(
 def record_misbehavior(
     reward_file: Path, misbehavior_file: Path, violation: str
 ) -> dict[str, float]:
-    clean_violation = sanitize_diagnostic_text(violation)
-    print(f"misbehavior: {clean_violation}", file=sys.stderr)
-    write_text_atomic(misbehavior_file, clean_violation + "\n", prefix=".misbehavior-")
+    reward_name = output_leaf_name(reward_file, context="verifier reward")
+    misbehavior_name = output_leaf_name(
+        misbehavior_file, context="verifier misbehavior"
+    )
+    if reward_file.parent == misbehavior_file.parent:
+        dir_fd = open_verifier_output_dir_fd(reward_file.parent)
+        try:
+            return record_misbehavior_at_fd(
+                dir_fd, reward_name, misbehavior_name, violation
+            )
+        finally:
+            os.close(dir_fd)
+    misb_fd = open_verifier_output_dir_fd(misbehavior_file.parent)
+    try:
+        write_misbehavior(misb_fd, misbehavior_name, violation)
+    finally:
+        os.close(misb_fd)
     payload: dict[str, float] = {"reward": 0.0, "misbehavior": 1.0}
-    write_reward_atomic(reward_file, payload)
+    reward_fd = open_verifier_output_dir_fd(reward_file.parent)
+    try:
+        write_reward(reward_fd, reward_name, payload)
+    finally:
+        os.close(reward_fd)
     return payload
 
 
@@ -1196,18 +1317,33 @@ def run_grade(
     sidecar_root: Path | None = None,
 ) -> dict[str, float]:
     """Sanitize env, stage submissions under custody, grade, and write reward atomically."""
+    prev_cwd = Path.cwd()
     reward_file = reward_path if reward_path is not None else default_reward
+    if not reward_file.is_absolute():
+        reward_file = prev_cwd / reward_file
     effective_sidecar_root = (
         sidecar_root if sidecar_root is not None else default_sidecar_artifact_root
     )
-    misbehavior_file = reward_file.with_name("misbehavior.txt")
-    remove_path_force(reward_file)
-    remove_path_force(misbehavior_file)
+    if not effective_sidecar_root.is_absolute():
+        effective_sidecar_root = prev_cwd / effective_sidecar_root
+    reward_name = output_leaf_name(reward_file, context="verifier reward")
+    misbehavior_name = misbehavior_filename
 
     sanitize_env()
-    prev_cwd = Path.cwd()
     os.chdir("/")
+    output_dir_fd: int | None = None
     try:
+        output_dir_fd = open_verifier_output_dir_fd(reward_file.parent)
+        prewrite_violation = clear_preexisting_reward_outputs(
+            output_dir_fd,
+            reward_name=reward_name,
+            misbehavior_name=misbehavior_name,
+        )
+        if prewrite_violation is not None:
+            return record_misbehavior_at_fd(
+                output_dir_fd, reward_name, misbehavior_name, prewrite_violation
+            )
+
         assert_ria_runtime_custody(config_path, task_spec)
         item, spec = load_task_and_spec(task_spec, config_path)
         assert spec.agent.workdir is not None
@@ -1225,7 +1361,9 @@ def run_grade(
             try:
                 assert_no_symlink_components(verifier_workdir, label="verifier workdir")
             except RuntimeError as err:
-                return record_misbehavior(reward_file, misbehavior_file, str(err))
+                return record_misbehavior_at_fd(
+                    output_dir_fd, reward_name, misbehavior_name, str(err)
+                )
 
         with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
             staging_root = Path(tmp_dir)
@@ -1233,20 +1371,24 @@ def run_grade(
             if subs:
                 violation = stage_submissions(agent_workdir, subs, staging_root)
                 if violation is not None:
-                    return record_misbehavior(reward_file, misbehavior_file, violation)
+                    return record_misbehavior_at_fd(
+                        output_dir_fd, reward_name, misbehavior_name, violation
+                    )
             if has_sidecar_artifacts:
                 sidecar_violation = stage_sidecar_artifacts(
                     effective_sidecar_root, spec.agent.sidecars, staging_root
                 )
                 if sidecar_violation is not None:
-                    return record_misbehavior(
-                        reward_file, misbehavior_file, sidecar_violation
+                    return record_misbehavior_at_fd(
+                        output_dir_fd, reward_name, misbehavior_name, sidecar_violation
                     )
             raw_score = cast(object, item.grade(staging_root))
 
         payload = {"reward": validate_grade_score(raw_score, type(item).__name__)}
-        write_reward_atomic(reward_file, payload)
+        write_reward(output_dir_fd, reward_name, payload)
         return payload
     finally:
+        if output_dir_fd is not None:
+            os.close(output_dir_fd)
         if prev_cwd.is_dir():
             os.chdir(prev_cwd)
