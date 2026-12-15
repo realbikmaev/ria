@@ -38,6 +38,13 @@ agy_unset_env_names: tuple[str, ...] = (
 cached_oauth_cls: dict[str, type] = {}
 root_safe_path_prefix = "PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH"
 oauth_token_filename = "antigravity-oauth-token"
+no_python_sentinel = "__RIA_NO_PYTHON__"
+
+
+def is_no_python_result(result: object) -> bool:
+    rc = cast(int, read_attr(result, "return_code"))
+    out = (cast(str | None, read_attr(result, "stdout")) or "").strip()
+    return rc == 127 or out == no_python_sentinel
 
 
 def validate_remote_agent_identity(
@@ -189,7 +196,8 @@ finally:
         [
             root_safe_path_prefix,
             'py=""',
-            'if [ -x /opt/ria/bin/python ] && [ "$(stat -L -c \'%u\' /opt/ria/bin/python 2>/dev/null || echo 1)" -eq 0 ]; then py=/opt/ria/bin/python; elif command -v python3 >/dev/null 2>&1; then py="$(command -v python3)"; else exit 127; fi',
+            'if [ -x /opt/ria/bin/python ] && [ "$(stat -L -c \'%u\' /opt/ria/bin/python 2>/dev/null || echo 1)" -eq 0 ]; then py=/opt/ria/bin/python; elif [ -x /usr/bin/python3 ] && [ "$(stat -L -c \'%u\' /usr/bin/python3 2>/dev/null || echo 1)" -eq 0 ]; then py=/usr/bin/python3; elif [ -x /usr/local/bin/python3 ] && [ "$(stat -L -c \'%u\' /usr/local/bin/python3 2>/dev/null || echo 1)" -eq 0 ] && [ "$(stat -c \'%u\' /usr/local/bin 2>/dev/null || echo 1)" -eq 0 ]; then m="$(stat -c \'%a\' /usr/local/bin 2>/dev/null || echo 777)"; case "$m" in *[2367]?|*[2367]) ;; *) py=/usr/local/bin/python3 ;; esac; fi',
+            f"if [ -z \"$py\" ]; then printf '%s\\n' {shlex.quote(no_python_sentinel)}; exit 0; fi",
             f'"$py" -I -c {shlex.quote(body)} {shlex.quote(remote_home)} {uid} {gid} {shlex.quote(oauth_token_filename)}',
         ]
     )
@@ -366,7 +374,7 @@ def build_antigravity_oauth_cls() -> type:
             ),
         )
         prep_rc = cast(int, read_attr(prep_res, "return_code"))
-        if prep_rc == 127:
+        if is_no_python_result(prep_res):
             _ = await acall_attr(
                 self,
                 "exec_as_agent",
@@ -412,7 +420,7 @@ def build_antigravity_oauth_cls() -> type:
                 ),
             )
             custody_rc = cast(int, read_attr(custody_res, "return_code"))
-            if custody_rc == 127:
+            if is_no_python_result(custody_res):
                 custody_res = await acall_attr(
                     self,
                     "exec_as_root",
@@ -533,7 +541,7 @@ def build_antigravity_oauth_cls() -> type:
                         remote_home, uid=uid, gid=gid, action="cleanup"
                     ),
                 )
-                if cast(int, read_attr(cleanup_res, "return_code")) == 127:
+                if is_no_python_result(cleanup_res):
                     _ = await acall_attr(
                         self,
                         "exec_as_agent",

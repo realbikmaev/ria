@@ -6286,12 +6286,14 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
+    import shlex
     import types
     from collections.abc import Callable, Coroutine
 
     from ria.agy_oauth import (
         build_antigravity_oauth_cls,
         cached_oauth_cls,
+        no_python_sentinel,
         read_attr,
         render_pinned_token_action_command,
         render_pre_upload_agy_attest_command,
@@ -6336,8 +6338,11 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
         str(sym_home), uid=os.getuid(), gid=os.getgid(), action="cleanup"
     )
     assert cleanup_cmd.startswith(root_safe_path_prefix)
+    assert "/usr/local/bin/python3" in cleanup_cmd
+    assert no_python_sentinel in cleanup_cmd
+    py_suffix = cleanup_cmd.split('"$py" -I -c ', 1)[1]
     cleanup_proc = subprocess.run(
-        ["/bin/sh", "-c", cleanup_cmd],
+        ["/bin/sh", "-c", f"{shlex.quote(sys.executable)} -I -c {py_suffix}"],
         check=False,
         capture_output=True,
         text=True,
@@ -6354,8 +6359,9 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
     real_cleanup = render_pinned_token_action_command(
         str(real_home), uid=os.getuid(), gid=os.getgid(), action="cleanup"
     )
+    real_py_suffix = real_cleanup.split('"$py" -I -c ', 1)[1]
     real_proc = subprocess.run(
-        ["/bin/sh", "-c", real_cleanup],
+        ["/bin/sh", "-c", f"{shlex.quote(sys.executable)} -I -c {real_py_suffix}"],
         check=False,
         capture_output=True,
         text=True,
@@ -6364,7 +6370,6 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
     assert not real_tok.exists()
 
     events: list[tuple[str, str]] = []
-    root_cleanup_rc = 127
 
     class fake_res:
         def __init__(self, return_code: int = 0, stdout: str = "") -> None:
@@ -6442,7 +6447,7 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
         _ = (self, environment)
         events.append(("root", command))
         if "sys.exit(0)" in command:
-            return fake_res(root_cleanup_rc, "")
+            return fake_res(0, f"{no_python_sentinel}\n")
         return fake_res(0, "")
 
     fake_base = type(
