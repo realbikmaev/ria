@@ -22,9 +22,9 @@ from ria.compose import (
     validate_compose_local_path,
 )
 from ria.container import (
-    extract_heredoc_delimiters,
-    find_heredoc_closing_line,
-    parse_dockerfile_directives,
+    env_key_re,
+    is_dockerfile_name,
+    parse_dockerfile,
 )
 from ria.fs import (
     copy_chunk_bytes,
@@ -53,8 +53,10 @@ min_secret_scan_len = 4
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
 darwin_system_symlinks = frozenset({Path("/var"), Path("/tmp")})
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
-dockerfile_env_re = re.compile(r"^\s*(ONBUILD\s+)?ENV\s+(.+)$", re.IGNORECASE)
-dockerfile_legacy_env_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$")
+dockerfile_env_or_arg_re = re.compile(
+    r"^[ \t]*(ONBUILD[ \t]+)?(ENV|ARG)(?:[ \t]+(.*))?$", re.IGNORECASE
+)
+dockerfile_legacy_env_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)[ \t]+(.+)$")
 redacted_placeholder = "<redacted>"
 safe_overwrite_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 
@@ -435,37 +437,183 @@ def unquote_scalar_literal(raw: str) -> str:
     return cleaned
 
 
-def split_dockerfile_env_pairs(body: str) -> list[tuple[str, str]] | None:
-    try:
-        tokens = shlex.split(body, posix=True)
-    except ValueError:
-        return None
-    if not tokens or "=" not in tokens[0]:
-        return None
-    pairs: list[tuple[str, str]] = []
-    for tok in tokens:
-        if "=" not in tok:
+def tokenize_dockerfile_words(body: str, *, escape_char: str) -> list[str] | None:
+    tokens: list[str] = []
+    n = len(body)
+    idx = 0
+    while idx < n:
+        while idx < n and body[idx] in {" ", "\t"}:
+            idx += 1
+        if idx >= n:
+            break
+        chars: list[str] = []
+        in_single = False
+        in_double = False
+        while idx < n:
+            ch = body[idx]
+            if in_single:
+                if ch == "'":
+                    in_single = False
+                else:
+                    chars.append(ch)
+                idx += 1
+                continue
+            if in_double:
+                if ch == escape_char and idx + 1 < n:
+                    nxt = body[idx + 1]
+                    if nxt in {'"', escape_char, "$"}:
+                        chars.append(nxt)
+                    else:
+                        chars.append(ch)
+                        chars.append(nxt)
+                    idx += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                    idx += 1
+                    continue
+                chars.append(ch)
+                idx += 1
+                continue
+            if ch in {" ", "\t"}:
+                break
+            if ch == "'":
+                in_single = True
+                idx += 1
+                continue
+            if ch == '"':
+                in_double = True
+                idx += 1
+                continue
+            if ch == escape_char:
+                if idx + 1 >= n:
+                    return None
+                chars.append(body[idx + 1])
+                idx += 2
+                continue
+            chars.append(ch)
+            idx += 1
+        if in_single or in_double:
             return None
-        key, val = tok.split("=", 1)
-        pairs.append((key, val))
-    return pairs
+        tokens.append("".join(chars))
+    return tokens
 
 
-def redact_dockerfile_env_line(
+def record_unparseable_dockerfile_secrets(
+    body: str,
+    *,
+    label: str,
+    redacted: list[tuple[str, str]],
+) -> None:
+    cleaned = body.strip()
+    if len(cleaned) >= min_secret_scan_len:
+        redacted.append((label, cleaned))
+    for frag in cleaned.split():
+        if "=" in frag:
+            key_part, rhs = frag.split("=", 1)
+            val_label = f"{label}.{key_part}" if key_part else label
+            if len(rhs) >= min_secret_scan_len:
+                redacted.append((val_label, rhs))
+            stripped = rhs.strip("'\"")
+            if stripped != rhs and len(stripped) >= min_secret_scan_len:
+                redacted.append((val_label, stripped))
+        else:
+            if len(frag) >= min_secret_scan_len:
+                redacted.append((label, frag))
+            stripped = frag.strip("'\"")
+            if stripped != frag and len(stripped) >= min_secret_scan_len:
+                redacted.append((label, stripped))
+    legacy = dockerfile_legacy_env_re.match(cleaned)
+    if legacy is not None:
+        key_part, rhs = legacy.groups()
+        if len(rhs) >= min_secret_scan_len:
+            redacted.append((f"{label}.{key_part}", rhs))
+        stripped = rhs.strip("'\"")
+        if stripped != rhs and len(stripped) >= min_secret_scan_len:
+            redacted.append((f"{label}.{key_part}", stripped))
+
+
+def split_first_raw_word(body: str) -> str:
+    idx = 0
+    n = len(body)
+    while idx < n and body[idx] not in {" ", "\t"}:
+        idx += 1
+    return body[:idx]
+
+
+def redact_dockerfile_env_or_arg_line(
     logical_line: str,
+    *,
+    escape_char: str,
     rel_label: str,
     redacted: list[tuple[str, str]],
 ) -> tuple[str, bool]:
-    match = dockerfile_env_re.match(logical_line)
+    match = dockerfile_env_or_arg_re.match(logical_line)
     if match is None:
         return logical_line, False
     prefix = "ONBUILD " if match.group(1) else ""
-    body = match.group(2).strip()
-    pairs = split_dockerfile_env_pairs(body)
-    if pairs is not None:
+    opcode = match.group(2).upper()
+    body = (match.group(3) or "").strip(" \t")
+    if not body:
+        return f"# {redacted_placeholder}", True
+
+    if opcode == "ARG":
+        tokens = tokenize_dockerfile_words(body, escape_char=escape_char)
+        if tokens is None or not tokens:
+            record_unparseable_dockerfile_secrets(
+                body, label=f"{rel_label}.ARG", redacted=redacted
+            )
+            return f"# {redacted_placeholder}", True
         changed = False
         rendered: list[str] = []
-        for key, val in pairs:
+        for tok in tokens:
+            if "=" not in tok:
+                if not env_key_re.fullmatch(tok):
+                    record_unparseable_dockerfile_secrets(
+                        body, label=f"{rel_label}.ARG", redacted=redacted
+                    )
+                    return f"# {redacted_placeholder}", True
+                rendered.append(tok)
+                continue
+            key, val = tok.split("=", 1)
+            if not env_key_re.fullmatch(key):
+                record_unparseable_dockerfile_secrets(
+                    body, label=f"{rel_label}.ARG", redacted=redacted
+                )
+                return f"# {redacted_placeholder}", True
+            if val and not placeholder_env_re.fullmatch(val.strip()):
+                if len(val) >= min_secret_scan_len:
+                    redacted.append((f"{rel_label}.ARG.{key}", val))
+                rendered.append(f'{key}="{redacted_placeholder}"')
+                changed = True
+            else:
+                rendered.append(f"{key}={json.dumps(val)}")
+        if changed:
+            return f"{prefix}ARG " + " ".join(rendered), True
+        return logical_line, False
+
+    first_word = split_first_raw_word(body)
+    if "=" in first_word:
+        tokens = tokenize_dockerfile_words(body, escape_char=escape_char)
+        if tokens is None or not tokens:
+            record_unparseable_dockerfile_secrets(
+                body, label=f"{rel_label}.ENV", redacted=redacted
+            )
+            return f"# {redacted_placeholder}", True
+        changed = False
+        rendered = []
+        for tok in tokens:
+            if "=" not in tok:
+                record_unparseable_dockerfile_secrets(
+                    body, label=f"{rel_label}.ENV", redacted=redacted
+                )
+                return f"# {redacted_placeholder}", True
+            key, val = tok.split("=", 1)
+            if not env_key_re.fullmatch(key):
+                record_unparseable_dockerfile_secrets(
+                    body, label=f"{rel_label}.ENV", redacted=redacted
+                )
+                return f"# {redacted_placeholder}", True
             if key != "PATH" and val and not placeholder_env_re.fullmatch(val.strip()):
                 if len(val) >= min_secret_scan_len:
                     redacted.append((f"{rel_label}.ENV.{key}", val))
@@ -479,12 +627,17 @@ def redact_dockerfile_env_line(
 
     legacy = dockerfile_legacy_env_re.match(body)
     if legacy is None:
-        return logical_line, False
+        record_unparseable_dockerfile_secrets(
+            body, label=f"{rel_label}.ENV", redacted=redacted
+        )
+        return f"# {redacted_placeholder}", True
     key, raw_val = legacy.groups()
     val = unquote_scalar_literal(raw_val)
     if key != "PATH" and val and not placeholder_env_re.fullmatch(val.strip()):
         if len(val) >= min_secret_scan_len:
             redacted.append((f"{rel_label}.ENV.{key}", val))
+        if raw_val != val and len(raw_val) >= min_secret_scan_len:
+            redacted.append((f"{rel_label}.ENV.{key}", raw_val))
         return f'{prefix}ENV {key}="{redacted_placeholder}"', True
     return logical_line, False
 
@@ -497,58 +650,47 @@ def sanitize_dockerfile_text(
     redact_env: bool,
     redacted: list[tuple[str, str]],
 ) -> tuple[str, bool]:
-    clean_text = text.removeprefix("\ufeff")
-    raw_lines = clean_text.splitlines()
-    escape_char, _, start_idx = parse_dockerfile_directives(raw_lines)
-    out_lines: list[str] = list(raw_lines[:start_idx])
+    parsed = parse_dockerfile(text)
+    out_lines: list[str] = []
     changed = False
-    idx = start_idx
-    while idx < len(raw_lines):
-        line = raw_lines[idx]
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#"):
-            out_lines.append(line)
-            idx += 1
+    for entry in parsed.entries:
+        if entry.kind == "passthrough":
+            out_lines.extend(entry.raw_lines)
             continue
-        group = [line]
-        combined = stripped
-        while combined.rstrip().endswith(escape_char) and idx + 1 < len(raw_lines):
-            idx += 1
-            nxt = raw_lines[idx]
-            group.append(nxt)
-            nxt_stripped = nxt.strip()
-            if not nxt_stripped or nxt_stripped.startswith("#"):
-                continue
-            before_escape = combined.rstrip()[:-1]
-            sep = "" if before_escape.endswith("=") else " "
-            combined = f"{before_escape}{sep}{nxt_stripped}"
-        delims = extract_heredoc_delimiters(combined)
-        heredoc_lines: list[str] = []
-        cursor = idx + 1
-        for delim, strip_tabs in delims:
-            close_idx = find_heredoc_closing_line(
-                raw_lines, cursor, delim, strip_tabs=strip_tabs
-            )
-            if close_idx is not None:
-                heredoc_lines.extend(raw_lines[cursor : close_idx + 1])
-                cursor = close_idx + 1
-        if strip_dotenv_copy and is_dotenv_copy_line(combined):
+        if strip_dotenv_copy and is_dotenv_copy_line(entry.logical_line):
             changed = True
-            idx = cursor
             continue
         if redact_env:
-            rewritten, line_changed = redact_dockerfile_env_line(
-                combined, rel_label, redacted
+            rewritten, line_changed = redact_dockerfile_env_or_arg_line(
+                entry.logical_line,
+                escape_char=parsed.escape_char,
+                rel_label=rel_label,
+                redacted=redacted,
             )
             if line_changed:
                 out_lines.append(rewritten)
                 changed = True
             else:
-                out_lines.extend(group)
+                out_lines.extend(entry.raw_lines)
         else:
-            out_lines.extend(group)
-        out_lines.extend(heredoc_lines)
-        idx = cursor
+            out_lines.extend(entry.raw_lines)
+        if entry.heredoc_unclosed:
+            if redact_env:
+                out_lines.append(f"# {redacted_placeholder}")
+                changed = True
+            elif strip_dotenv_copy:
+                filtered = [
+                    line
+                    for line in entry.heredoc_lines
+                    if not is_dotenv_copy_line(line)
+                ]
+                if len(filtered) != len(entry.heredoc_lines):
+                    changed = True
+                out_lines.extend(filtered)
+            else:
+                out_lines.extend(entry.heredoc_lines)
+        else:
+            out_lines.extend(entry.heredoc_lines)
     rendered = "\n".join(out_lines) + "\n" if out_lines else ""
     return rendered, changed
 
@@ -616,7 +758,6 @@ def redact_compose_build_value(
     *,
     stage_dir: Path,
     rel_label: str,
-    is_verifier: bool,
     redacted: list[tuple[str, str]],
     custom_dockerfiles: list[tuple[Path, str, str, bool]],
 ) -> bool:
@@ -624,7 +765,7 @@ def redact_compose_build_value(
         ctx = validate_compose_local_path(
             value, filename=rel_label, label="build context"
         )
-        custom_dockerfiles.append((stage_dir, ctx, "Dockerfile", is_verifier))
+        custom_dockerfiles.append((stage_dir, ctx, "Dockerfile", True))
         return False
     if not isinstance(value, dict):
         raise TypeError(f"{rel_label} build directive must be a path or mapping")
@@ -643,9 +784,9 @@ def redact_compose_build_value(
         df_rel = validate_compose_local_path(
             raw_df, filename=rel_label, label="build.dockerfile"
         )
-        custom_dockerfiles.append((stage_dir, ctx, df_rel, is_verifier))
+        custom_dockerfiles.append((stage_dir, ctx, df_rel, True))
     elif raw_inline is None and ctx != ".":
-        custom_dockerfiles.append((stage_dir, ctx, "Dockerfile", is_verifier))
+        custom_dockerfiles.append((stage_dir, ctx, "Dockerfile", True))
 
     changed = False
     raw_args = build_map.get("args")
@@ -660,7 +801,7 @@ def redact_compose_build_value(
             raw_inline,
             rel_label=f"{rel_label}.dockerfile_inline",
             strip_dotenv_copy=True,
-            redact_env=is_verifier,
+            redact_env=True,
             redacted=redacted,
         )
         if inline_changed:
@@ -674,7 +815,6 @@ def redact_compose_ast_node(
     *,
     stage_dir: Path,
     rel_label: str,
-    is_verifier: bool,
     redacted: list[tuple[str, str]],
     custom_dockerfiles: list[tuple[Path, str, str, bool]],
 ) -> bool:
@@ -695,7 +835,6 @@ def redact_compose_ast_node(
                         value,
                         stage_dir=stage_dir,
                         rel_label=rel_label,
-                        is_verifier=is_verifier,
                         redacted=redacted,
                         custom_dockerfiles=custom_dockerfiles,
                     ):
@@ -705,7 +844,6 @@ def redact_compose_ast_node(
                     value,
                     stage_dir=stage_dir,
                     rel_label=rel_label,
-                    is_verifier=is_verifier,
                     redacted=redacted,
                     custom_dockerfiles=custom_dockerfiles,
                 ):
@@ -716,7 +854,6 @@ def redact_compose_ast_node(
                     elem,
                     stage_dir=stage_dir,
                     rel_label=rel_label,
-                    is_verifier=is_verifier,
                     redacted=redacted,
                     custom_dockerfiles=custom_dockerfiles,
                 ):
@@ -733,7 +870,6 @@ def redact_mirror_compose_secrets(
     custom_dockerfiles: list[tuple[Path, str, str, bool]] = []
     for stage_dir in discover_mirror_stage_dirs(snapshot_dir, verifier_only=False):
         stage_label = stage_dir.relative_to(snapshot_dir).as_posix()
-        is_verifier = is_verifier_stage_dir(stage_dir)
         stage_fd = open_dir_checked(stage_dir, label=stage_label, context="QA mirror")
         try:
             for filename in compose_filenames:
@@ -754,7 +890,6 @@ def redact_mirror_compose_secrets(
                     parsed,
                     stage_dir=stage_dir,
                     rel_label=rel_label,
-                    is_verifier=is_verifier,
                     redacted=redacted,
                     custom_dockerfiles=custom_dockerfiles,
                 )
@@ -777,7 +912,6 @@ def collect_sidecar_mirror_dockerfiles(
     *,
     stage_dir: Path,
     stage_label: str,
-    is_verifier: bool,
     targets: dict[tuple[Path, tuple[str, ...]], bool],
 ) -> None:
     try:
@@ -816,14 +950,12 @@ def collect_sidecar_mirror_dockerfiles(
                 with os.scandir(svc_fd) as svc_scanner:
                     df_names = sorted(entry.name for entry in svc_scanner)
                 for df_name in df_names:
-                    if not (
-                        df_name == "Dockerfile" or df_name.startswith("Dockerfile.")
-                    ):
+                    if not is_dockerfile_name(df_name):
                         continue
                     df_st = os.stat(df_name, dir_fd=svc_fd, follow_symlinks=False)
                     if stat.S_ISREG(df_st.st_mode):
                         key = (stage_dir, ("sidecar", service_name, df_name))
-                        targets[key] = targets.get(key, False) or is_verifier
+                        targets[key] = True
             finally:
                 os.close(svc_fd)
     finally:
@@ -843,30 +975,30 @@ def sanitize_mirror_dockerfiles(
             with os.scandir(stage_fd) as scanner:
                 names = sorted(entry.name for entry in scanner)
             for name in names:
-                if not (name == "Dockerfile" or name.startswith("Dockerfile.")):
+                if not is_dockerfile_name(name):
                     continue
                 entry_st = os.stat(name, dir_fd=stage_fd, follow_symlinks=False)
                 if stat.S_ISREG(entry_st.st_mode):
                     key = (stage_dir, (name,))
-                    targets[key] = targets.get(key, False) or is_verifier
+                    should_redact = is_verifier or name != "Dockerfile"
+                    targets[key] = targets.get(key, False) or should_redact
             collect_sidecar_mirror_dockerfiles(
                 stage_fd,
                 stage_dir=stage_dir,
                 stage_label=stage_label,
-                is_verifier=is_verifier,
                 targets=targets,
             )
         finally:
             os.close(stage_fd)
 
-    for stage_dir, ctx_rel, df_rel, is_verifier in custom_dockerfiles:
+    for stage_dir, ctx_rel, df_rel, should_redact in custom_dockerfiles:
         stage_label = stage_dir.relative_to(snapshot_dir).as_posix()
         parts = tuple(compose_relative_parts(ctx_rel, df_rel, subdir_label=stage_label))
         key = (stage_dir, parts)
-        targets[key] = targets.get(key, False) or is_verifier
+        targets[key] = targets.get(key, False) or should_redact
 
     redacted: list[tuple[str, str]] = []
-    for (stage_dir, parts), is_verifier in sorted(
+    for (stage_dir, parts), should_redact in sorted(
         targets.items(), key=lambda item: (str(item[0][0]), item[0][1])
     ):
         stage_label = stage_dir.relative_to(snapshot_dir).as_posix()
@@ -878,7 +1010,7 @@ def sanitize_mirror_dockerfiles(
             ) as parent_fd:
                 text = read_regular_text(
                     parts[-1],
-                    max_bytes=max_task_tree_bytes,
+                    max_bytes=max_metadata_file_bytes,
                     label=rel_label,
                     context="Dockerfile",
                     dir_fd=parent_fd,
@@ -887,7 +1019,7 @@ def sanitize_mirror_dockerfiles(
                     text,
                     rel_label=rel_label,
                     strip_dotenv_copy=True,
-                    redact_env=is_verifier,
+                    redact_env=should_redact,
                     redacted=redacted,
                 )
                 if changed:
@@ -931,7 +1063,11 @@ def append_qa_layers_to_dockerfile(
 ) -> None:
     container_task_path = PurePosixPath(workdir, "task").as_posix()
     dockerfile_path = resolved_dst / "environment" / "Dockerfile"
-    prod_dockerfile = dockerfile_path.read_text(encoding="utf-8").rstrip()
+    prod_dockerfile = read_regular_text(
+        dockerfile_path,
+        max_bytes=max_metadata_file_bytes,
+        context="Dockerfile",
+    ).rstrip()
     qa_lines = [
         "USER root",
         f"COPY task/ {container_task_path}/",

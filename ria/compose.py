@@ -25,6 +25,7 @@ yaml_forbidden_leading_chars = frozenset("&*!%@`|>")
 yaml_space_chars = frozenset({" ", "\t"})
 yaml_quote_start_prev_chars = frozenset({"", ":", ",", "{", "["})
 max_yaml_flow_depth = 16
+max_json_compose_depth = 32
 compose_allowed_service_keys = frozenset(
     {"image", "build", "environment", "command", "deploy"}
 )
@@ -610,6 +611,22 @@ def try_extract_json_compose_body(text: str) -> str | None:
     return None
 
 
+def check_json_depth(node: object, *, filename: str, depth: int = 0) -> None:
+    if depth > max_json_compose_depth:
+        raise ValueError(
+            f"{filename} exceeds JSON nesting cap ({max_json_compose_depth})"
+        )
+    match node:
+        case dict():
+            for value in cast(dict[object, object], node).values():
+                check_json_depth(value, filename=filename, depth=depth + 1)
+        case list():
+            for item in cast(list[object], node):
+                check_json_depth(item, filename=filename, depth=depth + 1)
+        case _:
+            pass
+
+
 def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, object]:
     """Parse a strict JSON or YAML Compose manifest into a plain Python mapping."""
     json_body = try_extract_json_compose_body(compose_text)
@@ -629,9 +646,15 @@ def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, obj
             )
         except json.JSONDecodeError as err:
             raise ValueError(f"{filename} is not valid JSON Compose manifest") from err
+        except RecursionError as err:
+            raise ValueError(
+                f"{filename} exceeds JSON nesting cap ({max_json_compose_depth})"
+            ) from err
         if not isinstance(parsed, dict):
             raise ValueError(f"{filename} root must be a mapping")
-        return cast(dict[str, object], parsed)
+        parsed_map = cast(dict[str, object], parsed)
+        check_json_depth(parsed_map, filename=filename)
+        return parsed_map
 
     lines = preprocess_yaml_lines(compose_text, filename=filename)
     if not lines:
@@ -660,7 +683,11 @@ def validate_compose_local_path(raw: str, *, filename: str, label: str) -> str:
     ):
         raise ValueError(f"{filename} {label} must stay inside task directory: {raw!r}")
     parts = cleaned.split("/")
-    if ".." in parts or "~" in parts:
+    if (
+        ".." in parts
+        or "~" in parts
+        or any(part.lower().endswith(".git") for part in parts)
+    ):
         raise ValueError(f"{filename} {label} cannot escape task directory: {raw!r}")
     return cleaned
 

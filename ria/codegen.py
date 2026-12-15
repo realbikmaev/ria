@@ -25,7 +25,13 @@ from ria.agent import (
     render_agent_post_user_layers,
     render_agent_runtime_layers,
 )
-from ria.container import container, dockerfile_unpinned_refs, image, sidecar
+from ria.container import (
+    container,
+    dockerfile_unpinned_refs,
+    dockerfile_unpinned_refs_text,
+    image,
+    sidecar,
+)
 from ria.fs import (
     copy_regular_file,
     copy_tree_checked,
@@ -448,6 +454,23 @@ def copy_venv_files(venv_dir: Path, dst_dir: Path) -> None:
     )
 
 
+def ensure_dockerfile_text_pinned(
+    text: str,
+    *,
+    label: str,
+    dangerously_allow_unpinned_containers: bool = False,
+) -> None:
+    unpinned = dockerfile_unpinned_refs_text(text)
+    if not unpinned:
+        return
+    refs = ", ".join(repr(ref) for ref in unpinned)
+    msg = f"{label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
+    if dangerously_allow_unpinned_containers:
+        warnings.warn(msg, stacklevel=4)
+        return
+    raise ValueError(f"{msg} or pass --dangerously-allow-unpinned-containers")
+
+
 def ensure_image_pinned(
     img: image,
     *,
@@ -455,9 +478,14 @@ def ensure_image_pinned(
     dangerously_allow_unpinned_containers: bool = False,
 ) -> None:
     if img.base is not None:
-        if img.is_pinned:
+        unpinned = img.unpinned_refs()
+        if not unpinned:
             return
-        msg = f"{label} {img.base!r} is unpinned; pin an @sha256:<digest>"
+        if unpinned == (img.base,):
+            msg = f"{label} {img.base!r} is unpinned; pin an @sha256:<digest>"
+        else:
+            refs = ", ".join(repr(ref) for ref in unpinned)
+            msg = f"{label} has unpinned image ref(s): {refs}; pin an @sha256:<digest>"
         if dangerously_allow_unpinned_containers:
             warnings.warn(msg, stacklevel=4)
             return
@@ -668,9 +696,13 @@ def prepare_context_and_dockerfile(
                 f"RUN chmod 0600 /ria/{task_id}.json",
             ]
         )
-        _ = (context_dir / "Dockerfile").write_text(
-            raw_text + "\n" + "\n".join(tail) + "\n", encoding="utf-8"
+        rendered = raw_text + "\n" + "\n".join(tail) + "\n"
+        ensure_dockerfile_text_pinned(
+            rendered,
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         )
+        _ = (context_dir / "Dockerfile").write_text(rendered, encoding="utf-8")
         return
 
     ensure_image_pinned(
@@ -708,9 +740,13 @@ def prepare_context_and_dockerfile(
             f"RUN chmod 0600 /ria/{task_id}.json",
         ]
     )
-    _ = (context_dir / "Dockerfile").write_text(
-        "\n".join(lines) + "\n", encoding="utf-8"
+    rendered = "\n".join(lines) + "\n"
+    ensure_dockerfile_text_pinned(
+        rendered,
+        label=label,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
     )
+    _ = (context_dir / "Dockerfile").write_text(rendered, encoding="utf-8")
 
 
 def build_sidecar_service_entry(
@@ -740,7 +776,13 @@ def build_sidecar_service_entry(
             max_bytes=source_copy_limits.max_bytes,
             context="Dockerfile",
         ).rstrip()
-        _ = (sidecar_ctx / "Dockerfile").write_text(raw_text + "\n", encoding="utf-8")
+        rendered = raw_text + "\n"
+        ensure_dockerfile_text_pinned(
+            rendered,
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
+        _ = (sidecar_ctx / "Dockerfile").write_text(rendered, encoding="utf-8")
         service["build"] = {"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}
     elif sc.image.steps:
         ensure_image_pinned(
@@ -755,9 +797,13 @@ def build_sidecar_service_entry(
             f"FROM {sc.image.base}",
             *stage_image_steps(sc.image, sidecar_ctx),
         ]
-        _ = (sidecar_ctx / "Dockerfile").write_text(
-            "\n".join(df_lines) + "\n", encoding="utf-8"
+        rendered = "\n".join(df_lines) + "\n"
+        ensure_dockerfile_text_pinned(
+            rendered,
+            label=label,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         )
+        _ = (sidecar_ctx / "Dockerfile").write_text(rendered, encoding="utf-8")
         service["build"] = {"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}
     else:
         ensure_image_pinned(

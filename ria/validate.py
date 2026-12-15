@@ -14,7 +14,7 @@ from ria.codegen import (
     render_verifier_test_sh,
 )
 from ria.compose import compose_filenames, parse_compose_manifest
-from ria.container import dockerfile_unpinned_refs, is_digest_pinned_ref
+from ria.container import dockerfile_unpinned_refs_text, is_digest_pinned_ref
 from ria.fs import (
     exec_bit_mask,
     max_metadata_file_bytes,
@@ -94,6 +94,11 @@ def check_strict_network_fields(
     return mode, hosts
 
 
+def dir_contains_exact_name(dir_fd: int, name: str) -> bool:
+    with os.scandir(dir_fd) as scanner:
+        return any(entry.name == name for entry in scanner)
+
+
 def check_regular_file_at(
     base_fd: int, rel_parts: Sequence[str], *, label: str, require_exec: bool = False
 ) -> str | None:
@@ -101,6 +106,8 @@ def check_regular_file_at(
     cur_fd = base_fd
     try:
         for segment in rel_parts[:-1]:
+            if not dir_contains_exact_name(cur_fd, segment):
+                return f"missing or invalid directory for {label}"
             try:
                 cur_fd = open_dir_checked(
                     segment, label=label, context="task bundle", dir_fd=cur_fd
@@ -108,6 +115,8 @@ def check_regular_file_at(
             except (FileNotFoundError, ValueError, OSError):
                 return f"missing or invalid directory for {label}"
             opened_fds.append(cur_fd)
+        if not dir_contains_exact_name(cur_fd, rel_parts[-1]):
+            return f"missing required file: {label}"
         try:
             st = os.stat(rel_parts[-1], dir_fd=cur_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -122,6 +131,18 @@ def check_regular_file_at(
     finally:
         for fd in reversed(opened_fds):
             os.close(fd)
+
+
+def check_non_canonical_dockerfile_case(
+    stage_fd: int, *, stage_label: str, violations: list[str]
+) -> None:
+    with os.scandir(stage_fd) as scanner:
+        names = sorted(entry.name for entry in scanner)
+    for name in names:
+        if name.lower() == "dockerfile" and name != "Dockerfile":
+            violations.append(
+                f"non-canonical Dockerfile case forbidden in strict mode: {stage_label}/{name}"
+            )
 
 
 def check_dir_at(base_fd: int, rel_parts: Sequence[str], *, label: str) -> str | None:
@@ -542,6 +563,9 @@ def check_strict_bundle_structure(
             check_non_canonical_compose_files(
                 env_fd, stage_label="environment", violations=violations
             )
+            check_non_canonical_dockerfile_case(
+                env_fd, stage_label="environment", violations=violations
+            )
             try:
                 _ = os.stat(
                     canonical_compose_filename, dir_fd=env_fd, follow_symlinks=False
@@ -589,15 +613,19 @@ def check_strict_bundle_structure(
         check_non_canonical_compose_files(
             tests_fd, stage_label="tests", violations=violations
         )
+        check_non_canonical_dockerfile_case(
+            tests_fd, stage_label="tests", violations=violations
+        )
         test_sh_err = check_regular_file_at(
             tests_fd, ("test.sh",), label="tests/test.sh", require_exec=True
         )
         has_verifier_df = False
-        try:
-            vdf_st = os.stat("Dockerfile", dir_fd=tests_fd, follow_symlinks=False)
-            has_verifier_df = stat.S_ISREG(vdf_st.st_mode)
-        except FileNotFoundError:
-            pass
+        if dir_contains_exact_name(tests_fd, "Dockerfile"):
+            try:
+                vdf_st = os.stat("Dockerfile", dir_fd=tests_fd, follow_symlinks=False)
+                has_verifier_df = stat.S_ISREG(vdf_st.st_mode)
+            except FileNotFoundError:
+                pass
         has_verifier_compose = False
         try:
             _ = os.stat(
@@ -835,17 +863,31 @@ def validate_task_hard_invariants(
                 )
     if not dangerously_allow_unpinned_containers:
         for subdir_label, sub_dir in stage_dirs:
-            df_path = sub_dir / "Dockerfile"
+            stage_fd = open_dir_checked(
+                sub_dir, label=subdir_label, context=f"task {subdir_label}"
+            )
             try:
-                _ = os.lstat(df_path)
-            except FileNotFoundError:
-                continue
-            unpinned = dockerfile_unpinned_refs(df_path)
-            if unpinned:
-                refs = ", ".join(repr(ref) for ref in unpinned)
-                raise ValueError(
-                    f"{subdir_label}/Dockerfile has unpinned image ref(s): {refs}; pin an @sha256:<digest> or pass --dangerously-allow-unpinned-containers"
-                )
+                with os.scandir(stage_fd) as scanner:
+                    names = sorted(entry.name for entry in scanner)
+                for name in names:
+                    if name.lower() != "dockerfile":
+                        continue
+                    rel_label = f"{subdir_label}/{name}"
+                    df_text = read_regular_text(
+                        name,
+                        max_bytes=max_metadata_file_bytes,
+                        label=rel_label,
+                        context="Dockerfile",
+                        dir_fd=stage_fd,
+                    )
+                    unpinned = dockerfile_unpinned_refs_text(df_text)
+                    if unpinned:
+                        refs = ", ".join(repr(ref) for ref in unpinned)
+                        raise ValueError(
+                            f"{rel_label} has unpinned image ref(s): {refs}; pin an @sha256:<digest> or pass --dangerously-allow-unpinned-containers"
+                        )
+            finally:
+                os.close(stage_fd)
 
 
 def emit_vanilla_warning_banner(task_dir: Path, violations: Sequence[str]) -> None:
