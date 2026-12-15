@@ -1285,7 +1285,8 @@ HIJACK = "1"
     child_task.mkdir()
     with pytest.raises(ValueError, match="untrusted ancestor config refused"):
         _ = find_project_root(child_task, cwd=world_dir)
-    assert load_config(world_dir) == ria_config()
+    with pytest.raises(ValueError, match="untrusted config directory refused"):
+        _ = load_config(world_dir)
 
     peer_pass = world_dir / "peer_pkg" / "test" / "pass"
     peer_pass.mkdir(parents=True)
@@ -2259,15 +2260,18 @@ SAFE_ALIAS = "${HF_TOKEN}"
     with monkeypatch.context() as mp:
         mp.setattr("ria.fs.is_user_private_group", fake_non_upg)
         assert not is_trusted_config_file(cfg_path)
-        assert load_config(proj) == ria_config()
-        assert load_dotenv_map(dotenv_path) == {}
+        with pytest.raises(ValueError, match="untrusted config file refused"):
+            _ = load_config(proj)
+        with pytest.raises(ValueError, match="untrusted config file refused"):
+            _ = load_dotenv_map(dotenv_path)
         with pytest.raises(ValueError, match="trusted regular ria.toml"):
             _ = run_task(task_dir, agent="oracle", dry_run=True, root=proj)
 
         os.chmod(cfg_path, 0o644)
         os.chmod(proj, 0o775)
         assert not is_trusted_config_dir(proj)
-        assert load_config(proj) == ria_config()
+        with pytest.raises(ValueError, match="untrusted config directory refused"):
+            _ = load_config(proj)
 
         mp.setattr("ria.fs.is_user_private_group", fake_upg)
         os.chmod(cfg_path, 0o664)
@@ -2282,7 +2286,11 @@ SAFE_ALIAS = "${HF_TOKEN}"
     real_cfg = tmp_path / "outside.toml"
     _ = real_cfg.write_text('[env]\nA = "1"\n', encoding="utf-8")
     os.symlink(real_cfg, sym_proj / "ria.toml")
-    assert load_config(sym_proj) == ria_config()
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = load_config(sym_proj)
+    os.symlink(real_cfg, sym_proj / ".env")
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = load_dotenv_map(sym_proj / ".env")
 
 
 def test_call4_cwd_root_discovery_blocked_env_sources_and_collisions(
@@ -3523,7 +3531,7 @@ def test_harbor_allowlist_ipv6_scope_and_metadata_verifier_env_hardening(
         + '\n[verifier.environment.env]\nDOCKER_HOST = "tcp://127.0.0.1:2375"\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="blocked host env key"):
+    with pytest.raises(ValueError, match="restricted env key"):
         _ = run_task(
             task_dir,
             agent="oracle",
@@ -4631,3 +4639,65 @@ kwargs = {{ skip_install = true }}
     assert file_mode_val == 0o600
     assert "class AntigravityOAuthCli(AntigravityCli):" in adapter_src
     _ = compile(adapter_src, "ria_agy_oauth.py", "exec")
+
+
+def test_p0_endpoint_secret_redaction_stage_env_parity_and_shell_sidecar_scrub(
+    tmp_path: Path,
+) -> None:
+    task_dir = write_minimal_task(tmp_path / "p0_proj", "nvfp4")
+    secret_tok = "sk-secret-endpoint-sentinel-8888"
+    for leaky_url in (
+        f"http://user:{secret_tok}@api.openai.com/v1",
+        f"https://10.0.0.1/v1?key={secret_tok}",
+        f"https://api.openai.com/v1?key={secret_tok} bad",
+    ):
+        bad_preset = agent_preset(
+            agent="terminus-2", env={"OPENAI_BASE_URL": leaky_url}
+        )
+        with pytest.raises(ValueError) as exc_info:
+            _ = build_harbor_command(
+                task_dir,
+                tmp_path / "job_ep",
+                bad_preset,
+                env_backend="docker",
+                model=None,
+                effort=None,
+                lookup_env={},
+            )
+        assert secret_tok not in str(exc_info.value)
+
+    base = image.from_base(pinned_image)
+    box = container(image=base)
+    with pytest.raises(ValidationError, match="restricted env key"):
+        _ = stage(container=box, env={"AWS_REGION": "us-east-1"})
+    with pytest.raises(ValidationError, match="restricted env key"):
+        _ = stage(container=container(image=base, env={"GITHUB_TOKEN": "x"}))
+
+    model_info_proj = init_project("sdpa", into=tmp_path)
+    _ = (model_info_proj / "ria.toml").write_text(
+        """[agent.term_mi]
+agent = "terminus-2"
+model = "openai/gpt-6.2-sol"
+kwargs = { model_info = "x" }
+""",
+        encoding="utf-8",
+    )
+    built = build_tasks(
+        str(model_info_proj / "sdpa" / "task.py"),
+        into=model_info_proj / "tasks",
+        lint=False,
+    )
+    with pytest.raises(ValueError, match="not allowed for 'terminus-2'"):
+        _ = run_task(
+            built.written[0], agent="term_mi", dry_run=True, root=model_info_proj
+        )
+
+    test_sh = render_verifier_test_sh(
+        ria_bin="/opt/ria/bin/ria",
+        task_spec="/ria/src/sdpa/task.py:sdpa",
+        task_id="nvfp4",
+        agent_workdir="/home/agent",
+        verifier_workdir="/home/agent",
+    )
+    assert "ria_blocked_sidecar=/sidecar" in test_sh
+    assert "BASH_ENV" in test_sh and "PYTHON" in test_sh

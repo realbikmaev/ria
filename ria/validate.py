@@ -29,11 +29,11 @@ from ria.fs import (
 )
 from ria.harbor import (
     has_control_chars,
-    is_blocked_host_env_key,
     sidecar_artifact_root,
     validate_agent_user,
     validate_allowed_hosts,
     validate_sidecar_name,
+    validate_stage_env_key,
     validate_stage_user,
     validate_stage_workdir,
 )
@@ -1024,10 +1024,11 @@ def validate_stage_env_keys(table: Mapping[str, object], *, label: str) -> None:
     if not isinstance(raw_env, Mapping):
         return
     for key in cast(Mapping[object, object], raw_env):
-        if not isinstance(key, str) or is_blocked_host_env_key(key):
-            raise ValueError(
-                f"task.toml {label}.env cannot set blocked host env key: {key!r}"
-            )
+        match key:
+            case str():
+                _ = validate_stage_env_key(key, label=f"task.toml {label}.env")
+            case _:
+                raise ValueError(f"task.toml {label}.env key must be a string: {key!r}")
 
 
 def validate_modal_agent_user(agent_map: Mapping[str, object], *, label: str) -> None:

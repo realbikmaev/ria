@@ -59,7 +59,10 @@ from ria.fs import (
 )
 from ria.generator import generator
 from ria.harbor import (
+    dangerous_env_names,
+    dangerous_env_prefixes,
     harbor,
+    sidecar_artifact_root,
     submission,
     validate_extra_toml,
     validate_harbor_metadata,
@@ -1640,20 +1643,29 @@ def render_verifier_test_sh(
     quoted_verifier_wd = shlex.quote(
         verifier_workdir if verifier_workdir != "/" else agent_workdir
     )
+    quoted_sidecar_root = shlex.quote(sidecar_artifact_root.as_posix())
+    scrub_tokens = " ".join(
+        [
+            *(f'"${{!{prefix}@}}"' for prefix in dangerous_env_prefixes),
+            *sorted(dangerous_env_names),
+        ]
+    )
     return f"""#!/bin/bash -p
 set -euo pipefail
 builtin cd /
 while IFS= read -r ria_fn; do
   builtin unset -f "$ria_fn" 2>/dev/null || true
 done < <(compgen -A function)
-for var in "${{!LD_@}}" "${{!PYTHON@}}" "${{!BASH_FUNC_@}}" BASH_ENV ENV CDPATH IFS TMPDIR TEMP TMP SHELLOPTS BASHOPTS PS4; do
+for var in {scrub_tokens}; do
   builtin unset "$var" 2>/dev/null || true
 done
 export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1
 ria_blocked_agent={quoted_agent_wd}
 ria_blocked_verifier={quoted_verifier_wd}
+ria_blocked_sidecar={quoted_sidecar_root}
 ria_blocked_agent_real="$(cd -P -- "$ria_blocked_agent" 2>/dev/null && pwd -P || printf '%s' "$ria_blocked_agent")"
 ria_blocked_verifier_real="$(cd -P -- "$ria_blocked_verifier" 2>/dev/null && pwd -P || printf '%s' "$ria_blocked_verifier")"
+ria_blocked_sidecar_real="$(cd -P -- "$ria_blocked_sidecar" 2>/dev/null && pwd -P || printf '%s' "$ria_blocked_sidecar")"
 ria_stat=""
 if [[ -x /usr/bin/stat ]]; then
   ria_stat=/usr/bin/stat
@@ -1671,11 +1683,14 @@ while IFS= read -r -d ':' ria_dir; do
   [[ "$ria_dir" == /* ]] || continue
   [[ "$ria_dir" == "$ria_blocked_agent" || "$ria_dir" == "$ria_blocked_agent/"* ]] && continue
   [[ "$ria_dir" == "$ria_blocked_verifier" || "$ria_dir" == "$ria_blocked_verifier/"* ]] && continue
+  [[ "$ria_dir" == "$ria_blocked_sidecar" || "$ria_dir" == "$ria_blocked_sidecar/"* ]] && continue
   ria_resolved="$(cd -P -- "$ria_dir" 2>/dev/null && pwd -P)" || continue
   [[ "$ria_resolved" == "$ria_blocked_agent" || "$ria_resolved" == "$ria_blocked_agent/"* ]] && continue
   [[ "$ria_resolved" == "$ria_blocked_agent_real" || "$ria_resolved" == "$ria_blocked_agent_real/"* ]] && continue
   [[ "$ria_resolved" == "$ria_blocked_verifier" || "$ria_resolved" == "$ria_blocked_verifier/"* ]] && continue
   [[ "$ria_resolved" == "$ria_blocked_verifier_real" || "$ria_resolved" == "$ria_blocked_verifier_real/"* ]] && continue
+  [[ "$ria_resolved" == "$ria_blocked_sidecar" || "$ria_resolved" == "$ria_blocked_sidecar/"* ]] && continue
+  [[ "$ria_resolved" == "$ria_blocked_sidecar_real" || "$ria_resolved" == "$ria_blocked_sidecar_real/"* ]] && continue
   if [[ -n "$ria_stat" ]]; then
     ria_meta="$("$ria_stat" "$ria_stat_fmt" "$ria_stat_spec" "$ria_resolved" 2>/dev/null)" || continue
     ria_uid="${{ria_meta%% *}}"

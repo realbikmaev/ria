@@ -232,6 +232,23 @@ blocked_host_env_names = frozenset(
 )
 
 
+dangerous_env_prefixes = ("LD_", "PYTHON", "BASH_FUNC_")
+dangerous_env_names = frozenset(
+    {
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "IFS",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+    }
+)
+
+
 def is_blocked_host_env_key(key: str) -> bool:
     upper = key.upper()
     return (
@@ -240,6 +257,13 @@ def is_blocked_host_env_key(key: str) -> bool:
         or key.startswith(blocked_host_env_prefixes)
         or upper.startswith(blocked_host_env_prefixes)
     )
+
+
+def validate_stage_env_key(key: str, *, label: str) -> str:
+    clean = validate_env_key(key, label=label)
+    if is_blocked_host_env_key(clean):
+        raise ValueError(f"{label} cannot set restricted env key: {clean!r}")
+    return clean
 
 
 protected_extra_toml_ancestors: frozenset[tuple[str, ...]] = frozenset(
@@ -621,8 +645,10 @@ class stage(BaseModel):
             )
         if self.workdir is not None:
             _ = validate_stage_workdir(self.workdir, allow_system=True)
+        for key in self.container.env:
+            _ = validate_stage_env_key(key, label="container env var")
         for key in self.env:
-            _ = validate_env_key(key, label="stage env var")
+            _ = validate_stage_env_key(key, label="stage env var")
         _ = validate_allowed_hosts(self.hosts)
         validate_stage_sidecars(self.sidecars)
         return self

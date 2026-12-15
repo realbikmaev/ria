@@ -31,6 +31,8 @@ from ria.fs import (
     write_bit_mask,
 )
 from ria.harbor import (
+    dangerous_env_names,
+    dangerous_env_prefixes,
     default_submission_max_bytes,
     default_submission_max_depth,
     default_submission_max_files,
@@ -53,21 +55,6 @@ max_misbehavior_chars = 512
 byte_escape_limit = 0x100
 bmp_escape_limit = 0x10000
 unsafe_diagnostic_categories = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-dangerous_env_prefixes = ("LD_", "PYTHON", "BASH_FUNC_")
-dangerous_env_names = frozenset(
-    {
-        "BASH_ENV",
-        "ENV",
-        "CDPATH",
-        "IFS",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "SHELLOPTS",
-        "BASHOPTS",
-        "PS4",
-    }
-)
 
 
 def default_marker_for(run_phase: phase) -> Path:

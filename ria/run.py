@@ -110,7 +110,6 @@ strict_agent_allowed_kwargs: dict[str, frozenset[str]] = {
     "terminus-2": frozenset(
         {
             "record_terminal_session",
-            "model_info",
             "max_episodes",
             "parser_name",
             "disable_web_search",
@@ -663,13 +662,13 @@ def validate_public_endpoint_url(
         or any(ch.isspace() for ch in raw_val)
         or "\\" in raw_val
     ):
-        raise ValueError(f"invalid endpoint URL in env var {key!r}: {raw_val!r}")
+        raise ValueError(
+            f"invalid endpoint URL in env var {key!r}: must be a clean https URL without whitespace or control chars"
+        )
     parse_target = (
         f"https://{raw_val}" if allow_bare_host and "://" not in raw_val else raw_val
     )
     parsed = urllib.parse.urlsplit(parse_target)
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
-        raise ValueError(f"endpoint URL in env var {key!r} must use https: {raw_val!r}")
     if (
         parsed.username is not None
         or parsed.password is not None
@@ -678,22 +677,20 @@ def validate_public_endpoint_url(
         raise ValueError(
             f"endpoint URL in env var {key!r} cannot contain embedded credentials"
         )
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"endpoint URL in env var {key!r} must use https")
     if parsed.netloc.endswith(":"):
-        raise ValueError(
-            f"endpoint URL in env var {key!r} cannot have an empty port: {raw_val!r}"
-        )
+        raise ValueError(f"endpoint URL in env var {key!r} cannot have an empty port")
     try:
         port = parsed.port
-    except ValueError as err:
-        raise ValueError(
-            f"invalid endpoint port in env var {key!r}: {raw_val!r}"
-        ) from err
+    except ValueError:
+        raise ValueError(f"invalid endpoint port in env var {key!r}") from None
     if port is not None and (port < min_port or port > max_port):
-        raise ValueError(f"invalid endpoint port in env var {key!r}: {raw_val!r}")
+        raise ValueError(f"invalid endpoint port in env var {key!r}")
     hostname = parsed.hostname
     if not hostname or "*" in hostname or "[" in parsed.netloc or "]" in parsed.netloc:
         raise ValueError(
-            f"endpoint URL in env var {key!r} must specify a valid hostname: {raw_val!r}"
+            f"endpoint URL in env var {key!r} must specify a valid hostname"
         )
     try:
         _ = ipaddress.ip_address(hostname)
@@ -701,7 +698,7 @@ def validate_public_endpoint_url(
         pass
     else:
         raise ValueError(
-            f"endpoint URL in env var {key!r} must use a hostname, not an IP literal: {raw_val!r}"
+            f"endpoint URL in env var {key!r} must use a hostname, not an IP literal ({hostname!r})"
         )
     _ = validate_allowed_host(hostname)
     if resolve_dns:
@@ -863,11 +860,11 @@ def read_trusted_config_text(
 ) -> str | None:
     try:
         dir_fd = open_dir_checked(directory, label=str(directory), context=context)
-    except (FileNotFoundError, ValueError, OSError):
+    except FileNotFoundError:
         return None
     try:
         if not is_trusted_config_dir_stat(os.fstat(dir_fd)):
-            return None
+            raise ValueError(f"untrusted config directory refused: {directory}")
         label = str(directory / filename)
         try:
             with open_regular_file_checked(
@@ -878,7 +875,7 @@ def read_trusted_config_text(
                 dir_fd=dir_fd,
             ) as (reader, file_st):
                 if not is_trusted_config_file_stat(file_st):
-                    return None
+                    raise ValueError(f"untrusted config file refused: {label}")
                 return read_bounded_text(
                     reader,
                     max_bytes=max_metadata_file_bytes,
@@ -887,15 +884,6 @@ def read_trusted_config_text(
                 )
         except FileNotFoundError:
             return None
-        except ValueError as err:
-            msg = str(err)
-            if (
-                "symlink refused" in msg
-                or "special file refused" in msg
-                or "hardlink refused" in msg
-            ):
-                return None
-            raise
     finally:
         os.close(dir_fd)
 
