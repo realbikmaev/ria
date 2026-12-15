@@ -1034,7 +1034,9 @@ def extract_compose_interpolated_vars(text: str) -> set[str]:
 def write_canonical_compose_pinned(
     dir_fd: int, filename: str, canonical_doc: Mapping[str, object], *, label: str
 ) -> None:
-    rendered = json.dumps(canonical_doc, indent=2, allow_nan=False) + "\n"
+    rendered = (
+        json.dumps(canonical_doc, indent=2, allow_nan=False, ensure_ascii=False) + "\n"
+    )
     fd = os.open(filename, safe_overwrite_flags, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)

@@ -5,7 +5,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import ClassVar, Literal, Self
+from typing import ClassVar, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
@@ -18,7 +18,14 @@ env_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 buildkit_ws = " \t\x0b\x0c\r"
 buildkit_ws_set = frozenset(buildkit_ws)
 parser_directive_re = re.compile(
-    r"^[ \t\x0b\x0c\r]*#[ \t\x0b\x0c\r]*([A-Za-z]+)[ \t\x0b\x0c\r]*=[ \t\x0b\x0c\r]*(.*?)[ \t\x0b\x0c\r]*$"
+    r"^[ \t\x0b\x0c\r]*#[ \t\x0b\x0c\r]*([A-Za-z][A-Za-z0-9]*)[ \t\x0b\x0c\r]*=[ \t\x0b\x0c\r]*(.*?)[ \t\x0b\x0c\r]*$"
+)
+c_syntax_directive_re = re.compile(
+    r"^[ \t\x0b\x0c\r]*//[ \t\x0b\x0c\r]*([A-Za-z][A-Za-z0-9]*)[ \t\x0b\x0c\r]*=[ \t\x0b\x0c\r]*(.*?)[ \t\x0b\x0c\r]*$"
+)
+valid_dockerfile_directives = frozenset({"syntax", "escape", "check"})
+oci_ref_name_re = re.compile(
+    r"^(?:[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?::[0-9]+)?/)?[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?$"
 )
 dockerfile_opcode_re = re.compile(
     r"^[ \t\x0b\x0c\r]*([^ \t\x0b\x0c\r]+)(?:[ \t\x0b\x0c\r]+|$)"
@@ -69,13 +76,17 @@ def is_dockerfile_name(name: str) -> bool:
     )
 
 
+def is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
 def is_digest_pinned_ref(ref: str) -> bool:
     name, sep, digest = ref.partition(sha256_prefix)
     if not sep or not name or not sha256_digest_re.fullmatch(digest):
         return False
     if has_control_chars(name) or any(ch.isspace() for ch in name):
         return False
-    return not any(ch in name for ch in ("'", '"', "$", "@"))
+    return oci_ref_name_re.fullmatch(name) is not None
 
 
 def split_dockerfile_lines_strict(text: str) -> list[str]:
@@ -83,14 +94,38 @@ def split_dockerfile_lines_strict(text: str) -> list[str]:
     if not clean:
         return []
     clean = clean.removesuffix("\n")
-    return [line.removesuffix("\r") for line in clean.split("\n")]
+    return [line.rstrip("\r") for line in clean.split("\n")]
 
 
 def strip_trailing_escape(line: str, escape_char: str) -> tuple[str, bool]:
-    trimmed_end = line.rstrip(" \t")
+    trimmed_end = line.rstrip(" \t\r")
     if trimmed_end.endswith(escape_char):
         return trimmed_end[:-1], True
     return line, False
+
+
+def check_syntax_directive_value(val: str, unpinned_directives: list[str]) -> None:
+    syntax_tokens = val.split()
+    if len(syntax_tokens) != 1 or not is_digest_pinned_ref(syntax_tokens[0]):
+        unpinned_directives.append(val or empty_syntax_directive_sentinel)
+
+
+def detect_json_syntax_directive(
+    raw_lines: Sequence[str], unpinned_directives: list[str]
+) -> None:
+    joined = "\n".join(raw_lines).lstrip(buildkit_ws + "\n")
+    if not joined.startswith("{"):
+        return
+    try:
+        parsed = cast(object, json.loads(joined))
+    except (json.JSONDecodeError, RecursionError):
+        return
+    if isinstance(parsed, dict):
+        parsed_map = cast(dict[object, object], parsed)
+        if "syntax" in parsed_map:
+            raw_val = parsed_map["syntax"]
+            val_str = raw_val.strip() if isinstance(raw_val, str) else str(raw_val)
+            check_syntax_directive_value(val_str, unpinned_directives)
 
 
 def parse_dockerfile_directives(
@@ -99,22 +134,35 @@ def parse_dockerfile_directives(
     escape_char = "\\"
     unpinned_directives: list[str] = []
     seen_directives: set[str] = set()
+    detect_json_syntax_directive(raw_lines, unpinned_directives)
     idx = 0
+    if raw_lines and raw_lines[0].startswith("#!"):
+        idx = 1
     while idx < len(raw_lines):
         match = parser_directive_re.match(raw_lines[idx])
         if match is None:
+            c_match = c_syntax_directive_re.match(raw_lines[idx])
+            if (
+                c_match is not None
+                and c_match.group(1).lower() == "syntax"
+                and "syntax" not in seen_directives
+            ):
+                seen_directives.add("syntax")
+                val = c_match.group(2).strip(buildkit_ws)
+                check_syntax_directive_value(val, unpinned_directives)
+                idx += 1
             break
         key = match.group(1).lower()
         val = match.group(2).strip(buildkit_ws)
-        if key in seen_directives:
+        if key not in valid_dockerfile_directives or key in seen_directives:
             break
         seen_directives.add(key)
-        if key == "escape" and val in {"\\", "`"}:
+        if key == "escape":
+            if val not in {"\\", "`"}:
+                break
             escape_char = val
         elif key == "syntax":
-            syntax_tokens = val.split()
-            if len(syntax_tokens) != 1 or not is_digest_pinned_ref(syntax_tokens[0]):
-                unpinned_directives.append(val or empty_syntax_directive_sentinel)
+            check_syntax_directive_value(val, unpinned_directives)
         idx += 1
     return escape_char, unpinned_directives, idx
 
@@ -136,7 +184,7 @@ def heredoc_scan_start(line: str) -> tuple[str, int] | None:
     return opcode, offset
 
 
-def skip_double_paren_expr(line: str, start: int) -> int:
+def skip_double_paren_expr(line: str, start: int, *, escape_char: str = "\\") -> int:
     n = len(line)
     idx = start
     depth = 2
@@ -150,7 +198,7 @@ def skip_double_paren_expr(line: str, start: int) -> int:
             idx += 1
             continue
         if in_double:
-            if ch == "\\" and idx + 1 < n:
+            if ch == escape_char and idx + 1 < n:
                 idx += 2
                 continue
             if ch == '"':
@@ -161,7 +209,7 @@ def skip_double_paren_expr(line: str, start: int) -> int:
             in_single = True
         elif ch == '"':
             in_double = True
-        elif ch == "\\" and idx + 1 < n:
+        elif ch == escape_char and idx + 1 < n:
             idx += 2
             continue
         elif ch == "(":
@@ -180,12 +228,14 @@ def is_heredoc_boundary(line: str, idx: int, start_offset: int, opcode: str) -> 
         return prev.isspace()
     if prev in heredoc_run_pre_chars:
         return True
-    return prev.isdigit() and (
+    return is_ascii_digits(prev) and (
         idx - 1 == start_offset or line[idx - 2] in heredoc_run_pre_chars
     )
 
 
-def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
+def read_heredoc_delimiter(
+    line: str, pos: int, *, escape_char: str = "\\"
+) -> tuple[str, int] | None:
     n = len(line)
     while pos < n and line[pos] in buildkit_ws_set:
         pos += 1
@@ -207,9 +257,9 @@ def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
             while pos < n:
                 inner = line[pos]
                 if (
-                    inner == "\\"
+                    inner == escape_char
                     and pos + 1 < n
-                    and line[pos + 1] in {'"', "\\", "$", "`"}
+                    and line[pos + 1] in {'"', escape_char, "$", "`"}
                 ):
                     parts.append(line[pos + 1])
                     pos += 2
@@ -223,7 +273,7 @@ def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
             if not closed:
                 return None
             continue
-        if ch == "\\":
+        if ch == escape_char:
             if pos + 1 >= n:
                 return None
             parts.append(line[pos + 1])
@@ -239,16 +289,65 @@ def read_heredoc_delimiter(line: str, pos: int) -> tuple[str, int] | None:
     return delim, pos
 
 
-def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
+def skip_double_quoted_segment(
+    line: str,
+    start: int,
+    *,
+    escape_char: str,
+    track_param_braces: bool,
+) -> int:
+    n = len(line)
+    idx = start
+    stack: list[Literal["double", "brace", "single"]] = ["double"]
+    while idx < n and stack:
+        state = stack[-1]
+        ch = line[idx]
+        if state == "single":
+            if ch == "'":
+                _ = stack.pop()
+            idx += 1
+            continue
+        if state == "double":
+            if ch == escape_char and idx + 1 < n:
+                idx += 2
+                continue
+            if track_param_braces and line[idx : idx + 2] == "${":
+                stack.append("brace")
+                idx += 2
+                continue
+            if ch == '"':
+                _ = stack.pop()
+            idx += 1
+            continue
+        if ch == escape_char and idx + 1 < n:
+            idx += 2
+            continue
+        if ch == "'":
+            stack.append("single")
+        elif ch == '"':
+            stack.append("double")
+        elif line[idx : idx + 2] == "${":
+            stack.append("brace")
+            idx += 2
+            continue
+        elif ch == "}":
+            _ = stack.pop()
+        idx += 1
+    return idx
+
+
+def extract_heredoc_delimiters(
+    line: str, *, escape_char: str = "\\"
+) -> list[tuple[str, bool]]:
     header = heredoc_scan_start(line)
     if header is None:
         return []
     opcode, start_offset = header
+    word_esc = escape_char if opcode in {"COPY", "ADD"} else "\\"
     found: list[tuple[str, bool]] = []
     idx = start_offset
     n = len(line)
     in_single = False
-    in_double = False
     while idx < n:
         ch = line[idx]
         if in_single:
@@ -256,33 +355,29 @@ def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
                 in_single = False
             idx += 1
             continue
-        if in_double:
-            if ch == "\\" and idx + 1 < n:
-                idx += 2
-                continue
-            if ch == '"':
-                in_double = False
-            idx += 1
-            continue
         if ch == "'":
             in_single = True
             idx += 1
             continue
         if ch == '"':
-            in_double = True
-            idx += 1
+            idx = skip_double_quoted_segment(
+                line,
+                idx + 1,
+                escape_char=word_esc,
+                track_param_braces=opcode == "RUN",
+            )
             continue
-        if ch == "\\" and idx + 1 < n:
+        if ch == word_esc and idx + 1 < n:
             idx += 2
             continue
         if opcode == "RUN":
             if line[idx : idx + 3] == "$((":
-                idx = skip_double_paren_expr(line, idx + 3)
+                idx = skip_double_paren_expr(line, idx + 3, escape_char=word_esc)
                 continue
             if line[idx : idx + 2] == "((" and (
                 idx == start_offset or line[idx - 1] in heredoc_run_pre_chars
             ):
-                idx = skip_double_paren_expr(line, idx + 2)
+                idx = skip_double_paren_expr(line, idx + 2, escape_char=word_esc)
                 continue
         if (
             line[idx : idx + 2] == "<<"
@@ -294,7 +389,7 @@ def extract_heredoc_delimiters(line: str) -> list[tuple[str, bool]]:
             if pos < n and line[pos] == "-":
                 strip_tabs = True
                 pos += 1
-            parsed = read_heredoc_delimiter(line, pos)
+            parsed = read_heredoc_delimiter(line, pos, escape_char=word_esc)
             if parsed is not None:
                 delim, end_pos = parsed
                 found.append((delim, strip_tabs))
@@ -336,6 +431,7 @@ class parsed_dockerfile:
     escape_char: str
     unpinned_directives: tuple[str, ...]
     entries: tuple[dockerfile_entry, ...]
+    trailing_continuation: bool = False
 
 
 def parse_dockerfile(text: str) -> parsed_dockerfile:
@@ -343,6 +439,7 @@ def parse_dockerfile(text: str) -> parsed_dockerfile:
     raw_lines = split_dockerfile_lines_strict(text)
     escape_char, unpinned_directives, start_idx = parse_dockerfile_directives(raw_lines)
     entries: list[dockerfile_entry] = []
+    trailing_continuation = False
     if start_idx > 0:
         entries.append(
             dockerfile_entry(kind="passthrough", raw_lines=tuple(raw_lines[:start_idx]))
@@ -370,8 +467,10 @@ def parse_dockerfile(text: str) -> parsed_dockerfile:
                 continue
             nxt_chunk, continued = strip_trailing_escape(nxt, escape_char)
             parts.append(nxt_chunk)
+        if continued:
+            trailing_continuation = True
         logical_line = "".join(parts)
-        delims = extract_heredoc_delimiters(logical_line)
+        delims = extract_heredoc_delimiters(logical_line, escape_char=escape_char)
         heredoc_lines: list[str] = []
         heredoc_unclosed = False
         cursor = idx
@@ -400,6 +499,7 @@ def parse_dockerfile(text: str) -> parsed_dockerfile:
         escape_char=escape_char,
         unpinned_directives=tuple(unpinned_directives),
         entries=tuple(entries),
+        trailing_continuation=trailing_continuation,
     )
 
 
@@ -422,7 +522,14 @@ def logical_dockerfile_lines(
     ]
 
 
-def split_instruction_flags(rest: str) -> list[str]:
+def unquote_flag_value(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        return cleaned[1:-1]
+    return cleaned
+
+
+def split_instruction_flags(rest: str, *, escape_char: str = "\\") -> list[str]:
     tokens: list[str] = []
     n = len(rest)
     idx = 0
@@ -432,14 +539,35 @@ def split_instruction_flags(rest: str) -> list[str]:
         if idx >= n or not rest.startswith("--", idx):
             break
         start = idx
+        in_single = False
         in_double = False
         while idx < n:
             ch = rest[idx]
-            if ch == '"':
-                in_double = not in_double
+            if in_single:
+                if ch == "'":
+                    in_single = False
                 idx += 1
                 continue
-            if not in_double and ch in buildkit_ws_set:
+            if in_double:
+                if ch == escape_char and idx + 1 < n:
+                    idx += 2
+                    continue
+                if ch == '"':
+                    in_double = False
+                idx += 1
+                continue
+            if ch == "'":
+                in_single = True
+                idx += 1
+                continue
+            if ch == '"':
+                in_double = True
+                idx += 1
+                continue
+            if ch == escape_char and idx + 1 < n:
+                idx += 2
+                continue
+            if ch in buildkit_ws_set:
                 break
             idx += 1
         tokens.append(rest[start:idx])
@@ -453,7 +581,7 @@ def extract_mount_from_sources(tokens: Sequence[str]) -> list[str]:
             break
         if not tok.lower().startswith(run_mount_flag_prefix):
             continue
-        spec = tok[len(run_mount_flag_prefix) :]
+        spec = unquote_flag_value(tok[len(run_mount_flag_prefix) :])
         try:
             rows = list(csv.reader([spec], strict=True))
         except csv.Error:
@@ -465,17 +593,21 @@ def extract_mount_from_sources(tokens: Sequence[str]) -> list[str]:
         for item in rows[0]:
             key, sep, value = item.partition("=")
             if sep and key.strip().lower() == "from":
-                cleaned = value.strip()
+                cleaned = unquote_flag_value(value.strip())
                 if cleaned:
                     sources.append(cleaned)
     return sources
 
 
-def check_external_source(source: str, stages: set[str], unpinned: list[str]) -> None:
+def check_external_source(
+    source: str, stages: set[str], stage_count: int, unpinned: list[str]
+) -> None:
+    if not source:
+        return
+    if is_ascii_digits(source) and 0 <= int(source) < stage_count:
+        return
     if (
-        source
-        and not source.isdigit()
-        and source.lower() != "scratch"
+        source.lower() != "scratch"
         and source.lower() not in stages
         and not is_digest_pinned_ref(source)
     ):
@@ -487,6 +619,7 @@ def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
     parsed = parse_dockerfile(text)
     unpinned: list[str] = list(parsed.unpinned_directives)
     stages: set[str] = set()
+    stage_count = 0
     for entry in parsed.entries:
         if entry.kind != "instruction":
             continue
@@ -517,19 +650,24 @@ def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
                     and not is_digest_pinned_ref(ref)
                 ):
                     unpinned.append(ref)
+                stage_count += 1
                 if len(args) >= dockerfile_as_min_tokens and args[1].upper() == "AS":
                     stage_name = args[2].lower()
                     if stage_name_re.fullmatch(stage_name):
                         stages.add(stage_name)
             case "COPY" | "ADD":
-                for tok in split_instruction_flags(rest):
+                for tok in split_instruction_flags(
+                    rest, escape_char=parsed.escape_char
+                ):
                     if not tok.lower().startswith(copy_from_flag_prefix):
                         continue
-                    source = tok[len(copy_from_flag_prefix) :]
-                    check_external_source(source, stages, unpinned)
+                    source = unquote_flag_value(tok[len(copy_from_flag_prefix) :])
+                    check_external_source(source, stages, stage_count, unpinned)
             case "RUN":
-                for source in extract_mount_from_sources(split_instruction_flags(rest)):
-                    check_external_source(source, stages, unpinned)
+                for source in extract_mount_from_sources(
+                    split_instruction_flags(rest, escape_char=parsed.escape_char)
+                ):
+                    check_external_source(source, stages, stage_count, unpinned)
             case _:
                 pass
     return tuple(unpinned)
@@ -569,6 +707,10 @@ class image_step:
                 ):
                     raise ValueError(
                         "image.run() command must be a single line without newlines"
+                    )
+                if self.args[0].rstrip(" \t\r").endswith("\\"):
+                    raise ValueError(
+                        "image.run() command cannot end with a trailing backslash continuation"
                     )
             case "copy":
                 if len(self.args) != copy_step_arity:

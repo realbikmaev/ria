@@ -25,7 +25,14 @@ yaml_forbidden_leading_chars = frozenset("&*!%@`|>")
 yaml_space_chars = frozenset({" ", "\t"})
 yaml_quote_start_prev_chars = frozenset({"", ":", ",", "{", "["})
 max_yaml_flow_depth = 16
+max_yaml_block_depth = 32
 max_json_compose_depth = 32
+min_compose_cpus = 0.001
+max_compose_cpus = 1024.0
+max_compose_memory_bytes = 1 << 62
+max_compose_gpu_count = 1024
+surrogate_low = 0xD800
+surrogate_high = 0xDFFF
 compose_allowed_service_keys = frozenset(
     {"image", "build", "environment", "command", "deploy"}
 )
@@ -35,7 +42,21 @@ compose_allowed_limits_keys = frozenset({"cpus", "memory"})
 compose_allowed_gpu_device_keys = frozenset({"driver", "count", "capabilities"})
 compose_env_ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 compose_whole_env_var_re = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
-compose_memory_re = re.compile(r"^[1-9][0-9]*[bBkKmMgG]?$")
+compose_memory_re = re.compile(r"^([1-9][0-9]*)([bBkKmMgG]?)$")
+compose_cpus_str_re = re.compile(r"^(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+compose_memory_unit_scale: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "m": 1024**2,
+    "g": 1024**3,
+}
+yaml_strict_int_re = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
+yaml_strict_float_re = re.compile(r"^-?(?:0|[1-9][0-9]*)\.[0-9]+$")
+yaml_ambiguous_num_re = re.compile(
+    r"^(?:[+-]?0[0-9_]+|[+-]?0[xXoObB][0-9A-Fa-f_]+|\+[0-9][0-9_]*(?:\.[0-9_]*)?|[+-]?[0-9][0-9_]*_[0-9_]*(?:\.[0-9_]*)?|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+|[+-]?\.[0-9]+|[+-]?\.(?:inf|nan))$",
+    re.IGNORECASE,
+)
 compose_remote_context_prefixes = ("github.com/", "gitlab.com/", "bitbucket.org/")
 
 
@@ -399,8 +420,14 @@ def parse_yaml_scalar(
         return True
     if lowered == "false":
         return False
-    if cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()):
+    if yaml_strict_int_re.fullmatch(cleaned):
         return int(cleaned)
+    if yaml_strict_float_re.fullmatch(cleaned):
+        return float(cleaned)
+    if yaml_ambiguous_num_re.fullmatch(cleaned):
+        raise ValueError(
+            f"{filename} uses ambiguous unquoted YAML numeric scalar {cleaned!r}; quote it as a string"
+        )
     return cleaned
 
 
@@ -445,13 +472,22 @@ def parse_yaml_key(raw_key: str, *, filename: str) -> str:
     return parsed
 
 
+def is_yaml_seq_line(content: str) -> bool:
+    return content == "-" or content.startswith(("- ", "-\t"))
+
+
 def parse_yaml_sequence(
     lines: list[tuple[int, str]],
     idx: int,
     seq_indent: int,
     *,
     filename: str,
+    depth: int = 0,
 ) -> tuple[list[object], int]:
+    if depth > max_yaml_block_depth:
+        raise ValueError(
+            f"{filename} exceeds YAML block nesting cap ({max_yaml_block_depth})"
+        )
     items: list[object] = []
     n = len(lines)
     while idx < n:
@@ -460,21 +496,25 @@ def parse_yaml_sequence(
             break
         if indent > seq_indent:
             raise ValueError(f"{filename} has unexpected YAML sequence indentation")
-        if content != "-" and not content.startswith("- "):
+        if not is_yaml_seq_line(content):
             break
         rest = content[1:]
         if not strip_yaml_ascii(rest):
             idx += 1
             if idx < n and lines[idx][0] > seq_indent:
                 child, idx = parse_yaml_block(
-                    lines, idx, lines[idx][0], filename=filename
+                    lines, idx, lines[idx][0], filename=filename, depth=depth + 1
                 )
                 items.append(child)
             else:
                 items.append(None)
             continue
-        pad_after_dash = len(rest) - len(rest.lstrip(" "))
+        pad_after_dash = len(rest) - len(rest.lstrip(" \t"))
         item_text = rest[pad_after_dash:]
+        if is_yaml_seq_line(item_text):
+            raise ValueError(
+                f"{filename} uses unsupported compact nested YAML sequence: {content!r}"
+            )
         item_indent = seq_indent + 1 + pad_after_dash
         colon = find_yaml_mapping_colon(item_text)
         if colon is not None:
@@ -486,25 +526,25 @@ def parse_yaml_sequence(
                 entry_map[key] = parse_yaml_scalar(val_raw, filename=filename)
             elif idx < n and lines[idx][0] > item_indent:
                 entry_map[key], idx = parse_yaml_block(
-                    lines, idx, lines[idx][0], filename=filename
+                    lines, idx, lines[idx][0], filename=filename, depth=depth + 1
                 )
             elif (
                 idx < n
                 and lines[idx][0] == item_indent
-                and (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
+                and is_yaml_seq_line(lines[idx][1])
             ):
                 entry_map[key], idx = parse_yaml_sequence(
-                    lines, idx, item_indent, filename=filename
+                    lines, idx, item_indent, filename=filename, depth=depth + 1
                 )
             else:
                 entry_map[key] = None
             if (
                 idx < n
                 and lines[idx][0] == item_indent
-                and not (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
+                and not is_yaml_seq_line(lines[idx][1])
             ):
                 more, idx = parse_yaml_mapping(
-                    lines, idx, item_indent, filename=filename
+                    lines, idx, item_indent, filename=filename, depth=depth + 1
                 )
                 for mk, mv in more.items():
                     if mk in entry_map:
@@ -523,7 +563,12 @@ def parse_yaml_mapping(
     map_indent: int,
     *,
     filename: str,
+    depth: int = 0,
 ) -> tuple[dict[str, object], int]:
+    if depth > max_yaml_block_depth:
+        raise ValueError(
+            f"{filename} exceeds YAML block nesting cap ({max_yaml_block_depth})"
+        )
     mapping: dict[str, object] = {}
     n = len(lines)
     while idx < n:
@@ -532,7 +577,7 @@ def parse_yaml_mapping(
             break
         if indent > map_indent:
             raise ValueError(f"{filename} has unexpected YAML mapping indentation")
-        if content == "-" or content.startswith("- "):
+        if is_yaml_seq_line(content):
             break
         colon = find_yaml_mapping_colon(content)
         if colon is None:
@@ -548,15 +593,13 @@ def parse_yaml_mapping(
             mapping[key] = parse_yaml_scalar(val_raw, filename=filename)
         elif idx < n and lines[idx][0] > map_indent:
             mapping[key], idx = parse_yaml_block(
-                lines, idx, lines[idx][0], filename=filename
+                lines, idx, lines[idx][0], filename=filename, depth=depth + 1
             )
         elif (
-            idx < n
-            and lines[idx][0] == map_indent
-            and (lines[idx][1] == "-" or lines[idx][1].startswith("- "))
+            idx < n and lines[idx][0] == map_indent and is_yaml_seq_line(lines[idx][1])
         ):
             mapping[key], idx = parse_yaml_sequence(
-                lines, idx, map_indent, filename=filename
+                lines, idx, map_indent, filename=filename, depth=depth + 1
             )
         else:
             mapping[key] = None
@@ -569,11 +612,25 @@ def parse_yaml_block(
     block_indent: int,
     *,
     filename: str,
+    depth: int = 0,
 ) -> tuple[object, int]:
+    if depth > max_yaml_block_depth:
+        raise ValueError(
+            f"{filename} exceeds YAML block nesting cap ({max_yaml_block_depth})"
+        )
     _, content = lines[idx]
-    if content == "-" or content.startswith("- "):
-        return parse_yaml_sequence(lines, idx, block_indent, filename=filename)
-    return parse_yaml_mapping(lines, idx, block_indent, filename=filename)
+    if content.startswith("{"):
+        return (
+            parse_yaml_flow_mapping(content, filename=filename, flow_depth=0),
+            idx + 1,
+        )
+    if is_yaml_seq_line(content):
+        return parse_yaml_sequence(
+            lines, idx, block_indent, filename=filename, depth=depth + 1
+        )
+    return parse_yaml_mapping(
+        lines, idx, block_indent, filename=filename, depth=depth + 1
+    )
 
 
 def reject_duplicate_json_pairs(
@@ -627,6 +684,24 @@ def check_json_depth(node: object, *, filename: str, depth: int = 0) -> None:
             pass
 
 
+def reject_compose_surrogates(node: object, *, filename: str) -> None:
+    match node:
+        case str():
+            if any(surrogate_low <= ord(ch) <= surrogate_high for ch in node):
+                raise ValueError(
+                    f"{filename} contains invalid UTF-16 surrogate code point"
+                )
+        case dict():
+            for key, value in cast(dict[object, object], node).items():
+                reject_compose_surrogates(key, filename=filename)
+                reject_compose_surrogates(value, filename=filename)
+        case list():
+            for item in cast(list[object], node):
+                reject_compose_surrogates(item, filename=filename)
+        case _:
+            pass
+
+
 def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, object]:
     """Parse a strict JSON or YAML Compose manifest into a plain Python mapping."""
     json_body = try_extract_json_compose_body(compose_text)
@@ -644,17 +719,19 @@ def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, obj
                     ),
                 ),
             )
-        except json.JSONDecodeError as err:
-            raise ValueError(f"{filename} is not valid JSON Compose manifest") from err
+        except json.JSONDecodeError:
+            parsed = None
         except RecursionError as err:
             raise ValueError(
                 f"{filename} exceeds JSON nesting cap ({max_json_compose_depth})"
             ) from err
-        if not isinstance(parsed, dict):
-            raise ValueError(f"{filename} root must be a mapping")
-        parsed_map = cast(dict[str, object], parsed)
-        check_json_depth(parsed_map, filename=filename)
-        return parsed_map
+        if parsed is not None:
+            if not isinstance(parsed, dict):
+                raise ValueError(f"{filename} root must be a mapping")
+            parsed_map = cast(dict[str, object], parsed)
+            check_json_depth(parsed_map, filename=filename)
+            reject_compose_surrogates(parsed_map, filename=filename)
+            return parsed_map
 
     lines = preprocess_yaml_lines(compose_text, filename=filename)
     if not lines:
@@ -665,7 +742,9 @@ def parse_compose_manifest(compose_text: str, *, filename: str) -> dict[str, obj
         raise ValueError(f"{filename} contains unexpected trailing YAML content")
     if not isinstance(root, dict):
         raise TypeError(f"{filename} root must be a mapping")
-    return cast(dict[str, object], root)
+    parsed_root = cast(dict[str, object], root)
+    reject_compose_surrogates(parsed_root, filename=filename)
+    return parsed_root
 
 
 def validate_compose_local_path(raw: str, *, filename: str, label: str) -> str:
@@ -868,26 +947,34 @@ def validate_compose_deploy_limits(
                     f"{filename} service {service_name!r} deploy.resources.limits.cpus must be a positive number"
                 )
             if isinstance(raw_val, (int, float)):
-                if not math.isfinite(raw_val) or raw_val <= 0:
+                if (
+                    not math.isfinite(raw_val)
+                    or raw_val < min_compose_cpus
+                    or raw_val > max_compose_cpus
+                ):
                     raise ValueError(
-                        f"{filename} service {service_name!r} deploy.resources.limits.cpus must be finite and > 0"
+                        f"{filename} service {service_name!r} deploy.resources.limits.cpus must be in [{min_compose_cpus}, {max_compose_cpus}]"
                     )
                 normalized["cpus"] = str(raw_val)
             elif isinstance(raw_val, str):
                 cleaned = raw_val.strip()
-                if not cleaned or cleaned != raw_val or "$" in cleaned:
+                if (
+                    not cleaned
+                    or cleaned != raw_val
+                    or "$" in cleaned
+                    or not compose_cpus_str_re.fullmatch(cleaned)
+                ):
                     raise ValueError(
                         f"{filename} service {service_name!r} deploy.resources.limits.cpus is invalid: {raw_val!r}"
                     )
-                try:
-                    parsed_cpus = float(cleaned)
-                except ValueError as err:
+                parsed_cpus = float(cleaned)
+                if (
+                    not math.isfinite(parsed_cpus)
+                    or parsed_cpus < min_compose_cpus
+                    or parsed_cpus > max_compose_cpus
+                ):
                     raise ValueError(
-                        f"{filename} service {service_name!r} deploy.resources.limits.cpus is invalid: {raw_val!r}"
-                    ) from err
-                if not math.isfinite(parsed_cpus) or parsed_cpus <= 0:
-                    raise ValueError(
-                        f"{filename} service {service_name!r} deploy.resources.limits.cpus must be finite and > 0"
+                        f"{filename} service {service_name!r} deploy.resources.limits.cpus must be in [{min_compose_cpus}, {max_compose_cpus}]"
                     )
                 normalized["cpus"] = cleaned
             else:
@@ -895,13 +982,22 @@ def validate_compose_deploy_limits(
                     f"{filename} service {service_name!r} deploy.resources.limits.cpus must be a positive number"
                 )
         else:
-            if (
-                not isinstance(raw_val, str)
-                or "$" in raw_val
-                or not compose_memory_re.fullmatch(raw_val)
-            ):
+            if not isinstance(raw_val, str) or "$" in raw_val:
                 raise ValueError(
                     f"{filename} service {service_name!r} deploy.resources.limits.memory is invalid: {raw_val!r}"
+                )
+            mem_match = compose_memory_re.fullmatch(raw_val)
+            if mem_match is None:
+                raise ValueError(
+                    f"{filename} service {service_name!r} deploy.resources.limits.memory is invalid: {raw_val!r}"
+                )
+            mem_bytes = (
+                int(mem_match.group(1))
+                * compose_memory_unit_scale[mem_match.group(2).lower()]
+            )
+            if mem_bytes > max_compose_memory_bytes:
+                raise ValueError(
+                    f"{filename} service {service_name!r} deploy.resources.limits.memory exceeds 64-bit cap: {raw_val!r}"
                 )
             normalized["memory"] = raw_val
     return normalized
@@ -946,9 +1042,14 @@ def validate_compose_deploy_reservations(
             raise ValueError(
                 f"{filename} service {service_name!r} GPU device reservation driver must be 'nvidia'"
             )
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count <= 0
+            or count > max_compose_gpu_count
+        ):
             raise ValueError(
-                f"{filename} service {service_name!r} GPU device reservation count must be a positive int"
+                f"{filename} service {service_name!r} GPU device reservation count must be an int in 1..{max_compose_gpu_count}"
             )
         if not isinstance(caps, list) or caps != ["gpu"]:
             raise ValueError(

@@ -31,6 +31,7 @@ from ria.container import (
     container,
     dockerfile_unpinned_refs_text,
     image,
+    parse_dockerfile,
     sidecar,
 )
 from ria.fs import (
@@ -1267,6 +1268,13 @@ def prepare_context_and_dockerfile(
                 dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             )
             raw_text = read_raw_dockerfile_checked(box.image.dockerfile).rstrip()
+            parsed_raw = parse_dockerfile(raw_text)
+            if parsed_raw.trailing_continuation or any(
+                entry.heredoc_unclosed for entry in parsed_raw.entries
+            ):
+                raise ValueError(
+                    f"{label} raw Dockerfile {box.image.dockerfile} cannot end with an active line continuation or unclosed heredoc"
+                )
             stage_ria_bundle(
                 context_dir,
                 context_fd=ctx_fd,

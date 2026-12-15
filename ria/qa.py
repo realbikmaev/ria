@@ -1228,7 +1228,7 @@ def redact_mirror_compose_secrets(
                 )
                 if changed:
                     rendered = (
-                        json.dumps(parsed, indent=2) + "\n"
+                        json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
                         if try_extract_json_compose_body(text) is not None
                         else dump_yaml(parsed, preserve_null=True)
                     )
