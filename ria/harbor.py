@@ -469,8 +469,31 @@ def validate_stage_user(user: str | int, *, allow_root: bool) -> str | int:
             return user
 
 
-def validate_agent_user(user: str | int) -> str | int:
-    return validate_stage_user(user, allow_root=False)
+def validate_agent_user(user: str | int) -> str:
+    match user:
+        case bool():
+            raise TypeError("agent user cannot be a boolean")
+        case int():
+            raise ValueError(
+                f"agent user must be a named non-root POSIX username, got numeric uid {user!r} (numeric UIDs collapse to gid/uid 0 on Docker/Modal)"
+            )
+        case str():
+            if (
+                not user
+                or user != user.strip()
+                or has_control_chars(user)
+                or any(ch.isspace() for ch in user)
+            ):
+                raise ValueError(f"invalid agent user: {user!r}")
+            if ":" in user or ascii_digits_re.fullmatch(user):
+                raise ValueError(
+                    f"agent user must be a named non-root POSIX username, got {user!r} (numeric UIDs and user:group collapse to gid/uid 0 on Docker/Modal)"
+                )
+            if not posix_account_re.fullmatch(user):
+                raise ValueError(f"invalid agent user: {user!r}")
+            if user.lower() == "root":
+                raise ValueError("agent stage cannot run as root")
+            return user
 
 
 def validate_harbor_metadata(metadata: Mapping[str, object]) -> None:

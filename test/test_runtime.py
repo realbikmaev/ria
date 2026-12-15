@@ -189,7 +189,7 @@ def test_resolve_non_root_uid_gid_rejects_uid_zero_alias(
     assert resolve_non_root_uid_gid("agent") == (1000, 1000)
     with pytest.raises(RuntimeError, match="non-positive uid"):
         _ = resolve_non_root_uid_gid("toor")
-    with pytest.raises(ValueError, match="cannot run as root"):
+    with pytest.raises(ValueError, match="named non-root POSIX username"):
         _ = resolve_non_root_uid_gid("0:0")
 
 
@@ -733,3 +733,70 @@ def test_run_setup_wipes_live_agent_ria_bundle_and_recovers_on_retry(
     with pytest.raises(RuntimeError, match="unexpected entries remaining in /ria"):
         _ = run_setup(phase.agent, f"{task_py}:sdpa_rt", cfg_path)
     assert rogue.is_file()
+
+
+def test_agent_user_gid_zero_supplementary_and_zero_submission_grade_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(KeyError):
+        _ = runtime_mod.lookup_uid_gid(999_999_999)
+
+    def fake_sup0_pw(name: str) -> SimpleNamespace:
+        return SimpleNamespace(pw_name=name, pw_uid=1003, pw_gid=1003)
+
+    def fake_sup0_groups(name: str, gid: int) -> list[int]:
+        _ = (name, gid)
+        return [1003, 0]
+
+    monkeypatch.setattr(pwd, "getpwnam", fake_sup0_pw)
+    monkeypatch.setattr(os, "getgrouplist", fake_sup0_groups)
+    with pytest.raises(RuntimeError, match="supplementary gid 0"):
+        _ = resolve_non_root_uid_gid("sup0user")
+
+    for bad_user in (2000, "2000", "2000:2000", "agent:agent"):
+        with pytest.raises(ValueError, match="named non-root POSIX username"):
+            _ = resolve_non_root_uid_gid(bad_user)
+
+    workdir = tmp_path / "qa_zero_sub"
+    qa_dir = workdir / "qa"
+    qa_dir.mkdir(parents=True)
+    _ = (qa_dir / "note.txt").write_text("untrusted-qa\n", encoding="utf-8")
+    os.symlink(".", qa_dir / "loop")
+
+    test_base = f"nvidia/cuda:12.8.0-devel-ubuntu24.04@sha256:{'a' * 64}"
+    task_file = tmp_path / "zero_sub_sdpa.py"
+    _ = task_file.write_text(
+        f"""from pathlib import Path
+from typing import override
+from ria import container, harbor, image, stage, task
+
+class zero_sub_sdpa(task):
+    dtype: str = "nvfp4"
+
+    @override
+    def instruction(self) -> str:
+        return "implement nvfp4 sdpa"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base({test_base!r}))
+        return harbor(
+            agent=stage(container=box, workdir={str(workdir)!r}),
+            verifier=stage(container=box, workdir={str(workdir)!r}),
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        assert out != Path({str(workdir)!r})
+        assert list(out.iterdir()) == []
+        assert (out.stat().st_mode & 0o777) == 0o700
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "zero_sub.json"
+    _ = cfg.write_text('{"seed": 0, "config": {"dtype": "nvfp4"}}\n', encoding="utf-8")
+    reward_path = tmp_path / "reward.json"
+    res = run_grade(f"{task_file}:zero_sub_sdpa", cfg, reward_path=reward_path)
+    assert res == {"reward": 1.0}

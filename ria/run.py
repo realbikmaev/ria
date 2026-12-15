@@ -684,6 +684,7 @@ def validate_task_toml_and_dockerfiles(
     *,
     child_env: Mapping[str, str],
     allowed_vars: frozenset[str],
+    env_backend: str = "docker",
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_vanilla_tasks: bool = False,
     warn_vanilla: bool = True,
@@ -705,6 +706,7 @@ def validate_task_toml_and_dockerfiles(
         task_toml,
         stage_dirs=stage_dirs,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        env_backend=env_backend,
     )
     strict_violations = collect_strict_task_violations(task_dir, task_toml)
     if strict_violations:
@@ -1019,6 +1021,7 @@ def validate_task_before_harbor(
         target,
         child_env=child_env,
         allowed_vars=allowed_vars,
+        env_backend=env_backend,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
         warn_vanilla=warn_vanilla,

@@ -1156,16 +1156,45 @@ def render_venv_layers(
 
 
 def render_non_root_user_layer(user: str | int) -> list[str]:
-    if not isinstance(user, str) or user == "root":
+    if user == "root" or user == 0:
         return []
+    if isinstance(user, int):
+        quoted_uid = shlex.quote(str(user))
+        checks = [
+            f'ria_user="$(getent passwd {quoted_uid} | cut -d: -f1)"',
+            'test -n "$ria_user"',
+            'test "$(id -u "$ria_user")" -ne 0',
+            'test "$(id -g "$ria_user")" -ne 0',
+            'case " $(id -G "$ria_user") " in *" 0 "*) exit 1 ;; esac',
+        ]
+        return ["RUN " + " && ".join(checks)]
     user_name, sep, group_name = user.partition(":")
-    if user_name.isdigit():
+    if user_name == "root" or user_name == "0":
         return []
+    if user_name.isdigit():
+        quoted_uid = shlex.quote(user_name)
+        checks = [
+            f'ria_user="$(getent passwd {quoted_uid} | cut -d: -f1)"',
+            'test -n "$ria_user"',
+            'test "$(id -u "$ria_user")" -ne 0',
+            'test "$(id -g "$ria_user")" -ne 0',
+            'case " $(id -G "$ria_user") " in *" 0 "*) exit 1 ;; esac',
+        ]
+        if sep and group_name:
+            if group_name.isdigit():
+                checks.append(f"test {shlex.quote(group_name)} -ne 0")
+            else:
+                quoted_group = shlex.quote(group_name)
+                checks.append(
+                    f'test "$(getent group {quoted_group} | cut -d: -f3)" -ne 0'
+                )
+        return ["RUN " + " && ".join(checks)]
     quoted = shlex.quote(user_name)
     checks = [
         f"(id -u {quoted} >/dev/null 2>&1 || useradd -m -s /bin/bash {quoted})",
         f'test "$(id -u {quoted})" -ne 0',
         f'test "$(id -g {quoted})" -ne 0',
+        f'case " $(id -G {quoted}) " in *" 0 "*) exit 1 ;; esac',
     ]
     if sep and group_name and not group_name.isdigit():
         quoted_group = shlex.quote(group_name)

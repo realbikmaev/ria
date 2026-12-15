@@ -31,7 +31,6 @@ from ria.fs import (
     write_bit_mask,
 )
 from ria.harbor import (
-    ascii_digits_re,
     default_submission_max_bytes,
     default_submission_max_depth,
     default_submission_max_files,
@@ -170,37 +169,39 @@ def write_reward_atomic(path: Path, payload: Mapping[str, float]) -> None:
 
 
 def lookup_uid_gid(uid: int) -> tuple[int, int]:
+    pw = pwd.getpwuid(uid)
+    return pw.pw_uid, pw.pw_gid
+
+
+def assert_no_supplementary_gid_zero(user_name: str, primary_gid: int) -> None:
     try:
-        pw = pwd.getpwuid(uid)
-        return pw.pw_uid, pw.pw_gid
+        groups = os.getgrouplist(user_name, primary_gid)
+    except OSError as err:
+        raise RuntimeError(
+            f"failed to resolve supplementary groups for agent user {user_name!r}"
+        ) from err
+    if 0 in groups:
+        raise RuntimeError(
+            f"agent user {user_name!r} cannot belong to supplementary gid 0"
+        )
+    try:
+        root_group = grp.getgrgid(0)
     except KeyError:
-        return uid, uid
-
-
-def resolve_group_gid(group_token: str) -> int:
-    if ascii_digits_re.fullmatch(group_token):
-        return int(group_token)
-    return grp.getgrnam(group_token).gr_gid
+        return
+    if user_name in root_group.gr_mem:
+        raise RuntimeError(f"agent user {user_name!r} cannot belong to root group")
 
 
 def resolve_non_root_uid_gid(user: str | int) -> tuple[int, int]:
-    _ = validate_agent_user(user)
-    match user:
-        case int():
-            uid, gid = lookup_uid_gid(user)
-        case str():
-            user_part, sep, group_part = user.partition(":")
-            if ascii_digits_re.fullmatch(user_part):
-                uid, gid = lookup_uid_gid(int(user_part))
-            else:
-                pw = pwd.getpwnam(user_part)
-                uid, gid = pw.pw_uid, pw.pw_gid
-            if sep:
-                gid = resolve_group_gid(group_part)
+    clean_user = validate_agent_user(user)
+    pw = pwd.getpwnam(clean_user)
+    uid, gid = pw.pw_uid, pw.pw_gid
     if uid <= 0:
         raise RuntimeError(f"agent user {user!r} resolved to non-positive uid {uid}")
     if gid <= 0:
         raise RuntimeError(f"agent user {user!r} resolved to non-positive gid {gid}")
+    account_name = cast(str, getattr(pw, "pw_name", clean_user))
+    assert_no_supplementary_gid_zero(account_name, gid)
     return uid, gid
 
 
@@ -996,32 +997,29 @@ def run_grade(
         )
 
         has_sidecar_artifacts = any(sc.artifacts for sc in spec.agent.sidecars.values())
-        if spec.submissions or has_sidecar_artifacts:
-            subs = cast(tuple[submission, ...], spec.submissions)
-            with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
-                staging_root = Path(tmp_dir)
-                os.chmod(staging_root, private_dir_mode)
-                if subs:
-                    violation = stage_submissions(agent_workdir, subs, staging_root)
-                    if violation is not None:
-                        return record_misbehavior(
-                            reward_file, misbehavior_file, violation
-                        )
-                if has_sidecar_artifacts:
-                    sidecar_violation = stage_sidecar_artifacts(
-                        effective_sidecar_root, spec.agent.sidecars, staging_root
-                    )
-                    if sidecar_violation is not None:
-                        return record_misbehavior(
-                            reward_file, misbehavior_file, sidecar_violation
-                        )
-                raw_score = cast(object, item.grade(staging_root))
-        else:
+        subs = cast(tuple[submission, ...], spec.submissions)
+        if not subs and not has_sidecar_artifacts:
             try:
                 assert_no_symlink_components(verifier_workdir, label="verifier workdir")
             except RuntimeError as err:
                 return record_misbehavior(reward_file, misbehavior_file, str(err))
-            raw_score = cast(object, item.grade(verifier_workdir))
+
+        with tempfile.TemporaryDirectory(prefix="ria-stage-") as tmp_dir:
+            staging_root = Path(tmp_dir)
+            os.chmod(staging_root, private_dir_mode)
+            if subs:
+                violation = stage_submissions(agent_workdir, subs, staging_root)
+                if violation is not None:
+                    return record_misbehavior(reward_file, misbehavior_file, violation)
+            if has_sidecar_artifacts:
+                sidecar_violation = stage_sidecar_artifacts(
+                    effective_sidecar_root, spec.agent.sidecars, staging_root
+                )
+                if sidecar_violation is not None:
+                    return record_misbehavior(
+                        reward_file, misbehavior_file, sidecar_violation
+                    )
+            raw_score = cast(object, item.grade(staging_root))
 
         payload = {"reward": validate_grade_score(raw_score, type(item).__name__)}
         write_reward_atomic(reward_file, payload)

@@ -829,17 +829,37 @@ def validate_stage_env_keys(table: Mapping[str, object], *, label: str) -> None:
             )
 
 
+def validate_modal_agent_user(agent_map: Mapping[str, object], *, label: str) -> None:
+    raw_user = agent_map.get("user")
+    match raw_user:
+        case None:
+            return
+        case bool() | int():
+            raise ValueError(
+                f"task.toml {label}.user cannot use numeric uid on -e modal: {raw_user!r}"
+            )
+        case str():
+            if ":" in raw_user or raw_user.strip().isdigit():
+                raise ValueError(
+                    f"task.toml {label}.user cannot use numeric uid or user:group on -e modal: {raw_user!r}"
+                )
+        case _:
+            return
+
+
 def validate_stage_hard_invariants(
     container_map: Mapping[str, object],
     *,
     prefix: str,
     dangerously_allow_unpinned_containers: bool,
+    env_backend: str = "docker",
 ) -> None:
     agent_table = container_map.get("agent")
     if isinstance(agent_table, Mapping):
-        validate_allowed_hosts_field(
-            cast(Mapping[str, object], agent_table), label=f"{prefix}agent"
-        )
+        agent_map = cast(Mapping[str, object], agent_table)
+        validate_allowed_hosts_field(agent_map, label=f"{prefix}agent")
+        if env_backend == "modal":
+            validate_modal_agent_user(agent_map, label=f"{prefix}agent")
     env_table = container_map.get("environment")
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
@@ -873,12 +893,14 @@ def validate_task_hard_invariants(
     *,
     stage_dirs: Sequence[tuple[str, Path]],
     dangerously_allow_unpinned_containers: bool,
+    env_backend: str = "docker",
 ) -> None:
     """Validate security invariants that remain hard-forbidden even in vanilla mode."""
     validate_stage_hard_invariants(
         task_toml,
         prefix="",
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        env_backend=env_backend,
     )
     raw_steps = task_toml.get("steps")
     if isinstance(raw_steps, list):
@@ -888,6 +910,7 @@ def validate_task_hard_invariants(
                     cast(Mapping[str, object], step_obj),
                     prefix=f"steps[{idx}].",
                     dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    env_backend=env_backend,
                 )
     if not dangerously_allow_unpinned_containers:
         for subdir_label, sub_dir in stage_dirs:
