@@ -44,8 +44,8 @@
 - **Readiness and state handoff (`ria/runtime.py`).**
   - `ria setup --phase X` TCP-probes `127.0.0.1:<port>` for every declared port on active-stage sidecars under a single monotonic deadline equal to that phase's timeout (`setup.timeout_sec` for agent, `verifier.timeout_sec` for verifier; authors with slow-loading judges should size `verifier.timeout_sec` accordingly). Timeout errors name phase, service, and port.
   - `agent.sidecars[name].artifacts` emits `[[artifacts]] { source = "<abs_path>", service = "<name>" }`. `run_grade` stages each declared artifact under `ria` custody and byte caps into `out/sidecar/<name>/...` and fails closed (`reward = 0.0`, `misbehavior = 1.0`) if any declared artifact is missing or oversized.
-- **Modal Compose gate (`ria/run.py`).**
-  - Reject Compose tasks (`environment/docker-compose.yaml` or `tests/docker-compose.yaml`) on `-e modal` unconditionally tonight because of Harbor `0.27.0` `_ModalDinD` constraints (`modal.py:592-593, 748, 811, 1064-1068`). Single-container `_ModalDirect` tasks stay supported.
+- **Modal Compose gate (`ria/run.py`, `ria/ria.py`).**
+  - Reject Compose tasks (`environment/docker-compose.yaml` or `tests/docker-compose.yaml`) on `-e modal` by default because of Harbor `0.27.0` `_ModalDinD` constraints (`modal.py:592-593, 748, 811, 1064-1068`). Temporary escape hatch `--dangerously-allow-modal-compose` (`Parameter(negative="")`) on `ria run` / `ria test` unlocks `-e modal` with a loud stderr warning while still enforcing Compose closed-schema validation and digest pinning. Single-container `_ModalDirect` tasks stay supported by default.
 - **Deferred:** `sidecar.venv`, `sidecar.user`, `sidecar.healthcheck`, `[[verifier.collect]]` shell hooks, custom Compose `networks:` / `security_opt` (for a later hardening sprint).
 
 ### Key Harbor `0.27.0` physics
@@ -142,6 +142,7 @@
   | `--dangerously-allow-raw-dockerfile` | `build` | Allows `image.from_dockerfile(...)` with `ria` hardening layers still applied. |
   | `--dangerously-allow-extra-toml` | `build` | Allows non-empty `harbor.extra_toml` merges (emits loud stderr warning; still enforces `protected_extra_toml_paths`). |
   | `--dangerously-allow-vanilla-tasks` | `run`, `test` | Relaxes `ria`-specific task invariants for external Harbor tasks. Orthogonal to unpinned containers. |
+  | `--dangerously-allow-modal-compose` | `run`, `test` | Unlocks Compose sidecars on `-e modal` with a loud stderr warning about Harbor `0.27.0` `_ModalDinD` build-policy timing and CPU-VM bridge netns caveats. |
 - **Strict fail-closed contract (`dangerously_allow_vanilla_tasks=False`).**
   1. `[agent]` required: explicit non-root `user` (`validate_agent_user`), finite `timeout_sec > 0`, explicit `network_mode in {"no-network", "allowlist"}` with matching validated `allowed_hosts`.
   2. `[environment]` required: validated non-system `workdir`, explicit `network_mode in {"no-network", "allowlist"}` with matching validated `allowed_hosts` (`"public"` forbidden), `docker_image` absent, `mcp_servers` absent/empty.

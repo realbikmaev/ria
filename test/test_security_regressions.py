@@ -2588,6 +2588,7 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
             (
                 "--dangerously-allow-unpinned-containers",
                 "--dangerously-allow-vanilla-tasks",
+                "--dangerously-allow-modal-compose",
             ),
         ),
         (
@@ -2595,6 +2596,7 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
             (
                 "--dangerously-allow-unpinned-containers",
                 "--dangerously-allow-vanilla-tasks",
+                "--dangerously-allow-modal-compose",
             ),
         ),
     ):
@@ -2616,7 +2618,9 @@ def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
         ["build", "x.py", "--no-dangerously-allow-extra-toml"],
         ["run", "t", "--allow-unpinned"],
         ["run", "t", "--no-dangerously-allow-vanilla-tasks"],
+        ["run", "t", "--no-dangerously-allow-modal-compose"],
         ["test", "t", "--no-dangerously-allow-vanilla-tasks"],
+        ["test", "t", "--no-dangerously-allow-modal-compose"],
     ):
         with pytest.raises(UnknownOptionError):
             _ = ria.parse_args(bad_argv, exit_on_error=False)
@@ -4409,3 +4413,45 @@ kwargs = { skip_install = true }
         resolve_endpoints=True,
     )
     assert ok_dns_env["OPENAI_BASE_URL"] == "https://169.254.169.254.nip.io/v1"
+
+
+def test_modal_compose_escape_hatch_warns_and_still_validates_compose(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    task_dir = write_minimal_task(
+        tmp_path / "modal_compose_proj", "nvfp4", with_verifier_context=True
+    )
+    _ = (task_dir / "environment" / "docker-compose.yaml").write_text(
+        f'services:\n  svc:\n    image: "{pinned_image}"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="dangerously-allow-modal-compose"):
+        _ = run_task(task_dir, agent="oracle", env="modal", dry_run=True)
+
+    _ = capsys.readouterr()
+    res = run_task(
+        task_dir,
+        agent="oracle",
+        env="modal",
+        dry_run=True,
+        dangerously_allow_modal_compose=True,
+    )
+    assert res.returncode == 0
+    err = capsys.readouterr().err
+    assert "WARNING: --dangerously-allow-modal-compose enabled" in err
+    assert "_ModalDinD" in err
+
+    _ = (task_dir / "environment" / "docker-compose.yaml").write_text(
+        f'services:\n  svc:\n    image: "{pinned_image}"\n    privileged: true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disallowed Compose directive"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            env="modal",
+            dry_run=True,
+            dangerously_allow_modal_compose=True,
+        )

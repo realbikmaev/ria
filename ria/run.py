@@ -7,6 +7,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -955,7 +956,9 @@ def reject_compose_env_exposure(
     env_backend: str = "docker",
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_vanilla_tasks: bool = False,
+    dangerously_allow_modal_compose: bool = False,
 ) -> None:
+    warned_modal_compose = False
     for subdir_label, sub_dir in discover_compose_dirs(task_dir):
         dir_fd = open_dir_checked(
             sub_dir, label=subdir_label, context=f"task {subdir_label}"
@@ -972,9 +975,16 @@ def reject_compose_env_exposure(
                 except FileNotFoundError:
                     continue
                 if env_backend == "modal":
-                    raise ValueError(
-                        f"Compose sidecars ({subdir_label}/{filename}) are not supported on -e modal; use -e docker or external stage(hosts=..., env=...)"
-                    )
+                    if not dangerously_allow_modal_compose:
+                        raise ValueError(
+                            f"Compose sidecars ({subdir_label}/{filename}) are not supported on -e modal; use -e docker, external stage(hosts=..., env=...), or pass --dangerously-allow-modal-compose"
+                        )
+                    if not warned_modal_compose:
+                        print(
+                            f"WARNING: --dangerously-allow-modal-compose enabled for {subdir_label}/{filename}; Harbor 0.27.0 _ModalDinD applies [environment].network_mode before docker compose build/pull (breaking no-network pulls) and uses separate bridge netns on CPU VMs (breaking 127.0.0.1 sidecar probes).",
+                            file=sys.stderr,
+                        )
+                        warned_modal_compose = True
                 rel_label = f"{subdir_label}/{filename}"
                 compose_text = read_regular_text(
                     filename,
@@ -1626,6 +1636,7 @@ def validate_task_before_harbor(
     env_backend: str = "docker",
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_vanilla_tasks: bool = False,
+    dangerously_allow_modal_compose: bool = False,
     preset: agent_preset | None = None,
     warn_vanilla: bool = True,
     display_task_dir: Path | None = None,
@@ -1652,6 +1663,7 @@ def validate_task_before_harbor(
         env_backend=env_backend,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
     )
 
 
@@ -1667,6 +1679,7 @@ def run_task(
     dry_run: bool = False,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_vanilla_tasks: bool = False,
+    dangerously_allow_modal_compose: bool = False,
     root: Path | None = None,
 ) -> run_result:
     """Run a built Harbor task via `harbor run` using a `ria.toml` preset."""
@@ -1706,6 +1719,7 @@ def run_task(
                 env_backend=env,
                 dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                 dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+                dangerously_allow_modal_compose=dangerously_allow_modal_compose,
                 preset=preset,
                 display_task_dir=resolved_task,
             )
@@ -1735,6 +1749,7 @@ def run_task(
             env_backend=env,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
             preset=preset,
             display_task_dir=resolved_task,
         )
@@ -2045,6 +2060,7 @@ def execute_test_cases(
     allowed_compose_vars: frozenset[str],
     dangerously_allow_unpinned_containers: bool,
     dangerously_allow_vanilla_tasks: bool,
+    dangerously_allow_modal_compose: bool = False,
     workers: int,
 ) -> tuple[test_case_result, ...]:
     capture_log = workers > 1
@@ -2060,6 +2076,7 @@ def execute_test_cases(
             env_backend=env,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
             warn_vanilla=True,
             display_task_dir=resolved_task,
         )
@@ -2118,6 +2135,7 @@ def run_tests(
     into: Path | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_vanilla_tasks: bool = False,
+    dangerously_allow_modal_compose: bool = False,
     root: Path | None = None,
     jobs: int = default_test_jobs,
 ) -> test_suite_result:
@@ -2157,6 +2175,7 @@ def run_tests(
         allowed_compose_vars=allowed_compose_vars,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
         workers=min(jobs, len(scripts)),
     )
     return test_suite_result(task_id=task_id, job_dir=suite_job_dir, cases=cases)

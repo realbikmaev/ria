@@ -81,6 +81,7 @@ def cmd_run(
         bool, Parameter(negative="")
     ] = False,
     dangerously_allow_vanilla_tasks: Annotated[bool, Parameter(negative="")] = False,
+    dangerously_allow_modal_compose: Annotated[bool, Parameter(negative="")] = False,
 ) -> None:
     """Run a built Harbor task using a `ria.toml` preset into `./job/<id>-<date>/`."""
     res = run_task(
@@ -95,6 +96,7 @@ def cmd_run(
         dry_run=dry_run,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
     )
     if dry_run:
         print(shlex.join(res.command))
@@ -118,6 +120,7 @@ def cmd_test(
         bool, Parameter(negative="")
     ] = False,
     dangerously_allow_vanilla_tasks: Annotated[bool, Parameter(negative="")] = False,
+    dangerously_allow_modal_compose: Annotated[bool, Parameter(negative="")] = False,
 ) -> None:
     """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
     suite = run_tests(
@@ -128,6 +131,7 @@ def cmd_test(
         root=root,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+        dangerously_allow_modal_compose=dangerously_allow_modal_compose,
         jobs=jobs,
     )
     for case in suite.cases:
