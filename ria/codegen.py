@@ -1,4 +1,6 @@
 import importlib
+import importlib.abc
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import inspect
@@ -15,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from types import ModuleType
-from typing import cast
+from typing import cast, final, override
 
 from pydantic import BaseModel
 
@@ -27,21 +29,33 @@ from ria.agent import (
 )
 from ria.container import (
     container,
-    dockerfile_unpinned_refs,
     dockerfile_unpinned_refs_text,
     image,
     sidecar,
 )
 from ria.fs import (
+    copy_dir_fd_to_fd_checked,
     copy_regular_file,
-    copy_tree_checked,
+    exec_mode,
+    file_mode,
     has_unsafe_write_mode,
     is_env_secret_filename,
+    is_trusted_dir_stat,
+    is_trusted_file_stat,
+    max_metadata_file_bytes,
+    open_dir_checked,
+    open_dir_no_symlinks,
+    open_or_create_dir_checked,
+    open_regular_file_checked,
+    private_dir_mode,
     private_exec_mode,
+    private_file_mode,
+    read_bounded_text,
     read_regular_text,
+    remove_tree_at_fd,
     tree_limits,
     validate_task_id,
-    write_executable,
+    write_regular_text_pinned,
 )
 from ria.generator import generator
 from ria.harbor import harbor, submission, validate_extra_toml
@@ -201,6 +215,239 @@ def package_root_for(file_path: Path) -> Path | None:
     return pkg
 
 
+def read_verified_python_file(
+    parent_fd: int,
+    leaf: str,
+    *,
+    expected_uid: int | None,
+    label: str,
+) -> tuple[str, os.stat_result]:
+    with open_regular_file_checked(
+        leaf,
+        max_bytes=source_copy_limits.max_bytes,
+        label=label,
+        context="task module",
+        dir_fd=parent_fd,
+    ) as (reader, st):
+        euid = os.geteuid()
+        owner_uid = (
+            expected_uid
+            if expected_uid is not None
+            else (st.st_uid if euid == 0 else euid)
+        )
+        if not is_trusted_file_stat(st, expected_uid=owner_uid):
+            raise ValueError(f"untrusted task module file: {label}")
+        source_text = read_bounded_text(
+            reader,
+            max_bytes=source_copy_limits.max_bytes,
+            label=label,
+            context="task module",
+        )
+        return source_text, st
+
+
+@final
+class checked_source_loader(importlib.abc.SourceLoader):
+    def __init__(self, source_text: str, origin_path: str) -> None:
+        self.source_bytes = source_text.encode("utf-8")
+        self.origin_path = origin_path
+
+    @override
+    def get_filename(self, fullname: str) -> str:
+        _ = fullname
+        return self.origin_path
+
+    @override
+    def get_data(self, path: str | bytes) -> bytes:
+        _ = path
+        return self.source_bytes
+
+
+@final
+class checked_package_finder(importlib.abc.MetaPathFinder):
+    def __init__(self, pkg_name: str, pkg_root: Path, expected_uid: int) -> None:
+        self.pkg_name = pkg_name
+        self.pkg_root = pkg_root
+        self.expected_uid = expected_uid
+
+    @override
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> importlib.machinery.ModuleSpec | None:
+        _ = path
+        _ = target
+        if fullname != self.pkg_name and not fullname.startswith(f"{self.pkg_name}."):
+            return None
+        rel_parts = fullname.split(".")[1:]
+        root_fd, canonical_root = open_dir_no_symlinks(
+            self.pkg_root,
+            context="task package",
+            allow_create=False,
+            require_trusted_ancestors=True,
+            require_trusted_target=True,
+            expected_uid=self.expected_uid,
+        )
+        cur_fd = root_fd
+        cur_path = canonical_root
+        try:
+            for seg in rel_parts[:-1]:
+                cur_path = cur_path / seg
+                next_fd = open_dir_checked(
+                    seg, label=str(cur_path), context="task package", dir_fd=cur_fd
+                )
+                os.close(cur_fd)
+                cur_fd = next_fd
+                if not is_trusted_dir_stat(
+                    os.fstat(cur_fd), expected_uid=self.expected_uid
+                ):
+                    raise ValueError(f"untrusted task package directory: {cur_path}")
+                _ = read_verified_python_file(
+                    cur_fd,
+                    "__init__.py",
+                    expected_uid=self.expected_uid,
+                    label=str(cur_path / "__init__.py"),
+                )
+
+            if not rel_parts:
+                origin = str(cur_path / "__init__.py")
+                source_text, _ = read_verified_python_file(
+                    cur_fd,
+                    "__init__.py",
+                    expected_uid=self.expected_uid,
+                    label=origin,
+                )
+                return make_verified_module_spec(
+                    fullname, source_text, origin=origin, is_package=True
+                )
+
+            leaf = rel_parts[-1]
+            try:
+                dir_st = os.stat(leaf, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                dir_st = None
+            if dir_st is not None:
+                if stat.S_ISLNK(dir_st.st_mode):
+                    raise ValueError(
+                        f"symlink refused in task package: {cur_path / leaf}"
+                    )
+                if stat.S_ISDIR(dir_st.st_mode):
+                    sub_path = cur_path / leaf
+                    sub_fd = open_dir_checked(
+                        leaf, label=str(sub_path), context="task package", dir_fd=cur_fd
+                    )
+                    try:
+                        if not is_trusted_dir_stat(
+                            os.fstat(sub_fd), expected_uid=self.expected_uid
+                        ):
+                            raise ValueError(
+                                f"untrusted task package directory: {sub_path}"
+                            )
+                        origin = str(sub_path / "__init__.py")
+                        source_text, _ = read_verified_python_file(
+                            sub_fd,
+                            "__init__.py",
+                            expected_uid=self.expected_uid,
+                            label=origin,
+                        )
+                    finally:
+                        os.close(sub_fd)
+                    return make_verified_module_spec(
+                        fullname, source_text, origin=origin, is_package=True
+                    )
+
+            py_name = f"{leaf}.py"
+            try:
+                _ = os.stat(py_name, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            origin = str(cur_path / py_name)
+            source_text, _ = read_verified_python_file(
+                cur_fd,
+                py_name,
+                expected_uid=self.expected_uid,
+                label=origin,
+            )
+            return make_verified_module_spec(
+                fullname, source_text, origin=origin, is_package=False
+            )
+        finally:
+            os.close(cur_fd)
+
+
+def make_verified_module_spec(
+    fullname: str,
+    source_text: str,
+    *,
+    origin: str,
+    is_package: bool,
+) -> importlib.machinery.ModuleSpec:
+    spec = importlib.machinery.ModuleSpec(
+        fullname,
+        checked_source_loader(source_text, origin),
+        origin=origin,
+        is_package=is_package,
+    )
+    spec.has_location = True
+    if is_package:
+        spec.submodule_search_locations = []
+    return spec
+
+
+def install_checked_package_finder(
+    pkg_name: str, pkg_root: Path, *, expected_uid: int
+) -> None:
+    if pkg_name == "ria":
+        raise ValueError("task package cannot shadow 'ria'")
+    sys.meta_path[:] = [
+        finder
+        for finder in sys.meta_path
+        if not (
+            isinstance(finder, checked_package_finder) and finder.pkg_name == pkg_name
+        )
+    ]
+    sys.meta_path.insert(0, checked_package_finder(pkg_name, pkg_root, expected_uid))
+
+
+def verified_package_root_for(
+    canonical_parent: Path, *, expected_uid: int
+) -> Path | None:
+    pkg: Path | None = None
+    cur = canonical_parent
+    while cur != cur.parent:
+        cur_fd, cur_canonical = open_dir_no_symlinks(
+            cur,
+            context="task package",
+            allow_create=False,
+            require_trusted_ancestors=True,
+            require_trusted_target=False,
+            expected_uid=expected_uid,
+        )
+        try:
+            cur_st = os.fstat(cur_fd)
+            try:
+                init_st = os.stat("__init__.py", dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(init_st.st_mode):
+                raise ValueError(
+                    f"symlink refused in task package: {cur_canonical / '__init__.py'}"
+                )
+            if not is_trusted_dir_stat(cur_st, expected_uid=expected_uid):
+                raise ValueError(f"untrusted task package directory: {cur_canonical}")
+            if not is_trusted_file_stat(init_st, expected_uid=expected_uid):
+                raise ValueError(
+                    f"untrusted task package __init__.py: {cur_canonical / '__init__.py'}"
+                )
+            pkg = cur_canonical
+        finally:
+            os.close(cur_fd)
+        cur = cur.parent
+    return pkg
+
+
 def evict_conflicting_package_modules(pkg_name: str, pkg_root: Path) -> None:
     existing_pkg = sys.modules.get(pkg_name)
     existing_file = (
@@ -208,7 +455,7 @@ def evict_conflicting_package_modules(pkg_name: str, pkg_root: Path) -> None:
         if existing_pkg is not None
         else None
     )
-    if existing_file is None or Path(existing_file).resolve().parent == pkg_root:
+    if existing_file is None or Path(existing_file).parent == pkg_root:
         return
     stale = [
         key for key in sys.modules if key == pkg_name or key.startswith(f"{pkg_name}.")
@@ -217,45 +464,36 @@ def evict_conflicting_package_modules(pkg_name: str, pkg_root: Path) -> None:
         del sys.modules[name]
 
 
-def load_package_root_module(pkg_name: str, pkg_root: Path) -> ModuleType:
-    existing = sys.modules.get(pkg_name)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(
-        pkg_name,
-        pkg_root / "__init__.py",
-        submodule_search_locations=[str(pkg_root)],
+def import_verified_task_module(
+    canonical_file: Path, *, source_text: str, expected_uid: int
+) -> ModuleType:
+    pkg_root = verified_package_root_for(
+        canonical_file.parent, expected_uid=expected_uid
     )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"could not load package from {pkg_root}")
+    if pkg_root is not None:
+        pkg_name = pkg_root.name
+        evict_conflicting_package_modules(pkg_name, pkg_root)
+        install_checked_package_finder(pkg_name, pkg_root, expected_uid=expected_uid)
+        importlib.invalidate_caches()
+        pkg_module = importlib.import_module(pkg_name)
+        rel_parts = canonical_file.relative_to(pkg_root).with_suffix("").parts
+        if rel_parts == ("__init__",):
+            return pkg_module
+        return importlib.import_module(".".join((pkg_name, *rel_parts)))
+
+    module_name = f"ria_target_{canonical_file.stem}"
+    origin = str(canonical_file)
+    spec = make_verified_module_spec(
+        module_name, source_text, origin=origin, is_package=False
+    )
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[pkg_name] = module
+    sys.modules[module_name] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        _ = sys.modules.pop(pkg_name, None)
+        _ = sys.modules.pop(module_name, None)
         raise
-    return module
-
-
-def import_task_module(file_path: Path) -> ModuleType:
-    pkg_root = package_root_for(file_path)
-    if pkg_root is not None:
-        evict_conflicting_package_modules(pkg_root.name, pkg_root)
-        importlib.invalidate_caches()
-        pkg_module = load_package_root_module(pkg_root.name, pkg_root)
-        rel_parts = file_path.relative_to(pkg_root).with_suffix("").parts
-        if rel_parts == ("__init__",):
-            return pkg_module
-        return importlib.import_module(".".join((pkg_root.name, *rel_parts)))
-
-    module_name = f"ria_target_{file_path.stem}"
-    spec = importlib.util.spec_from_file_location(module_name, file_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"could not load module from {file_path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
     return module
 
 
@@ -304,13 +542,47 @@ def resolve_task_class(target: str) -> type[task]:
     else:
         class_name = suffix
 
-    file_path = Path(raw_path).resolve()
-    if not file_path.is_file():
-        raise FileNotFoundError(f"task module not found: {file_path}")
-    module = import_task_module(file_path)
+    raw = Path(raw_path)
+    if ".." in raw.parts or not raw.name or raw.name in {".", ".."}:
+        raise ValueError(f"invalid task module path: {raw_path!r}")
+    parent_fd, canonical_parent = open_dir_no_symlinks(
+        raw.parent,
+        context="task module",
+        allow_create=False,
+        require_trusted_ancestors=False,
+        require_trusted_target=False,
+    )
+    try:
+        canonical_file = canonical_parent / raw.name
+        source_text, file_st = read_verified_python_file(
+            parent_fd,
+            raw.name,
+            expected_uid=None,
+            label=str(canonical_file),
+        )
+        euid = os.geteuid()
+        expected_uid = file_st.st_uid if euid == 0 else euid
+        if not is_trusted_dir_stat(os.fstat(parent_fd), expected_uid=expected_uid):
+            raise ValueError(f"untrusted task module directory: {canonical_parent}")
+    finally:
+        os.close(parent_fd)
+
+    check_fd, _ = open_dir_no_symlinks(
+        canonical_parent,
+        context="task module",
+        allow_create=False,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+        expected_uid=expected_uid,
+    )
+    os.close(check_fd)
+
+    module = import_verified_task_module(
+        canonical_file, source_text=source_text, expected_uid=expected_uid
+    )
     return select_task_subclass(
         module,
-        file_path=file_path,
+        file_path=canonical_file,
         raw_path=raw_path,
         target=target,
         class_name=class_name,
@@ -322,13 +594,45 @@ def resolve_task_source(task_cls: type[task]) -> task_source:
     source_file = inspect.getsourcefile(task_cls)
     if source_file is None:
         raise ValueError(f"cannot locate source file for {task_cls.__name__}")
-    file_path = Path(source_file).resolve()
-    pkg_root = package_root_for(file_path)
+    raw = Path(source_file)
+    parent_fd, canonical_parent = open_dir_no_symlinks(
+        raw.parent,
+        context="task source",
+        allow_create=False,
+        require_trusted_ancestors=False,
+        require_trusted_target=False,
+    )
+    try:
+        canonical_file = canonical_parent / raw.name
+        _, file_st = read_verified_python_file(
+            parent_fd,
+            raw.name,
+            expected_uid=None,
+            label=str(canonical_file),
+        )
+        euid = os.geteuid()
+        expected_uid = file_st.st_uid if euid == 0 else euid
+        if not is_trusted_dir_stat(os.fstat(parent_fd), expected_uid=expected_uid):
+            raise ValueError(f"untrusted task source directory: {canonical_parent}")
+    finally:
+        os.close(parent_fd)
+
+    check_fd, _ = open_dir_no_symlinks(
+        canonical_parent,
+        context="task source",
+        allow_create=False,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+        expected_uid=expected_uid,
+    )
+    os.close(check_fd)
+
+    pkg_root = verified_package_root_for(canonical_parent, expected_uid=expected_uid)
     if pkg_root is not None:
-        rel_file = file_path.relative_to(pkg_root.parent).as_posix()
+        rel_file = canonical_file.relative_to(pkg_root.parent).as_posix()
         return task_source(pkg_root, True, f"/ria/src/{rel_file}:{task_cls.__name__}")
     return task_source(
-        file_path, False, f"/ria/src/{file_path.name}:{task_cls.__name__}"
+        canonical_file, False, f"/ria/src/{canonical_file.name}:{task_cls.__name__}"
     )
 
 
@@ -367,29 +671,76 @@ entry.chmod(0o755)
 """
 
 
-def copy_ria_runtime(dst: Path) -> None:
+def copy_ria_runtime(dst: Path, *, dst_fd: int | None = None) -> None:
     """Bundle a self-contained, lockfile-pinned copy of `ria` for container installation."""
     pkg_src = Path(__file__).resolve().parent
     repo_root = pkg_src.parent
-    pyproject_src = repo_root / "pyproject.toml"
-    lock_src = repo_root / "uv.lock"
-    if not pyproject_src.is_file() or not lock_src.is_file():
-        raise FileNotFoundError(
-            f"ria pyproject.toml and uv.lock not found under {repo_root}"
+    repo_fd = open_dir_checked(repo_root, label=str(repo_root), context="ria runtime")
+    pkg_src_fd = open_dir_checked(pkg_src, label=str(pkg_src), context="ria runtime")
+    owned_dst_fd = -1
+    try:
+        if dst_fd is None:
+            owned_dst_fd, _ = open_dir_no_symlinks(
+                dst, context="ria runtime", allow_create=True
+            )
+            target_fd = owned_dst_fd
+        else:
+            target_fd = dst_fd
+        pkg_dst_fd = open_or_create_dir_checked(
+            "ria", label=str(dst / "ria"), context="ria runtime", dir_fd=target_fd
         )
+        try:
+            with os.scandir(pkg_src_fd) as scanner:
+                names = sorted(entry.name for entry in scanner)
+            for name in names:
+                if not (name.endswith(".py") or name == "py.typed"):
+                    continue
+                item_st = os.stat(name, dir_fd=pkg_src_fd, follow_symlinks=False)
+                if not stat.S_ISREG(item_st.st_mode):
+                    continue
+                _ = copy_regular_file(
+                    name,
+                    name,
+                    remaining_bytes=source_copy_limits.max_bytes,
+                    label=f"ria/{name}",
+                    context="ria runtime",
+                    dir_fd=pkg_src_fd,
+                    dst_dir_fd=pkg_dst_fd,
+                )
+        finally:
+            os.close(pkg_dst_fd)
 
-    pkg_dst = dst / "ria"
-    pkg_dst.mkdir(parents=True, exist_ok=True)
-    for item in pkg_src.iterdir():
-        if item.is_file() and (item.suffix == ".py" or item.name == "py.typed"):
-            _ = shutil.copy2(item, pkg_dst / item.name)
-
-    _ = shutil.copy2(pyproject_src, dst / "pyproject.toml")
-    _ = shutil.copy2(lock_src, dst / "uv.lock")
-    ria_ver = importlib.metadata.version("ria")
-    _ = (dst / "install.py").write_text(
-        render_runtime_installer(ria_ver), encoding="utf-8"
-    )
+        for meta_name in ("pyproject.toml", "uv.lock"):
+            try:
+                _ = os.stat(meta_name, dir_fd=repo_fd, follow_symlinks=False)
+            except FileNotFoundError as err:
+                raise FileNotFoundError(
+                    f"ria pyproject.toml and uv.lock not found under {repo_root}"
+                ) from err
+            _ = copy_regular_file(
+                meta_name,
+                meta_name,
+                remaining_bytes=source_copy_limits.max_bytes,
+                label=str(repo_root / meta_name),
+                context="ria runtime",
+                dir_fd=repo_fd,
+                dst_dir_fd=target_fd,
+            )
+        ria_ver = importlib.metadata.version("ria")
+        write_regular_text_pinned(
+            target_fd,
+            "install.py",
+            render_runtime_installer(ria_ver),
+            mode=file_mode,
+            overwrite=False,
+            label=str(dst / "install.py"),
+            context="ria runtime",
+        )
+    finally:
+        if owned_dst_fd >= 0:
+            os.close(owned_dst_fd)
+        os.close(pkg_src_fd)
+        os.close(repo_fd)
 
 
 def is_ignored_task_source_file(name: str) -> bool:
@@ -407,51 +758,119 @@ def is_ignored_task_source_dir(rel: PurePosixPath) -> bool:
     )
 
 
-def copy_task_source(source: task_source, *, ria_src_dir: Path) -> None:
-    ria_src_dir.mkdir(parents=True, exist_ok=True)
-    if source.is_package:
-        copy_tree_checked(
-            source.path,
-            ria_src_dir / source.path.name,
-            limits=source_copy_limits,
-            context="task source",
-            skip_file=is_ignored_task_source_file,
-            skip_dir=is_ignored_task_source_dir,
-            preserve_exec=True,
-        )
-    else:
-        _ = copy_regular_file(
-            source.path,
-            ria_src_dir / source.path.name,
-            remaining_bytes=source_copy_limits.max_bytes,
-            label=source.path.name,
-            context="task source",
-            preserve_exec=True,
-        )
+def copy_task_source(
+    source: task_source, *, ria_src_dir: Path, ria_src_fd: int | None = None
+) -> None:
+    owned_dst_fd = -1
+    try:
+        if ria_src_fd is None:
+            owned_dst_fd, _ = open_dir_no_symlinks(
+                ria_src_dir, context="task source", allow_create=True
+            )
+            dst_fd = owned_dst_fd
+        else:
+            dst_fd = ria_src_fd
+        if source.is_package:
+            src_fd, _ = open_dir_no_symlinks(
+                source.path, context="task source", allow_create=False
+            )
+            try:
+                pkg_dst_fd = open_or_create_dir_checked(
+                    source.path.name,
+                    label=str(ria_src_dir / source.path.name),
+                    context="task source",
+                    dir_fd=dst_fd,
+                )
+                try:
+                    copy_dir_fd_to_fd_checked(
+                        src_fd,
+                        pkg_dst_fd,
+                        limits=source_copy_limits,
+                        context="task source",
+                        skip_file=is_ignored_task_source_file,
+                        skip_dir=is_ignored_task_source_dir,
+                        preserve_exec=True,
+                    )
+                finally:
+                    os.close(pkg_dst_fd)
+            finally:
+                os.close(src_fd)
+        else:
+            src_parent_fd, _ = open_dir_no_symlinks(
+                source.path.parent, context="task source", allow_create=False
+            )
+            try:
+                _ = copy_regular_file(
+                    source.path.name,
+                    source.path.name,
+                    remaining_bytes=source_copy_limits.max_bytes,
+                    label=source.path.name,
+                    context="task source",
+                    preserve_exec=True,
+                    dir_fd=src_parent_fd,
+                    dst_dir_fd=dst_fd,
+                )
+            finally:
+                os.close(src_parent_fd)
+    finally:
+        if owned_dst_fd >= 0:
+            os.close(owned_dst_fd)
 
 
-def copy_venv_files(venv_dir: Path, dst_dir: Path) -> None:
-    pyproject = venv_dir / "pyproject.toml"
-    uv_lock = venv_dir / "uv.lock"
-    if not pyproject.is_file():
-        raise FileNotFoundError(f"venv pyproject.toml not found: {pyproject}")
-    if not uv_lock.is_file():
-        raise FileNotFoundError(f"venv uv.lock not found: {uv_lock}")
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    _ = copy_regular_file(
-        pyproject,
-        dst_dir / "pyproject.toml",
-        remaining_bytes=source_copy_limits.max_bytes,
-        label=str(pyproject),
-        context="venv pyproject.toml",
+def copy_venv_files(
+    venv_dir: Path, dst_dir: Path, *, dst_fd: int | None = None
+) -> None:
+    venv_fd, canonical_venv = open_dir_no_symlinks(
+        venv_dir, context="venv", allow_create=False
     )
-    _ = copy_regular_file(
-        uv_lock,
-        dst_dir / "uv.lock",
-        remaining_bytes=source_copy_limits.max_bytes,
-        label=str(uv_lock),
-        context="venv uv.lock",
+    owned_dst_fd = -1
+    try:
+        for req_name in ("pyproject.toml", "uv.lock"):
+            try:
+                _ = os.stat(req_name, dir_fd=venv_fd, follow_symlinks=False)
+            except FileNotFoundError as err:
+                raise FileNotFoundError(
+                    f"venv {req_name} not found: {canonical_venv / req_name}"
+                ) from err
+        if dst_fd is None:
+            owned_dst_fd, _ = open_dir_no_symlinks(
+                dst_dir, context="venv", allow_create=True
+            )
+            target_fd = owned_dst_fd
+        else:
+            target_fd = dst_fd
+        for req_name in ("pyproject.toml", "uv.lock"):
+            _ = copy_regular_file(
+                req_name,
+                req_name,
+                remaining_bytes=source_copy_limits.max_bytes,
+                label=str(canonical_venv / req_name),
+                context=f"venv {req_name}",
+                dir_fd=venv_fd,
+                dst_dir_fd=target_fd,
+            )
+    finally:
+        if owned_dst_fd >= 0:
+            os.close(owned_dst_fd)
+        os.close(venv_fd)
+
+
+def read_raw_dockerfile_checked(path: Path) -> str:
+    if ".." in path.parts or not path.name or path.name in {".", ".."}:
+        raise ValueError(f"invalid Dockerfile path: {path}")
+    parent_fd, canonical_parent = open_dir_no_symlinks(
+        path.parent, context="Dockerfile", allow_create=False
     )
+    try:
+        return read_regular_text(
+            path.name,
+            max_bytes=max_metadata_file_bytes,
+            label=str(canonical_parent / path.name),
+            context="Dockerfile",
+            dir_fd=parent_fd,
+        )
+    finally:
+        os.close(parent_fd)
 
 
 def ensure_dockerfile_text_pinned(
@@ -492,9 +911,8 @@ def ensure_image_pinned(
         raise ValueError(f"{msg} or pass --dangerously-allow-unpinned-containers")
 
     assert img.dockerfile is not None
-    if not img.dockerfile.is_file():
-        raise FileNotFoundError(f"Dockerfile not found: {img.dockerfile}")
-    unpinned = dockerfile_unpinned_refs(img.dockerfile)
+    raw_text = read_raw_dockerfile_checked(img.dockerfile)
+    unpinned = dockerfile_unpinned_refs_text(raw_text)
     if not unpinned:
         return
     refs = ", ".join(repr(ref) for ref in unpinned)
@@ -535,82 +953,192 @@ def ria_bin_path(box: container) -> str:
 def stage_ria_bundle(
     context_dir: Path,
     *,
+    context_fd: int,
     task_id: str,
     config_json: str,
     source: task_source,
 ) -> None:
     ria_dir = context_dir / "ria"
-    copy_ria_runtime(ria_dir / "runtime")
-    copy_task_source(source, ria_src_dir=ria_dir / "src")
-    _ = (ria_dir / f"{task_id}.json").write_text(config_json, encoding="utf-8")
+    ria_fd = open_or_create_dir_checked(
+        "ria", label=str(ria_dir), context="ria bundle", dir_fd=context_fd
+    )
+    try:
+        runtime_fd = open_or_create_dir_checked(
+            "runtime",
+            label=str(ria_dir / "runtime"),
+            context="ria bundle",
+            dir_fd=ria_fd,
+        )
+        try:
+            copy_ria_runtime(ria_dir / "runtime", dst_fd=runtime_fd)
+        finally:
+            os.close(runtime_fd)
+        src_fd = open_or_create_dir_checked(
+            "src", label=str(ria_dir / "src"), context="ria bundle", dir_fd=ria_fd
+        )
+        try:
+            copy_task_source(source, ria_src_dir=ria_dir / "src", ria_src_fd=src_fd)
+        finally:
+            os.close(src_fd)
+        write_regular_text_pinned(
+            ria_fd,
+            f"{task_id}.json",
+            config_json,
+            mode=private_file_mode,
+            overwrite=False,
+            label=str(ria_dir / f"{task_id}.json"),
+            context="ria bundle",
+        )
+    finally:
+        os.close(ria_fd)
 
 
 def is_env_secret_dir(rel: PurePosixPath) -> bool:
     return any(is_env_secret_filename(part) for part in rel.parts)
 
 
-def stage_image_steps(img: image, context_dir: Path) -> list[str]:
+def stage_image_steps(
+    img: image, context_dir: Path, *, context_fd: int | None = None
+) -> list[str]:
     lines: list[str] = []
     copy_index = 0
-    for step in img.steps:
-        match step.kind:
-            case "apt":
-                pkgs = " ".join(shlex.quote(pkg) for pkg in step.args)
-                lines.append(
-                    f"RUN apt-get update && apt-get install -y --no-install-recommends -- {pkgs} && rm -rf /var/lib/apt/lists/*"
-                )
-            case "env":
-                key, value = step.args
-                lines.append(f"ENV {key}={json.dumps(value)}")
-            case "run":
-                lines.append(f"RUN {step.args[0]}")
-            case "copy":
-                src_raw, dst = step.args
-                src_path = Path(src_raw)
-                try:
-                    src_st = os.lstat(src_path)
-                except FileNotFoundError as err:
-                    raise FileNotFoundError(
-                        f"image.copy source not found: {src_path}"
-                    ) from err
-                if stat.S_ISLNK(src_st.st_mode):
-                    raise ValueError(f"symlink refused in image.copy: {src_path}")
-                if is_env_secret_filename(src_path.name):
-                    raise ValueError(
-                        f"secret dotenv file refused in image.copy: {src_path}"
+    owned_ctx_fd = -1
+    files_fd = -1
+    try:
+        for step in img.steps:
+            match step.kind:
+                case "apt":
+                    pkgs = " ".join(shlex.quote(pkg) for pkg in step.args)
+                    lines.append(
+                        f"RUN apt-get update && apt-get install -y --no-install-recommends -- {pkgs} && rm -rf /var/lib/apt/lists/*"
                     )
-                rel_name = f"{copy_index}_{src_path.name}"
-                copy_index += 1
-                staged = context_dir / "files" / rel_name
-                staged.parent.mkdir(parents=True, exist_ok=True)
-                if stat.S_ISDIR(src_st.st_mode):
-                    copy_tree_checked(
-                        src_path,
-                        staged,
-                        limits=source_copy_limits,
-                        context="image.copy",
-                        skip_file=is_env_secret_filename,
-                        skip_dir=is_env_secret_dir,
-                        preserve_exec=True,
-                    )
-                else:
-                    _ = copy_regular_file(
-                        src_path,
-                        staged,
-                        remaining_bytes=source_copy_limits.max_bytes,
-                        label=str(src_path),
-                        context="image.copy",
-                        preserve_exec=True,
-                    )
-                copy_args = json.dumps([f"files/{rel_name}", dst])
-                lines.append(f"COPY {copy_args}")
+                case "env":
+                    key, value = step.args
+                    lines.append(f"ENV {key}={json.dumps(value)}")
+                case "run":
+                    lines.append(f"RUN {step.args[0]}")
+                case "copy":
+                    src_raw, dst = step.args
+                    src_path = Path(src_raw)
+                    if (
+                        ".." in src_path.parts
+                        or not src_path.name
+                        or src_path.name in {".", ".."}
+                    ):
+                        raise ValueError(f"invalid image.copy source path: {src_path}")
+                    try:
+                        src_parent_fd, canonical_parent = open_dir_no_symlinks(
+                            src_path.parent, context="image.copy", allow_create=False
+                        )
+                    except FileNotFoundError as err:
+                        raise FileNotFoundError(
+                            f"image.copy source not found: {src_path}"
+                        ) from err
+                    try:
+                        canonical_src = canonical_parent / src_path.name
+                        try:
+                            src_st = os.stat(
+                                src_path.name,
+                                dir_fd=src_parent_fd,
+                                follow_symlinks=False,
+                            )
+                        except FileNotFoundError as err:
+                            raise FileNotFoundError(
+                                f"image.copy source not found: {src_path}"
+                            ) from err
+                        if stat.S_ISLNK(src_st.st_mode):
+                            raise ValueError(
+                                f"symlink refused in image.copy: {src_path}"
+                            )
+                        if is_env_secret_filename(src_path.name):
+                            raise ValueError(
+                                f"secret dotenv file refused in image.copy: {src_path}"
+                            )
+                        if files_fd < 0:
+                            if context_fd is None:
+                                owned_ctx_fd, _ = open_dir_no_symlinks(
+                                    context_dir, context="image.copy", allow_create=True
+                                )
+                                ctx_fd = owned_ctx_fd
+                            else:
+                                ctx_fd = context_fd
+                            files_fd = open_or_create_dir_checked(
+                                "files",
+                                label=str(context_dir / "files"),
+                                context="image.copy",
+                                dir_fd=ctx_fd,
+                            )
+                        rel_name = f"{copy_index}_{src_path.name}"
+                        copy_index += 1
+                        if stat.S_ISDIR(src_st.st_mode):
+                            src_child_fd = open_dir_checked(
+                                src_path.name,
+                                label=str(canonical_src),
+                                context="image.copy",
+                                dir_fd=src_parent_fd,
+                            )
+                            try:
+                                dst_child_fd = open_or_create_dir_checked(
+                                    rel_name,
+                                    label=str(context_dir / "files" / rel_name),
+                                    context="image.copy",
+                                    dir_fd=files_fd,
+                                )
+                                try:
+                                    copy_dir_fd_to_fd_checked(
+                                        src_child_fd,
+                                        dst_child_fd,
+                                        limits=source_copy_limits,
+                                        context="image.copy",
+                                        skip_file=is_env_secret_filename,
+                                        skip_dir=is_env_secret_dir,
+                                        preserve_exec=True,
+                                    )
+                                finally:
+                                    os.close(dst_child_fd)
+                            finally:
+                                os.close(src_child_fd)
+                        else:
+                            _ = copy_regular_file(
+                                src_path.name,
+                                rel_name,
+                                remaining_bytes=source_copy_limits.max_bytes,
+                                label=str(canonical_src),
+                                context="image.copy",
+                                preserve_exec=True,
+                                dir_fd=src_parent_fd,
+                                dst_dir_fd=files_fd,
+                            )
+                    finally:
+                        os.close(src_parent_fd)
+                    copy_args = json.dumps([f"files/{rel_name}", dst])
+                    lines.append(f"COPY {copy_args}")
+    finally:
+        if files_fd >= 0:
+            os.close(files_fd)
+        if owned_ctx_fd >= 0:
+            os.close(owned_ctx_fd)
     return lines
 
 
-def render_venv_layers(box: container, context_dir: Path) -> list[str]:
+def render_venv_layers(
+    box: container, context_dir: Path, *, context_fd: int | None = None
+) -> list[str]:
     lines = ["COPY ria/runtime/ /ria/runtime/"]
     if box.venv is not None:
-        copy_venv_files(box.venv, context_dir / "venv")
+        if context_fd is not None:
+            venv_dst_fd = open_or_create_dir_checked(
+                "venv",
+                label=str(context_dir / "venv"),
+                context="venv",
+                dir_fd=context_fd,
+            )
+            try:
+                copy_venv_files(box.venv, context_dir / "venv", dst_fd=venv_dst_fd)
+            finally:
+                os.close(venv_dst_fd)
+        else:
+            copy_venv_files(box.venv, context_dir / "venv")
         lines.append("COPY venv/pyproject.toml venv/uv.lock /opt/venv-src/")
         lines.append(
             f"RUN {render_venv_sync_run('/opt/venv', project_dir='/opt/venv-src')} && rm -rf /ria/runtime /opt/venv-src"
@@ -644,6 +1172,7 @@ def prepare_context_and_dockerfile(
     box: container,
     *,
     context_dir: Path,
+    context_fd: int | None = None,
     task_id: str,
     config_json: str,
     source: task_source,
@@ -654,41 +1183,101 @@ def prepare_context_and_dockerfile(
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
 ) -> None:
-    context_dir.mkdir(parents=True, exist_ok=True)
-    if box.image.dockerfile is not None:
-        if not dangerously_allow_raw_dockerfile:
-            raise ValueError(
-                f"{label} uses raw Dockerfile {box.image.dockerfile}; use image.from_base(...) or pass --dangerously-allow-raw-dockerfile"
+    owned_ctx_fd = -1
+    try:
+        if context_fd is None:
+            owned_ctx_fd, _ = open_dir_no_symlinks(
+                context_dir, context="stage context", allow_create=True
             )
+            ctx_fd = owned_ctx_fd
+        else:
+            ctx_fd = context_fd
+        if box.image.dockerfile is not None:
+            if not dangerously_allow_raw_dockerfile:
+                raise ValueError(
+                    f"{label} uses raw Dockerfile {box.image.dockerfile}; use image.from_base(...) or pass --dangerously-allow-raw-dockerfile"
+                )
+            ensure_image_pinned(
+                box.image,
+                label=label,
+                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            )
+            raw_text = read_raw_dockerfile_checked(box.image.dockerfile).rstrip()
+            stage_ria_bundle(
+                context_dir,
+                context_fd=ctx_fd,
+                task_id=task_id,
+                config_json=config_json,
+                source=source,
+            )
+            tail = [
+                "USER root",
+                f"COPY --from={uv_image} /uv /usr/local/bin/uv",
+                *render_venv_layers(box, context_dir, context_fd=ctx_fd),
+                *render_non_root_user_layer(user),
+                f"RUN mkdir -p {shlex.quote(workdir)}",
+                f"WORKDIR {workdir}",
+            ]
+            if include_tests:
+                tail.extend(
+                    ["COPY test.sh /tests/test.sh", "RUN chmod 0700 /tests/test.sh"]
+                )
+            tail.extend(
+                [
+                    "COPY ria/src/ /ria/src/",
+                    "RUN chmod -R 0700 /ria",
+                    f"COPY ria/{task_id}.json /ria/{task_id}.json",
+                    f"RUN chmod 0600 /ria/{task_id}.json",
+                ]
+            )
+            rendered = raw_text + "\n" + "\n".join(tail) + "\n"
+            ensure_dockerfile_text_pinned(
+                rendered,
+                label=label,
+                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            )
+            write_regular_text_pinned(
+                ctx_fd,
+                "Dockerfile",
+                rendered,
+                mode=file_mode,
+                overwrite=False,
+                label=str(context_dir / "Dockerfile"),
+                context="Dockerfile",
+            )
+            return
+
         ensure_image_pinned(
             box.image,
             label=label,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         )
-        raw_text = read_regular_text(
-            box.image.dockerfile,
-            max_bytes=source_copy_limits.max_bytes,
-            context="Dockerfile",
-        ).rstrip()
+        assert box.image.base is not None
         stage_ria_bundle(
             context_dir,
+            context_fd=ctx_fd,
             task_id=task_id,
             config_json=config_json,
             source=source,
         )
-        tail = [
-            "USER root",
+
+        lines = [
+            *render_agent_fetch_stage(box.image.base, box.image.agents),
+            f"FROM {box.image.base}",
             f"COPY --from={uv_image} /uv /usr/local/bin/uv",
-            *render_venv_layers(box, context_dir),
+            *render_agent_runtime_layers(box.image.agents),
+            *stage_image_steps(box.image, context_dir, context_fd=ctx_fd),
+            *render_venv_layers(box, context_dir, context_fd=ctx_fd),
             *render_non_root_user_layer(user),
+            *render_agent_post_user_layers(box.image.agents, user),
             f"RUN mkdir -p {shlex.quote(workdir)}",
             f"WORKDIR {workdir}",
         ]
         if include_tests:
-            tail.extend(
+            lines.extend(
                 ["COPY test.sh /tests/test.sh", "RUN chmod 0700 /tests/test.sh"]
             )
-        tail.extend(
+        lines.extend(
             [
                 "COPY ria/src/ /ria/src/",
                 "RUN chmod -R 0700 /ria",
@@ -696,57 +1285,24 @@ def prepare_context_and_dockerfile(
                 f"RUN chmod 0600 /ria/{task_id}.json",
             ]
         )
-        rendered = raw_text + "\n" + "\n".join(tail) + "\n"
+        rendered = "\n".join(lines) + "\n"
         ensure_dockerfile_text_pinned(
             rendered,
             label=label,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         )
-        _ = (context_dir / "Dockerfile").write_text(rendered, encoding="utf-8")
-        return
-
-    ensure_image_pinned(
-        box.image,
-        label=label,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-    )
-    assert box.image.base is not None
-    stage_ria_bundle(
-        context_dir,
-        task_id=task_id,
-        config_json=config_json,
-        source=source,
-    )
-
-    lines = [
-        *render_agent_fetch_stage(box.image.base, box.image.agents),
-        f"FROM {box.image.base}",
-        f"COPY --from={uv_image} /uv /usr/local/bin/uv",
-        *render_agent_runtime_layers(box.image.agents),
-        *stage_image_steps(box.image, context_dir),
-        *render_venv_layers(box, context_dir),
-        *render_non_root_user_layer(user),
-        *render_agent_post_user_layers(box.image.agents, user),
-        f"RUN mkdir -p {shlex.quote(workdir)}",
-        f"WORKDIR {workdir}",
-    ]
-    if include_tests:
-        lines.extend(["COPY test.sh /tests/test.sh", "RUN chmod 0700 /tests/test.sh"])
-    lines.extend(
-        [
-            "COPY ria/src/ /ria/src/",
-            "RUN chmod -R 0700 /ria",
-            f"COPY ria/{task_id}.json /ria/{task_id}.json",
-            f"RUN chmod 0600 /ria/{task_id}.json",
-        ]
-    )
-    rendered = "\n".join(lines) + "\n"
-    ensure_dockerfile_text_pinned(
-        rendered,
-        label=label,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-    )
-    _ = (context_dir / "Dockerfile").write_text(rendered, encoding="utf-8")
+        write_regular_text_pinned(
+            ctx_fd,
+            "Dockerfile",
+            rendered,
+            mode=file_mode,
+            overwrite=False,
+            label=str(context_dir / "Dockerfile"),
+            context="Dockerfile",
+        )
+    finally:
+        if owned_ctx_fd >= 0:
+            os.close(owned_ctx_fd)
 
 
 def build_sidecar_service_entry(
@@ -754,13 +1310,14 @@ def build_sidecar_service_entry(
     sc: sidecar,
     *,
     stage_dir: Path,
+    stage_fd: int | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
 ) -> dict[str, object]:
     label = f"sidecar {name!r} image"
     service: dict[str, object] = {}
-    if sc.image.dockerfile is not None:
-        if not dangerously_allow_raw_dockerfile:
+    if sc.image.dockerfile is not None or sc.image.steps:
+        if sc.image.dockerfile is not None and not dangerously_allow_raw_dockerfile:
             raise ValueError(
                 f"{label} uses raw Dockerfile {sc.image.dockerfile}; use image.from_base(...) or pass --dangerously-allow-raw-dockerfile"
             )
@@ -770,40 +1327,64 @@ def build_sidecar_service_entry(
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         )
         sidecar_ctx = stage_dir / "sidecar" / name
-        sidecar_ctx.mkdir(parents=True, exist_ok=True)
-        raw_text = read_regular_text(
-            sc.image.dockerfile,
-            max_bytes=source_copy_limits.max_bytes,
-            context="Dockerfile",
-        ).rstrip()
-        rendered = raw_text + "\n"
-        ensure_dockerfile_text_pinned(
-            rendered,
-            label=label,
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        )
-        _ = (sidecar_ctx / "Dockerfile").write_text(rendered, encoding="utf-8")
-        service["build"] = {"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}
-    elif sc.image.steps:
-        ensure_image_pinned(
-            sc.image,
-            label=label,
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        )
-        assert sc.image.base is not None
-        sidecar_ctx = stage_dir / "sidecar" / name
-        sidecar_ctx.mkdir(parents=True, exist_ok=True)
-        df_lines = [
-            f"FROM {sc.image.base}",
-            *stage_image_steps(sc.image, sidecar_ctx),
-        ]
-        rendered = "\n".join(df_lines) + "\n"
-        ensure_dockerfile_text_pinned(
-            rendered,
-            label=label,
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        )
-        _ = (sidecar_ctx / "Dockerfile").write_text(rendered, encoding="utf-8")
+        owned_stage_fd = -1
+        try:
+            if stage_fd is None:
+                owned_stage_fd, _ = open_dir_no_symlinks(
+                    stage_dir, context="sidecar context", allow_create=True
+                )
+                base_fd = owned_stage_fd
+            else:
+                base_fd = stage_fd
+            sc_root_fd = open_or_create_dir_checked(
+                "sidecar",
+                label=str(stage_dir / "sidecar"),
+                context="sidecar context",
+                dir_fd=base_fd,
+            )
+            try:
+                sc_ctx_fd = open_or_create_dir_checked(
+                    name,
+                    label=str(sidecar_ctx),
+                    context="sidecar context",
+                    dir_fd=sc_root_fd,
+                )
+                try:
+                    if sc.image.dockerfile is not None:
+                        raw_text = read_raw_dockerfile_checked(
+                            sc.image.dockerfile
+                        ).rstrip()
+                        rendered = raw_text + "\n"
+                    else:
+                        assert sc.image.base is not None
+                        df_lines = [
+                            f"FROM {sc.image.base}",
+                            *stage_image_steps(
+                                sc.image, sidecar_ctx, context_fd=sc_ctx_fd
+                            ),
+                        ]
+                        rendered = "\n".join(df_lines) + "\n"
+                    ensure_dockerfile_text_pinned(
+                        rendered,
+                        label=label,
+                        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    )
+                    write_regular_text_pinned(
+                        sc_ctx_fd,
+                        "Dockerfile",
+                        rendered,
+                        mode=file_mode,
+                        overwrite=False,
+                        label=str(sidecar_ctx / "Dockerfile"),
+                        context="Dockerfile",
+                    )
+                finally:
+                    os.close(sc_ctx_fd)
+            finally:
+                os.close(sc_root_fd)
+        finally:
+            if owned_stage_fd >= 0:
+                os.close(owned_stage_fd)
         service["build"] = {"context": f"sidecar/{name}", "dockerfile": "Dockerfile"}
     else:
         ensure_image_pinned(
@@ -845,6 +1426,7 @@ def render_compose(
     sidecars: Mapping[str, sidecar],
     *,
     stage_dir: Path | None = None,
+    stage_fd: int | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
 ) -> str:
@@ -858,6 +1440,7 @@ def render_compose(
             name,
             sc,
             stage_dir=stage_dir if stage_dir is not None else Path("."),
+            stage_fd=stage_fd,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
         )
@@ -1077,33 +1660,154 @@ def render_test_sh(item: task, spec: harbor, *, task_spec: str) -> str:
     )
 
 
-def write_instruction(task_dir: Path, item: task, *, with_hints: bool) -> None:
+def write_instruction(
+    task_dir: Path, item: task, *, with_hints: bool, task_dir_fd: int | None = None
+) -> None:
     text = item.instruction().rstrip() + "\n"
     if with_hints:
         hint_text = item.hints()
         if hint_text:
             text = f"{text}\n## Hints\n\n{hint_text.rstrip()}\n"
-    _ = (task_dir / "instruction.md").write_text(text, encoding="utf-8")
+    if task_dir_fd is not None:
+        write_regular_text_pinned(
+            task_dir_fd,
+            "instruction.md",
+            text,
+            mode=file_mode,
+            overwrite=False,
+            label=str(task_dir / "instruction.md"),
+            context="instruction",
+        )
+        return
+    parent_fd, _ = open_dir_no_symlinks(
+        task_dir, context="instruction", allow_create=True
+    )
+    try:
+        write_regular_text_pinned(
+            parent_fd,
+            "instruction.md",
+            text,
+            mode=file_mode,
+            overwrite=True,
+            label=str(task_dir / "instruction.md"),
+            context="instruction",
+        )
+    finally:
+        os.close(parent_fd)
 
 
-def write_optional_qa_notes(task_dir: Path, item: task) -> None:
+def write_optional_qa_notes(
+    task_dir: Path, item: task, *, env_fd: int | None = None
+) -> None:
     qa_text = item.qa()
     if qa_text is None or not qa_text.strip():
         return
-    qa_notes_path = task_dir / qa_notes_rel_path
-    qa_notes_path.parent.mkdir(parents=True, exist_ok=True)
-    _ = qa_notes_path.write_text(qa_text.strip() + "\n", encoding="utf-8")
+    notes = qa_text.strip() + "\n"
+    if env_fd is not None:
+        ria_fd = open_or_create_dir_checked(
+            "ria",
+            label=str(task_dir / "environment" / "ria"),
+            context="qa notes",
+            dir_fd=env_fd,
+        )
+        try:
+            write_regular_text_pinned(
+                ria_fd,
+                "qa_notes.txt",
+                notes,
+                mode=file_mode,
+                overwrite=False,
+                label=str(task_dir / qa_notes_rel_path),
+                context="qa notes",
+            )
+        finally:
+            os.close(ria_fd)
+        return
+    notes_dir_fd, _ = open_dir_no_symlinks(
+        (task_dir / qa_notes_rel_path).parent, context="qa notes", allow_create=True
+    )
+    try:
+        write_regular_text_pinned(
+            notes_dir_fd,
+            "qa_notes.txt",
+            notes,
+            mode=file_mode,
+            overwrite=True,
+            label=str(task_dir / qa_notes_rel_path),
+            context="qa notes",
+        )
+    finally:
+        os.close(notes_dir_fd)
 
 
-def copy_optional_solve_script(task_dir: Path, solve: Path | None) -> None:
+def copy_optional_solve_script(
+    task_dir: Path, solve: Path | None, *, task_dir_fd: int | None = None
+) -> None:
     if solve is None:
         return
-    if not solve.is_file():
-        raise FileNotFoundError(f"solve script not found: {solve}")
-    content = read_regular_text(
-        solve, max_bytes=source_copy_limits.max_bytes, context="solve script"
-    )
-    write_executable(task_dir / "solution" / "solve.sh", content)
+    if ".." in solve.parts or not solve.name or solve.name in {".", ".."}:
+        raise ValueError(f"invalid solve script path: {solve}")
+    try:
+        solve_parent_fd, canonical_parent = open_dir_no_symlinks(
+            solve.parent, context="solve script", allow_create=False
+        )
+    except FileNotFoundError as err:
+        raise FileNotFoundError(f"solve script not found: {solve}") from err
+    try:
+        canonical_solve = canonical_parent / solve.name
+        try:
+            content = read_regular_text(
+                solve.name,
+                max_bytes=source_copy_limits.max_bytes,
+                label=str(canonical_solve),
+                context="solve script",
+                dir_fd=solve_parent_fd,
+            )
+        except FileNotFoundError as err:
+            raise FileNotFoundError(f"solve script not found: {solve}") from err
+    finally:
+        os.close(solve_parent_fd)
+
+    owned_task_fd = -1
+    try:
+        if task_dir_fd is None:
+            owned_task_fd, _ = open_dir_no_symlinks(
+                task_dir, context="solve script", allow_create=True
+            )
+            base_fd = owned_task_fd
+        else:
+            base_fd = task_dir_fd
+        sol_fd = open_or_create_dir_checked(
+            "solution",
+            label=str(task_dir / "solution"),
+            context="solve script",
+            dir_fd=base_fd,
+        )
+        try:
+            write_regular_text_pinned(
+                sol_fd,
+                "solve.sh",
+                content,
+                mode=exec_mode,
+                overwrite=False,
+                label=str(task_dir / "solution" / "solve.sh"),
+                context="solve script",
+            )
+        finally:
+            os.close(sol_fd)
+    finally:
+        if owned_task_fd >= 0:
+            os.close(owned_task_fd)
+
+
+def check_build_output_overlap(source_path: Path, target_canonical: Path) -> None:
+    if (
+        target_canonical == Path("/")
+        or target_canonical == source_path
+        or source_path.is_relative_to(target_canonical)
+        or target_canonical.is_relative_to(source_path)
+    ):
+        raise ValueError(f"task output path overlaps task source: {target_canonical}")
 
 
 def build_task(
@@ -1118,6 +1822,7 @@ def build_task(
 ) -> Path:
     """Emit a single vanilla Harbor `tasks/<id>/` directory."""
     safe_id = validate_task_id(item.id)
+    source = resolve_task_source(type(item))
     spec = (
         apply_harbor_overrides(item.build(), overrides) if overrides else item.build()
     )
@@ -1126,95 +1831,240 @@ def build_task(
     assert spec.verifier.user is not None
     assert spec.verifier.workdir is not None
 
-    task_dir = into / safe_id
-    if task_dir.is_symlink():
-        raise ValueError(f"task output path cannot be a symlink: {task_dir}")
-    if task_dir.exists():
-        shutil.rmtree(task_dir)
-    task_dir.mkdir(parents=True, exist_ok=True)
-
-    source = resolve_task_source(type(item))
-    config_json = item.dump_config(seed=seed, overrides=overrides)
-
-    write_instruction(task_dir, item, with_hints=with_hints)
-    _ = (task_dir / "task.toml").write_text(
-        render_task_toml(item, spec, task_spec=source.container_spec),
-        encoding="utf-8",
+    into_fd, canonical_into = open_dir_no_symlinks(
+        into,
+        context="build_task output",
+        allow_create=True,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
     )
+    try:
+        target_canonical = canonical_into / safe_id
+        check_build_output_overlap(source.path, target_canonical)
+        try:
+            existing_st = os.stat(safe_id, dir_fd=into_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None:
+            if stat.S_ISLNK(existing_st.st_mode):
+                raise ValueError(
+                    f"task output path cannot be a symlink: {target_canonical}"
+                )
+            if existing_st.st_uid != os.geteuid():
+                raise ValueError(
+                    f"task output path is foreign-owned: {target_canonical}"
+                )
 
-    env_dir = task_dir / "environment"
-    prepare_context_and_dockerfile(
-        spec.agent.container,
-        context_dir=env_dir,
-        task_id=safe_id,
-        config_json=config_json,
-        source=source,
-        user=spec.agent.user,
-        workdir=spec.agent.workdir,
-        include_tests=False,
-        label="agent base image",
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
-    )
-    write_optional_qa_notes(task_dir, item)
-    if spec.agent.sidecars:
-        _ = (env_dir / "docker-compose.yaml").write_text(
-            render_compose(
-                spec.agent.sidecars,
-                stage_dir=env_dir,
-                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
-            ),
-            encoding="utf-8",
+        config_json = item.dump_config(seed=seed, overrides=overrides)
+        tmp_stage = Path(tempfile.mkdtemp(prefix=".ria-build-", dir=canonical_into))
+        os.chmod(tmp_stage, private_dir_mode)
+        stage_fd = open_dir_checked(
+            tmp_stage.name,
+            label=str(tmp_stage),
+            context="build_task staging",
+            dir_fd=into_fd,
         )
-    copy_optional_solve_script(task_dir, spec.solve)
+        try:
+            write_instruction(
+                tmp_stage, item, with_hints=with_hints, task_dir_fd=stage_fd
+            )
+            write_regular_text_pinned(
+                stage_fd,
+                "task.toml",
+                render_task_toml(item, spec, task_spec=source.container_spec),
+                mode=file_mode,
+                overwrite=False,
+                label=str(tmp_stage / "task.toml"),
+                context="task.toml",
+            )
 
-    tests_dir = task_dir / "tests"
-    write_executable(
-        tests_dir / "test.sh",
-        render_test_sh(item, spec, task_spec=source.container_spec),
-        mode=private_exec_mode,
-    )
-    if (
-        spec.verifier.container != spec.agent.container
-        or spec.agent.sidecars
-        or spec.verifier.sidecars
-    ):
-        prepare_context_and_dockerfile(
-            spec.verifier.container,
-            context_dir=tests_dir,
-            task_id=safe_id,
-            config_json=config_json,
-            source=source,
-            user=spec.verifier.user,
-            workdir=spec.verifier.workdir,
-            include_tests=True,
-            label="verifier base image",
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
-        )
-    if spec.verifier.sidecars:
-        _ = (tests_dir / "docker-compose.yaml").write_text(
-            render_compose(
-                spec.verifier.sidecars,
-                stage_dir=tests_dir,
-                dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
-            ),
-            encoding="utf-8",
-        )
-    return task_dir
+            env_dir = tmp_stage / "environment"
+            env_fd = open_or_create_dir_checked(
+                "environment",
+                label=str(env_dir),
+                context="build_task staging",
+                dir_fd=stage_fd,
+            )
+            try:
+                prepare_context_and_dockerfile(
+                    spec.agent.container,
+                    context_dir=env_dir,
+                    context_fd=env_fd,
+                    task_id=safe_id,
+                    config_json=config_json,
+                    source=source,
+                    user=spec.agent.user,
+                    workdir=spec.agent.workdir,
+                    include_tests=False,
+                    label="agent base image",
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+                )
+                write_optional_qa_notes(tmp_stage, item, env_fd=env_fd)
+                if spec.agent.sidecars:
+                    write_regular_text_pinned(
+                        env_fd,
+                        "docker-compose.yaml",
+                        render_compose(
+                            spec.agent.sidecars,
+                            stage_dir=env_dir,
+                            stage_fd=env_fd,
+                            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+                        ),
+                        mode=file_mode,
+                        overwrite=False,
+                        label=str(env_dir / "docker-compose.yaml"),
+                        context="docker-compose.yaml",
+                    )
+            finally:
+                os.close(env_fd)
+
+            copy_optional_solve_script(tmp_stage, spec.solve, task_dir_fd=stage_fd)
+
+            tests_dir = tmp_stage / "tests"
+            tests_fd = open_or_create_dir_checked(
+                "tests",
+                label=str(tests_dir),
+                context="build_task staging",
+                dir_fd=stage_fd,
+            )
+            try:
+                write_regular_text_pinned(
+                    tests_fd,
+                    "test.sh",
+                    render_test_sh(item, spec, task_spec=source.container_spec),
+                    mode=private_exec_mode,
+                    overwrite=False,
+                    label=str(tests_dir / "test.sh"),
+                    context="test.sh",
+                )
+                if (
+                    spec.verifier.container != spec.agent.container
+                    or spec.agent.sidecars
+                    or spec.verifier.sidecars
+                ):
+                    prepare_context_and_dockerfile(
+                        spec.verifier.container,
+                        context_dir=tests_dir,
+                        context_fd=tests_fd,
+                        task_id=safe_id,
+                        config_json=config_json,
+                        source=source,
+                        user=spec.verifier.user,
+                        workdir=spec.verifier.workdir,
+                        include_tests=True,
+                        label="verifier base image",
+                        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                        dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+                    )
+                if spec.verifier.sidecars:
+                    write_regular_text_pinned(
+                        tests_fd,
+                        "docker-compose.yaml",
+                        render_compose(
+                            spec.verifier.sidecars,
+                            stage_dir=tests_dir,
+                            stage_fd=tests_fd,
+                            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+                        ),
+                        mode=file_mode,
+                        overwrite=False,
+                        label=str(tests_dir / "docker-compose.yaml"),
+                        context="docker-compose.yaml",
+                    )
+            finally:
+                os.close(tests_fd)
+
+            os.fchmod(stage_fd, exec_mode)
+            os.close(stage_fd)
+            stage_fd = -1
+            remove_tree_at_fd(
+                into_fd,
+                safe_id,
+                label=str(target_canonical),
+                context="build_task output",
+                require_owner=True,
+            )
+            os.rename(tmp_stage.name, safe_id, src_dir_fd=into_fd, dst_dir_fd=into_fd)
+        except BaseException:
+            if stage_fd >= 0:
+                os.close(stage_fd)
+            remove_tree_at_fd(
+                into_fd,
+                tmp_stage.name,
+                label=str(tmp_stage),
+                context="build_task cleanup",
+                require_owner=True,
+            )
+            raise
+    finally:
+        os.close(into_fd)
+    return into / safe_id
 
 
 def run_harbor_lint(task_dirs: Sequence[Path]) -> None:
     harbor_bin = shutil.which("harbor")
     if harbor_bin is None or not task_dirs:
         return
-    resolved = [str(path.resolve()) for path in task_dirs]
-    cmd = [harbor_bin, "lint", "--", *resolved]
-    with tempfile.TemporaryDirectory(prefix="ria-lint-") as lint_cwd:
+    with tempfile.TemporaryDirectory(prefix="ria-lint-") as lint_root_str:
+        lint_root = Path(lint_root_str)
+        os.chmod(lint_root, private_dir_mode)
+        lint_fd = open_dir_checked(
+            lint_root, label=lint_root_str, context="harbor lint"
+        )
+        staged_paths: list[str] = []
+        try:
+            write_regular_text_pinned(
+                lint_fd,
+                "dataset.toml",
+                "",
+                mode=private_file_mode,
+                overwrite=False,
+                label=str(lint_root / "dataset.toml"),
+                context="harbor lint",
+            )
+            for idx, task_dir in enumerate(task_dirs):
+                src_fd, src_canonical = open_dir_no_symlinks(
+                    task_dir, context="harbor lint", allow_create=False
+                )
+                try:
+                    slot_name = str(idx)
+                    slot_fd = open_or_create_dir_checked(
+                        slot_name,
+                        label=str(lint_root / slot_name),
+                        context="harbor lint",
+                        dir_fd=lint_fd,
+                    )
+                    try:
+                        dst_name = validate_task_id(src_canonical.name)
+                        dst_fd = open_or_create_dir_checked(
+                            dst_name,
+                            label=str(lint_root / slot_name / dst_name),
+                            context="harbor lint",
+                            dir_fd=slot_fd,
+                        )
+                        try:
+                            copy_dir_fd_to_fd_checked(
+                                src_fd,
+                                dst_fd,
+                                limits=source_copy_limits,
+                                context="harbor lint",
+                                preserve_exec=True,
+                            )
+                        finally:
+                            os.close(dst_fd)
+                        staged_paths.append(str(lint_root / slot_name / dst_name))
+                    finally:
+                        os.close(slot_fd)
+                finally:
+                    os.close(src_fd)
+        finally:
+            os.close(lint_fd)
+        cmd = [harbor_bin, "lint", "--", *staged_paths]
         proc = subprocess.run(
-            cmd, cwd=lint_cwd, capture_output=True, text=True, check=False
+            cmd, cwd=lint_root_str, capture_output=True, text=True, check=False
         )
     if proc.returncode != 0:
         output = (proc.stdout + "\n" + proc.stderr).strip()

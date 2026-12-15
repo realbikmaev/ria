@@ -1361,7 +1361,7 @@ def stage_oracle_script_into_task(
     resolved_task: Path, dst: Path, script: test_script
 ) -> None:
     copy_task_tree_safe(resolved_task, dst)
-    write_executable(dst / "solution" / "solve.sh", script.content)
+    write_executable(dst / "solution" / "solve.sh", script.content, overwrite=True)
 
 
 def run_harbor_with_optional_log(

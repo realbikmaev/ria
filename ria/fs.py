@@ -4,9 +4,11 @@ import json
 import os
 import pwd
 import re
+import secrets
 import stat
+import sys
 import tomllib
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -36,6 +38,7 @@ dotenv_flag_re = re.compile(r"-[A-Za-z0-9_-]+(?=[ \t]|$)")
 dotenv_assign_head_re = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*")
 dotenv_ident_word_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?=[ \t;\n#]|$)")
 dotenv_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+darwin_root_symlinks = frozenset({"var", "tmp"})
 
 
 class dir_scanner(Protocol):
@@ -74,13 +77,23 @@ def is_user_private_group(st: os.stat_result) -> bool:
     try:
         pw = pwd.getpwuid(st.st_uid)
         gr = grp.getgrgid(st.st_gid)
-    except KeyError:
+        if (
+            gr.gr_gid != pw.pw_gid
+            or gr.gr_name != pw.pw_name
+            or not (set(gr.gr_mem) <= {pw.pw_name})
+        ):
+            return False
+        for other_pw in pwd.getpwall():
+            if other_pw.pw_uid != st.st_uid and other_pw.pw_gid == st.st_gid:
+                return False
+        for other_gr in grp.getgrall():
+            if other_gr.gr_gid == st.st_gid and not (
+                set(other_gr.gr_mem) <= {pw.pw_name}
+            ):
+                return False
+    except (KeyError, OSError):
         return False
-    return (
-        gr.gr_gid == pw.pw_gid
-        and gr.gr_name == pw.pw_name
-        and set(gr.gr_mem) <= {pw.pw_name}
-    )
+    return True
 
 
 def has_unsafe_write_mode(st: os.stat_result) -> bool:
@@ -89,6 +102,369 @@ def has_unsafe_write_mode(st: os.stat_result) -> bool:
     if st.st_mode & stat.S_IWGRP:
         return not is_user_private_group(st)
     return False
+
+
+def is_root_owned_sticky_dir(st: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+    )
+
+
+def is_trusted_dir_stat(st: os.stat_result, *, expected_uid: int | None = None) -> bool:
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    return (
+        stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not has_unsafe_write_mode(st)
+    )
+
+
+def is_trusted_file_stat(
+    st: os.stat_result, *, expected_uid: int | None = None
+) -> bool:
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    return (
+        stat.S_ISREG(st.st_mode)
+        and st.st_nlink == 1
+        and st.st_uid == uid
+        and not has_unsafe_write_mode(st)
+    )
+
+
+def is_trusted_ancestor_stat(
+    st: os.stat_result, *, expected_uid: int | None = None
+) -> bool:
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if is_root_owned_sticky_dir(st):
+        return True
+    return st.st_uid in {0, uid} and not has_unsafe_write_mode(st)
+
+
+def open_dir_no_symlinks(
+    path: Path,
+    *,
+    context: str,
+    allow_create: bool = False,
+    create_mode: int = exec_mode,
+    require_trusted_ancestors: bool = False,
+    require_trusted_target: bool = False,
+    expected_uid: int | None = None,
+) -> tuple[int, Path]:
+    if ".." in path.parts:
+        raise ValueError(f"{context} path cannot contain '..': {path}")
+    raw_abs = path if path.is_absolute() else (Path.cwd() / path)
+    segments = [part for part in raw_abs.parts[1:] if part not in {"", "."}]
+    if ".." in segments:
+        raise ValueError(f"{context} path cannot contain '..': {path}")
+
+    cur_fd = open_dir_checked("/", label="/", context=context)
+    canonical_parts: list[str] = []
+    try:
+        for idx, seg in enumerate(segments):
+            if (
+                idx == 0
+                and sys.platform == "darwin"
+                and not canonical_parts
+                and seg in darwin_root_symlinks
+            ):
+                try:
+                    top_st = os.stat(seg, dir_fd=cur_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    top_st = None
+                if (
+                    top_st is not None
+                    and stat.S_ISLNK(top_st.st_mode)
+                    and top_st.st_uid == 0
+                ):
+                    priv_fd = open_dir_checked(
+                        "private", label="/private", context=context, dir_fd=cur_fd
+                    )
+                    try:
+                        if require_trusted_ancestors and not is_trusted_ancestor_stat(
+                            os.fstat(priv_fd), expected_uid=expected_uid
+                        ):
+                            raise ValueError(
+                                f"untrusted ancestor directory in {context}: /private"
+                            )
+                        seg_fd = open_dir_checked(
+                            seg,
+                            label=f"/private/{seg}",
+                            context=context,
+                            dir_fd=priv_fd,
+                        )
+                    except BaseException:
+                        os.close(priv_fd)
+                        raise
+                    os.close(priv_fd)
+                    seg_st = os.fstat(seg_fd)
+                    is_last = idx == len(segments) - 1
+                    if (
+                        is_last
+                        and require_trusted_target
+                        and not is_trusted_dir_stat(seg_st, expected_uid=expected_uid)
+                    ):
+                        os.close(seg_fd)
+                        raise ValueError(
+                            f"untrusted target directory in {context}: /private/{seg}"
+                        )
+                    if (
+                        not is_last
+                        and require_trusted_ancestors
+                        and not is_trusted_ancestor_stat(
+                            seg_st, expected_uid=expected_uid
+                        )
+                    ):
+                        os.close(seg_fd)
+                        raise ValueError(
+                            f"untrusted ancestor directory in {context}: /private/{seg}"
+                        )
+                    os.close(cur_fd)
+                    cur_fd = seg_fd
+                    canonical_parts = ["private", seg]
+                    continue
+
+            hop_path = Path("/", *canonical_parts, seg)
+            try:
+                _ = os.stat(seg, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError as err:
+                if not allow_create:
+                    raise FileNotFoundError(
+                        f"directory not found in {context}: {hop_path}"
+                    ) from err
+                if (
+                    require_trusted_ancestors or require_trusted_target
+                ) and not is_trusted_dir_stat(
+                    os.fstat(cur_fd), expected_uid=expected_uid
+                ):
+                    parent_path = Path("/", *canonical_parts)
+                    raise ValueError(
+                        f"untrusted parent directory in {context}: {parent_path}"
+                    ) from err
+                try:
+                    os.mkdir(seg, create_mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+
+            next_fd = open_dir_checked(
+                seg, label=str(hop_path), context=context, dir_fd=cur_fd
+            )
+            next_st = os.fstat(next_fd)
+            is_last = idx == len(segments) - 1
+            if (
+                is_last
+                and require_trusted_target
+                and not is_trusted_dir_stat(next_st, expected_uid=expected_uid)
+            ):
+                os.close(next_fd)
+                raise ValueError(f"untrusted target directory in {context}: {hop_path}")
+            if (
+                not is_last
+                and require_trusted_ancestors
+                and not is_trusted_ancestor_stat(next_st, expected_uid=expected_uid)
+            ):
+                os.close(next_fd)
+                raise ValueError(
+                    f"untrusted ancestor directory in {context}: {hop_path}"
+                )
+            os.close(cur_fd)
+            cur_fd = next_fd
+            canonical_parts.append(seg)
+
+        if (
+            not segments
+            and require_trusted_target
+            and not is_trusted_dir_stat(os.fstat(cur_fd), expected_uid=expected_uid)
+        ):
+            raise ValueError(f"untrusted target directory in {context}: /")
+        return cur_fd, Path("/", *canonical_parts)
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def open_sub_dir_checked(
+    base_fd: int,
+    rel_parts: Sequence[str],
+    *,
+    label: str,
+    context: str,
+    allow_create: bool = False,
+    mode: int = exec_mode,
+) -> int:
+    cur_fd = os.dup(base_fd)
+    try:
+        for part in rel_parts:
+            if part in {"", ".", ".."} or "/" in part:
+                raise ValueError(
+                    f"invalid relative path segment in {context}: {part!r}"
+                )
+            if allow_create:
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            next_fd = open_dir_checked(
+                part, label=label, context=context, dir_fd=cur_fd
+            )
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def write_regular_bytes_pinned(
+    parent_fd: int,
+    leaf: str,
+    data: bytes,
+    *,
+    mode: int = file_mode,
+    overwrite: bool = False,
+    label: str,
+    context: str,
+) -> None:
+    if not overwrite:
+        try:
+            fd = os.open(leaf, safe_write_flags, mode, dir_fd=parent_fd)
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise ValueError(f"symlink refused in {context}: {label}") from err
+            if err.errno == errno.EEXIST:
+                try:
+                    st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+                except OSError:
+                    st = None
+                if st is not None and stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"symlink refused in {context}: {label}") from err
+            raise
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "wb") as writer:
+                fd = -1
+                _ = writer.write(data)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return
+
+    try:
+        existing_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        existing_st = None
+    if existing_st is not None:
+        if stat.S_ISLNK(existing_st.st_mode):
+            raise ValueError(f"symlink refused in {context}: {label}")
+        if not stat.S_ISREG(existing_st.st_mode):
+            raise ValueError(f"special file refused in {context}: {label}")
+
+    tmp_name = f".ria-tmp-{secrets.token_hex(8)}"
+    fd = os.open(tmp_name, safe_write_flags, mode, dir_fd=parent_fd)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as writer:
+            fd = -1
+            _ = writer.write(data)
+        os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def write_regular_text_pinned(
+    parent_fd: int,
+    leaf: str,
+    text: str,
+    *,
+    mode: int = file_mode,
+    overwrite: bool = False,
+    label: str,
+    context: str,
+) -> None:
+    write_regular_bytes_pinned(
+        parent_fd,
+        leaf,
+        text.encode("utf-8"),
+        mode=mode,
+        overwrite=overwrite,
+        label=label,
+        context=context,
+    )
+
+
+def remove_tree_at_fd(
+    parent_fd: int,
+    leaf: str,
+    *,
+    label: str,
+    context: str,
+    require_owner: bool = True,
+) -> None:
+    try:
+        st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"symlink refused in {context}: {label}")
+    if require_owner and st.st_uid != os.geteuid():
+        raise ValueError(f"foreign-owned entry refused in {context}: {label}")
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(leaf, dir_fd=parent_fd)
+        return
+
+    root_fd = open_dir_checked(leaf, label=label, context=context, dir_fd=parent_fd)
+    root_st = os.fstat(root_fd)
+    if require_owner and root_st.st_uid != os.geteuid():
+        os.close(root_fd)
+        raise ValueError(f"foreign-owned directory refused in {context}: {label}")
+
+    stack: list[tuple[int, str, str, list[str] | None]] = [(root_fd, leaf, label, None)]
+    try:
+        while stack:
+            cur_fd, cur_name, cur_label, pending = stack[-1]
+            if pending is None:
+                with os.scandir(cur_fd) as scanner:
+                    pending = [entry.name for entry in scanner]
+                stack[-1] = (cur_fd, cur_name, cur_label, pending)
+            if not pending:
+                _ = stack.pop()
+                os.close(cur_fd)
+                target_parent = stack[-1][0] if stack else parent_fd
+                os.rmdir(cur_name, dir_fd=target_parent)
+                continue
+            child_name = pending.pop()
+            child_label = f"{cur_label}/{child_name}"
+            try:
+                child_st = os.stat(child_name, dir_fd=cur_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(child_st.st_mode):
+                raise ValueError(f"symlink refused in {context}: {child_label}")
+            if require_owner and child_st.st_uid != os.geteuid():
+                raise ValueError(
+                    f"foreign-owned entry refused in {context}: {child_label}"
+                )
+            if stat.S_ISDIR(child_st.st_mode):
+                child_fd = open_dir_checked(
+                    child_name, label=child_label, context=context, dir_fd=cur_fd
+                )
+                child_fd_st = os.fstat(child_fd)
+                if require_owner and child_fd_st.st_uid != os.geteuid():
+                    os.close(child_fd)
+                    raise ValueError(
+                        f"foreign-owned directory refused in {context}: {child_label}"
+                    )
+                stack.append((child_fd, child_name, child_label, None))
+            else:
+                os.unlink(child_name, dir_fd=cur_fd)
+    finally:
+        for leftover_fd, _, _, _ in stack:
+            os.close(leftover_fd)
 
 
 def validate_task_id(task_id: str) -> str:
@@ -268,9 +644,9 @@ def open_walk_frame(
     )
 
 
-def copy_dir_fd_checked(
+def copy_dir_fd_to_fd_checked(
     root_fd: int,
-    dst: Path,
+    dst_root_fd: int,
     *,
     limits: tree_limits,
     context: str,
@@ -283,11 +659,7 @@ def copy_dir_fd_checked(
         raise ValueError(f"{context} exceeds max_depth ({limits.max_depth})")
     if limits.max_dirs < 0:
         raise ValueError(f"{context} exceeds max_dirs ({limits.max_dirs})")
-    if dst.is_symlink():
-        raise ValueError(f"symlink refused in {context}: {dst}")
 
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    dst_root_fd = open_or_create_dir_checked(dst, label=str(dst), context=context)
     files_seen = 0
     dirs_seen = 0
     bytes_seen = 0
@@ -388,6 +760,38 @@ def copy_dir_fd_checked(
                 os.close(leftover.fd)
             if leftover.dst_fd != dst_root_fd:
                 os.close(leftover.dst_fd)
+
+
+def copy_dir_fd_checked(
+    root_fd: int,
+    dst: Path,
+    *,
+    limits: tree_limits,
+    context: str,
+    rel_root: PurePosixPath | None = None,
+    skip_file: Callable[[str], bool] | None = None,
+    skip_dir: Callable[[PurePosixPath], bool] | None = None,
+    preserve_exec: bool = False,
+) -> None:
+    if limits.max_depth < 0:
+        raise ValueError(f"{context} exceeds max_depth ({limits.max_depth})")
+    if limits.max_dirs < 0:
+        raise ValueError(f"{context} exceeds max_dirs ({limits.max_dirs})")
+    dst_root_fd, _ = open_dir_no_symlinks(
+        dst, context=context, allow_create=True, create_mode=exec_mode
+    )
+    try:
+        copy_dir_fd_to_fd_checked(
+            root_fd,
+            dst_root_fd,
+            limits=limits,
+            context=context,
+            rel_root=rel_root,
+            skip_file=skip_file,
+            skip_dir=skip_dir,
+            preserve_exec=preserve_exec,
+        )
+    finally:
         os.close(dst_root_fd)
 
 
@@ -569,10 +973,40 @@ def parse_dotenv(text: str) -> dict[str, str]:
     return dict(parse_dotenv_entries(text))
 
 
-def write_executable(path: Path, text: str, *, mode: int = exec_mode) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_text(text, encoding="utf-8")
-    path.chmod(mode)
+def write_executable(
+    path: Path,
+    text: str,
+    *,
+    mode: int = exec_mode,
+    dir_fd: int | None = None,
+    overwrite: bool = False,
+) -> None:
+    if dir_fd is not None:
+        write_regular_text_pinned(
+            dir_fd,
+            path.name,
+            text,
+            mode=mode,
+            overwrite=overwrite,
+            label=str(path),
+            context="executable",
+        )
+        return
+    parent_fd, _ = open_dir_no_symlinks(
+        path.parent, context="executable", allow_create=True
+    )
+    try:
+        write_regular_text_pinned(
+            parent_fd,
+            path.name,
+            text,
+            mode=mode,
+            overwrite=overwrite,
+            label=str(path),
+            context="executable",
+        )
+    finally:
+        os.close(parent_fd)
 
 
 def load_toml_file(
@@ -602,5 +1036,20 @@ def task_id_from_toml(data: Mapping[str, object], *, fallback: str) -> str:
     return validate_task_id(fallback)
 
 
-def load_json_object(path: Path) -> dict[str, object]:
-    return cast(dict[str, object], json.loads(path.read_text(encoding="utf-8")))
+def load_json_object(
+    path: str | Path,
+    *,
+    max_bytes: int = max_metadata_file_bytes,
+    label: str | None = None,
+    context: str = "json file",
+    dir_fd: int | None = None,
+) -> dict[str, object]:
+    text = read_regular_text(
+        path, max_bytes=max_bytes, label=label, context=context, dir_fd=dir_fd
+    )
+    parsed = cast(object, json.loads(text))
+    match parsed:
+        case dict():
+            return cast(dict[str, object], parsed)
+        case _:
+            raise ValueError(f"expected JSON object in {label or path}")

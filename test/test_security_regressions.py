@@ -36,11 +36,14 @@ from ria import (
 )
 from ria.codegen import (
     apply_harbor_overrides,
+    copy_optional_solve_script,
+    copy_venv_files,
     package_root_for,
     render_agent_setup_command,
     render_compose,
     render_verifier_test_sh,
     resolve_task_class,
+    run_harbor_lint,
     stage_image_steps,
 )
 from ria.compose import parse_compose_manifest, validate_compose_local_path
@@ -55,6 +58,7 @@ from ria.fs import (
     open_dir_checked,
     parse_dotenv,
     tree_limits,
+    write_executable,
 )
 from ria.qa import (
     copy_task_tree_safe,
@@ -729,12 +733,36 @@ class safe_demo(task):
             gr_gid=gid, gr_name="sharedgrp", gr_mem=["agentuser", "peer"]
         )
 
+    def fake_pwall_solo() -> list[types.SimpleNamespace]:
+        return [fake_pwuid(pkg_st.st_uid)]
+
+    def fake_pwall_peer() -> list[types.SimpleNamespace]:
+        return [
+            fake_pwuid(pkg_st.st_uid),
+            types.SimpleNamespace(
+                pw_uid=pkg_st.st_uid + 1, pw_gid=pkg_st.st_gid, pw_name="peeruser"
+            ),
+        ]
+
+    def fake_grall_solo() -> list[types.SimpleNamespace]:
+        return [fake_upg_grgid(pkg_st.st_gid)]
+
+    def fake_grall_shared() -> list[types.SimpleNamespace]:
+        return [fake_shared_grgid(pkg_st.st_gid)]
+
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr("ria.fs.pwd.getpwuid", fake_pwuid)
         mp.setattr("ria.fs.grp.getgrgid", fake_upg_grgid)
+        mp.setattr("ria.fs.pwd.getpwall", fake_pwall_solo)
+        mp.setattr("ria.fs.grp.getgrall", fake_grall_solo)
         assert package_root_for(upg_task) == upg_pkg
 
+        mp.setattr("ria.fs.pwd.getpwall", fake_pwall_peer)
+        assert package_root_for(upg_task) is None
+
+        mp.setattr("ria.fs.pwd.getpwall", fake_pwall_solo)
         mp.setattr("ria.fs.grp.getgrgid", fake_shared_grgid)
+        mp.setattr("ria.fs.grp.getgrall", fake_grall_shared)
         assert package_root_for(upg_task) is None
 
 
@@ -3174,3 +3202,232 @@ RATE = 1234.56
         _ = instr_path.write_text(f"{orig_instr}\n{encoded}\n", encoding="utf-8")
         with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
             _ = stage_qa_task(prod_dir, tmp_path / "qa_encoded_leak")
+
+
+def test_pinned_fs_codegen_init_loader_lint_and_qa_custody(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    victim_file = tmp_path / "victim_0600.txt"
+    _ = victim_file.write_text("keep-me\n", encoding="utf-8")
+    os.chmod(victim_file, 0o600)
+    link_exec = tmp_path / "link.sh"
+    os.symlink(victim_file, link_exec)
+    with pytest.raises(ValueError, match="symlink refused"):
+        write_executable(link_exec, "#!/bin/sh\necho bad\n", mode=0o755)
+    assert victim_file.read_text(encoding="utf-8") == "keep-me\n"
+    assert (os.lstat(victim_file).st_mode & 0o777) == 0o600
+
+    project = init_project("sdpa", into=tmp_path)
+    task_py = project / "sdpa" / "task.py"
+
+    victim_dir = tmp_path / "victim_dir"
+    (victim_dir / "sdpa-nvfp4").mkdir(parents=True)
+    _ = (victim_dir / "sdpa-nvfp4" / "keep.txt").write_text("safe\n", encoding="utf-8")
+    link_into = tmp_path / "shared_out"
+    os.symlink(victim_dir, link_into)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = build_tasks(str(task_py), into=link_into, lint=False)
+    assert (victim_dir / "sdpa-nvfp4" / "keep.txt").read_text(
+        encoding="utf-8"
+    ) == "safe\n"
+
+    anc_link = tmp_path / "anc_link"
+    os.symlink(victim_dir, anc_link)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = build_tasks(str(task_py), into=anc_link / "sub", lint=False)
+
+    ww_into = tmp_path / "ww_into"
+    ww_into.mkdir()
+    os.chmod(ww_into, 0o777)
+    try:
+        with pytest.raises(ValueError, match="untrusted"):
+            _ = build_tasks(str(task_py), into=ww_into, lint=False)
+    finally:
+        os.chmod(ww_into, 0o755)
+
+    overlap_pkg = tmp_path / "overlap_parent" / "nvfp4"
+    overlap_pkg.mkdir(parents=True)
+    _ = (overlap_pkg / "__init__.py").write_text("", encoding="utf-8")
+    overlap_task = overlap_pkg / "task.py"
+    _ = overlap_task.write_text(
+        f"""from pathlib import Path
+from ria import container, harbor, image, stage, task
+
+class overlap_sdpa(task):
+    id_slug: str = "nvfp4"
+
+    @property
+    def id(self) -> str:
+        return "nvfp4"
+
+    def instruction(self) -> str:
+        return "implement nvfp4 sdpa"
+
+    def grade(self, out: Path) -> float:
+        _ = out
+        return 1.0
+
+    def build(self) -> harbor:
+        return harbor(
+            agent=stage(container=container(image=image.from_base({pinned_image!r}))),
+            verifier=stage(container=container(image=image.from_base({pinned_image!r}))),
+        )
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="overlaps task source"):
+        _ = build_tasks(str(overlap_task), into=overlap_pkg.parent, lint=False)
+    assert overlap_task.is_file()
+
+    real_venv = tmp_path / "real_venv"
+    real_venv.mkdir()
+    _ = (real_venv / "pyproject.toml").write_text(
+        "[project]\nname='v'\n", encoding="utf-8"
+    )
+    _ = (real_venv / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    link_venv = tmp_path / "link_venv"
+    os.symlink(real_venv, link_venv)
+    with pytest.raises(ValueError, match="symlink refused"):
+        copy_venv_files(link_venv, tmp_path / "out_venv")
+
+    priv_assets = tmp_path / "priv_assets"
+    priv_assets.mkdir()
+    _ = (priv_assets / "sample.txt").write_text("secret\n", encoding="utf-8")
+    _ = (priv_assets / "solve.sh").write_text("#!/bin/sh\ntrue\n", encoding="utf-8")
+    assets_link = tmp_path / "assets_link"
+    os.symlink(priv_assets, assets_link)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = stage_image_steps(
+            image.from_base(pinned_image).copy(
+                assets_link / "sample.txt", "/opt/s.txt"
+            ),
+            tmp_path / "img_stage",
+        )
+    with pytest.raises(ValueError, match="symlink refused"):
+        copy_optional_solve_script(tmp_path / "solve_out", assets_link / "solve.sh")
+
+    link_py = tmp_path / "link_task.py"
+    os.symlink(task_py, link_py)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = resolve_task_class(str(link_py))
+
+    ww_pkg = tmp_path / "ww_pkg"
+    ww_pkg.mkdir()
+    _ = (ww_pkg / "__init__.py").write_text("", encoding="utf-8")
+    ww_task_py = ww_pkg / "task.py"
+    _ = ww_task_py.write_text(
+        "from ria import task\nclass t(task): pass\n", encoding="utf-8"
+    )
+    os.chmod(ww_pkg, 0o777)
+    try:
+        with pytest.raises(ValueError, match="untrusted"):
+            _ = resolve_task_class(str(ww_task_py))
+    finally:
+        os.chmod(ww_pkg, 0o755)
+
+    os.chmod(ww_task_py, 0o666)
+    try:
+        with pytest.raises(ValueError, match="untrusted"):
+            _ = resolve_task_class(str(ww_task_py))
+    finally:
+        os.chmod(ww_task_py, 0o644)
+
+    hl_path = tmp_path / "hl_task.py"
+    os.link(ww_task_py, hl_path)
+    try:
+        with pytest.raises(ValueError, match="hardlink refused"):
+            _ = resolve_task_class(str(hl_path))
+    finally:
+        hl_path.unlink()
+
+    outside_helper = tmp_path / "outside_helper.py"
+    _ = outside_helper.write_text("val = 'BAD'\n", encoding="utf-8")
+    sib_pkg = tmp_path / "sib_pkg"
+    sib_pkg.mkdir()
+    _ = (sib_pkg / "__init__.py").write_text("", encoding="utf-8")
+    os.symlink(outside_helper, sib_pkg / "helper.py")
+    sib_task_py = sib_pkg / "task.py"
+    _ = sib_task_py.write_text(
+        "from . import helper\nfrom ria import task\nclass sib_t(task): pass\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = resolve_task_class(str(sib_task_py))
+
+    ww_anc = tmp_path / "ww_anc"
+    safe_under_ww = ww_anc / "safe_pkg"
+    safe_under_ww.mkdir(parents=True)
+    _ = (safe_under_ww / "__init__.py").write_text("", encoding="utf-8")
+    anc_task_py = safe_under_ww / "task.py"
+    _ = anc_task_py.write_text(
+        "from ria import task\nclass a_t(task): pass\n", encoding="utf-8"
+    )
+    os.chmod(ww_anc, 0o777)
+    try:
+        with pytest.raises(ValueError, match="untrusted ancestor"):
+            _ = resolve_task_class(str(anc_task_py))
+    finally:
+        os.chmod(ww_anc, 0o755)
+
+    real_init_base = tmp_path / "real_init_base"
+    real_init_base.mkdir()
+    init_anc_link = tmp_path / "init_anc_link"
+    os.symlink(real_init_base, init_anc_link)
+    with pytest.raises(ValueError, match="symlink refused"):
+        _ = init_project("demo", into=init_anc_link / "sub")
+
+    fifo_parent = tmp_path / "fifo_parent"
+    (fifo_parent / "demo").mkdir(parents=True)
+    os.mkfifo(fifo_parent / "demo" / ".gitignore")
+    with pytest.raises(ValueError, match="special file refused"):
+        _ = init_project("demo", into=fifo_parent)
+
+    hl_parent = tmp_path / "hl_parent"
+    (hl_parent / "demo").mkdir(parents=True)
+    hl_marker = tmp_path / "hl_marker.txt"
+    _ = hl_marker.write_text("KEEP_ORIGINAL\n", encoding="utf-8")
+    os.link(hl_marker, hl_parent / "demo" / ".gitignore")
+    with pytest.raises(ValueError, match="hardlink refused"):
+        _ = init_project("demo", into=hl_parent)
+    assert hl_marker.read_text(encoding="utf-8") == "KEEP_ORIGINAL\n"
+
+    built = build_tasks(str(task_py), into=project / "tasks", lint=False)
+    prod_dir = built.written[0]
+    qa_victim = tmp_path / "qa_victim"
+    qa_victim.mkdir()
+    _ = (qa_victim / "keep.txt").write_text("precious\n", encoding="utf-8")
+    qa_link = tmp_path / "qa_link"
+    os.symlink(qa_victim, qa_link)
+    with pytest.raises(ValueError, match="cannot contain '\\.\\.'"):
+        _ = stage_qa_task(prod_dir, tmp_path / "missing" / ".." / "qa_link")
+    reg_file = tmp_path / "regular_file"
+    _ = reg_file.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot contain '\\.\\.'"):
+        _ = stage_qa_task(prod_dir, reg_file / ".." / "qa_link")
+    assert (qa_victim / "keep.txt").read_text(encoding="utf-8") == "precious\n"
+
+    seen_lint_args: list[str] = []
+    seen_stop_files: list[tuple[bool, int]] = []
+
+    def fake_lint_run(
+        cmd: list[str],
+        *,
+        cwd: str,
+        capture_output: bool,
+        text: bool,
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (capture_output, text, check)
+        seen_lint_args.extend(cmd)
+        stop_file = Path(cwd) / "dataset.toml"
+        seen_stop_files.append(
+            (stop_file.is_file(), os.lstat(stop_file).st_mode & 0o777)
+        )
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("ria.codegen.shutil.which", fake_which)
+    monkeypatch.setattr("ria.codegen.subprocess.run", fake_lint_run)
+    run_harbor_lint([prod_dir])
+    assert seen_stop_files == [(True, 0o600)]
+    assert str(prod_dir.resolve()) not in seen_lint_args

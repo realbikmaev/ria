@@ -1,8 +1,21 @@
 import keyword
+import os
 import re
+import stat
 from pathlib import Path
 
-from ria.fs import write_executable
+from ria.fs import (
+    exec_mode,
+    file_mode,
+    is_trusted_dir_stat,
+    is_trusted_file_stat,
+    max_metadata_file_bytes,
+    open_dir_checked,
+    open_dir_no_symlinks,
+    open_regular_file_checked,
+    read_bounded_text,
+    write_regular_text_pinned,
+)
 
 name_re = re.compile(r"[a-z][a-z0-9_-]*")
 default_base_image = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
@@ -71,19 +84,63 @@ def normalize_project_name(name: str) -> tuple[str, str]:
     return cleaned, pkg
 
 
-def merge_gitignore(path: Path) -> None:
-    if not path.exists():
-        _ = path.write_text(default_gitignore, encoding="utf-8")
+def merge_gitignore_at(root_fd: int, *, label: str) -> None:
+    try:
+        with open_regular_file_checked(
+            ".gitignore",
+            max_bytes=max_metadata_file_bytes,
+            label=label,
+            context="gitignore",
+            dir_fd=root_fd,
+        ) as (reader, st):
+            if not is_trusted_file_stat(st):
+                raise ValueError(f"untrusted .gitignore refused: {label}")
+            existing_text = read_bounded_text(
+                reader,
+                max_bytes=max_metadata_file_bytes,
+                label=label,
+                context="gitignore",
+            )
+    except FileNotFoundError:
+        write_regular_text_pinned(
+            root_fd,
+            ".gitignore",
+            default_gitignore,
+            mode=file_mode,
+            overwrite=False,
+            label=label,
+            context="gitignore",
+        )
         return
-    existing_text = path.read_text(encoding="utf-8")
     existing_lines = {line.strip() for line in existing_text.splitlines()}
     missing = [entry for entry in ria_gitignore_entries if entry not in existing_lines]
     if not missing:
         return
     sep = "" if (not existing_text or existing_text.endswith("\n")) else "\n"
-    _ = path.write_text(
-        existing_text + sep + "\n".join(missing) + "\n", encoding="utf-8"
+    updated = existing_text + sep + "\n".join(missing) + "\n"
+    write_regular_text_pinned(
+        root_fd,
+        ".gitignore",
+        updated,
+        mode=file_mode,
+        overwrite=True,
+        label=label,
+        context="gitignore",
     )
+
+
+def merge_gitignore(path: Path) -> None:
+    parent_fd, canonical_parent = open_dir_no_symlinks(
+        path.parent,
+        context="gitignore",
+        allow_create=True,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+    )
+    try:
+        merge_gitignore_at(parent_fd, label=str(canonical_parent / path.name))
+    finally:
+        os.close(parent_fd)
 
 
 def render_pyproject(slug: str) -> str:
@@ -142,63 +199,153 @@ class {pkg}(task):
 """
 
 
-def reject_existing_project(root: Path, pkg_dir: Path) -> None:
-    if root.is_symlink():
-        raise ValueError(f"target project root cannot be a symlink: {root}")
-    symlink_targets = [
-        path
-        for path in (
-            root / "pyproject.toml",
-            root / "ria.toml",
-            root / ".gitignore",
-            pkg_dir,
-            pkg_dir / "__init__.py",
-            pkg_dir / "task.py",
-            pkg_dir / "solve.sh",
-            pkg_dir / "test",
-            pkg_dir / "test" / "pass",
-            pkg_dir / "test" / "fail",
-        )
-        if path.is_symlink()
-    ]
-    if symlink_targets:
-        joined = ", ".join(str(path) for path in symlink_targets)
-        raise ValueError(f"refusing to follow symlink in target project: {joined}")
-    existing = [
-        path
-        for path in (root / "pyproject.toml", root / "ria.toml", pkg_dir)
-        if path.exists()
-    ]
+def reject_existing_entries_at(root_fd: int, *, root_label: Path, pkg: str) -> None:
+    existing: list[str] = []
+    for name in ("pyproject.toml", "ria.toml", ".gitignore", pkg):
+        try:
+            st = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(
+                f"refusing to follow symlink in target project: {root_label / name}"
+            )
+        if name != ".gitignore":
+            existing.append(str(root_label / name))
     if existing:
-        joined = ", ".join(str(path) for path in existing)
+        joined = ", ".join(existing)
         raise FileExistsError(f"target project already initialized: {joined}")
 
 
-def write_project_root_files(root: Path, slug: str) -> None:
-    root.mkdir(parents=True, exist_ok=True)
-    merge_gitignore(root / ".gitignore")
-    _ = (root / "ria.toml").write_text(default_ria_toml, encoding="utf-8")
-    _ = (root / "pyproject.toml").write_text(render_pyproject(slug), encoding="utf-8")
+def write_project_root_files_at(root_fd: int, *, root_label: Path, slug: str) -> None:
+    merge_gitignore_at(root_fd, label=str(root_label / ".gitignore"))
+    write_regular_text_pinned(
+        root_fd,
+        "ria.toml",
+        default_ria_toml,
+        mode=file_mode,
+        overwrite=False,
+        label=str(root_label / "ria.toml"),
+        context="init_project",
+    )
+    write_regular_text_pinned(
+        root_fd,
+        "pyproject.toml",
+        render_pyproject(slug),
+        mode=file_mode,
+        overwrite=False,
+        label=str(root_label / "pyproject.toml"),
+        context="init_project",
+    )
 
 
-def write_starter_package(pkg_dir: Path, pkg: str) -> None:
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    _ = (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
-    _ = (pkg_dir / "task.py").write_text(render_starter_task(pkg), encoding="utf-8")
-    write_executable(pkg_dir / "solve.sh", default_pass_script)
-    write_executable(pkg_dir / "test" / "pass" / "pass.sh", default_pass_script)
-    write_executable(pkg_dir / "test" / "fail" / "fail.sh", default_fail_script)
+def write_starter_package_at(root_fd: int, *, root_label: Path, pkg: str) -> None:
+    pkg_label = root_label / pkg
+    os.mkdir(pkg, exec_mode, dir_fd=root_fd)
+    pkg_fd = open_dir_checked(
+        pkg, label=str(pkg_label), context="init_project", dir_fd=root_fd
+    )
+    try:
+        if not is_trusted_dir_stat(os.fstat(pkg_fd)):
+            raise ValueError(f"untrusted package directory: {pkg_label}")
+        write_regular_text_pinned(
+            pkg_fd,
+            "__init__.py",
+            "",
+            mode=file_mode,
+            overwrite=False,
+            label=str(pkg_label / "__init__.py"),
+            context="init_project",
+        )
+        write_regular_text_pinned(
+            pkg_fd,
+            "task.py",
+            render_starter_task(pkg),
+            mode=file_mode,
+            overwrite=False,
+            label=str(pkg_label / "task.py"),
+            context="init_project",
+        )
+        write_regular_text_pinned(
+            pkg_fd,
+            "solve.sh",
+            default_pass_script,
+            mode=exec_mode,
+            overwrite=False,
+            label=str(pkg_label / "solve.sh"),
+            context="init_project",
+        )
+        os.mkdir("test", exec_mode, dir_fd=pkg_fd)
+        test_fd = open_dir_checked(
+            "test",
+            label=str(pkg_label / "test"),
+            context="init_project",
+            dir_fd=pkg_fd,
+        )
+        try:
+            for sub_name, script in (
+                ("pass", default_pass_script),
+                ("fail", default_fail_script),
+            ):
+                os.mkdir(sub_name, exec_mode, dir_fd=test_fd)
+                sub_fd = open_dir_checked(
+                    sub_name,
+                    label=str(pkg_label / "test" / sub_name),
+                    context="init_project",
+                    dir_fd=test_fd,
+                )
+                try:
+                    write_regular_text_pinned(
+                        sub_fd,
+                        f"{sub_name}.sh",
+                        script,
+                        mode=exec_mode,
+                        overwrite=False,
+                        label=str(pkg_label / "test" / sub_name / f"{sub_name}.sh"),
+                        context="init_project",
+                    )
+                finally:
+                    os.close(sub_fd)
+        finally:
+            os.close(test_fd)
+    finally:
+        os.close(pkg_fd)
 
 
 def init_project(name: str, *, into: Path | None = None) -> Path:
     """Scaffold a minimal flat ria task project."""
     slug, pkg = normalize_project_name(name)
     base = into if into is not None else Path.cwd()
-    if base.is_symlink():
-        raise ValueError(f"target parent directory cannot be a symlink: {base}")
-    root = base / slug
-    pkg_dir = root / pkg
-    reject_existing_project(root, pkg_dir)
-    write_project_root_files(root, slug)
-    write_starter_package(pkg_dir, pkg)
-    return root
+    base_fd, canonical_base = open_dir_no_symlinks(
+        base,
+        context="init_project",
+        allow_create=True,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+    )
+    try:
+        root_label = canonical_base / slug
+        try:
+            root_pre_st = os.stat(slug, dir_fd=base_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            root_pre_st = None
+        if root_pre_st is not None and stat.S_ISLNK(root_pre_st.st_mode):
+            raise ValueError(f"target project root cannot be a symlink: {root_label}")
+        try:
+            os.mkdir(slug, exec_mode, dir_fd=base_fd)
+        except FileExistsError:
+            pass
+        root_fd = open_dir_checked(
+            slug, label=str(root_label), context="init_project", dir_fd=base_fd
+        )
+        try:
+            if not is_trusted_dir_stat(os.fstat(root_fd)):
+                raise ValueError(f"untrusted target project root: {root_label}")
+            reject_existing_entries_at(root_fd, root_label=root_label, pkg=pkg)
+            write_project_root_files_at(root_fd, root_label=root_label, slug=slug)
+            write_starter_package_at(root_fd, root_label=root_label, pkg=pkg)
+        finally:
+            os.close(root_fd)
+    finally:
+        os.close(base_fd)
+    return base / slug

@@ -5,7 +5,6 @@ import re
 import shlex
 import shutil
 import stat
-import sys
 import tempfile
 import urllib.parse
 from collections import deque
@@ -32,14 +31,17 @@ from ria.container import (
 )
 from ria.fs import (
     copy_chunk_bytes,
+    copy_dir_fd_checked,
     copy_tree_checked,
     is_env_secret_filename,
     load_task_toml,
     max_metadata_file_bytes,
     open_dir_checked,
+    open_dir_no_symlinks,
     parse_dotenv_entries,
     private_dir_mode,
     read_regular_text,
+    remove_tree_at_fd,
     task_id_from_toml,
     tree_limits,
     validate_task_id,
@@ -55,7 +57,6 @@ max_total_dotenv_bytes = 1024 * 1024
 max_secret_automaton_nodes = 200_000
 min_secret_scan_len = 4
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
-darwin_system_symlinks = frozenset({Path("/var"), Path("/tmp")})
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 percent_hex_re = re.compile(r"%[0-9A-F]{2}")
 dockerfile_env_or_arg_re = re.compile(
@@ -717,35 +718,36 @@ check whether a degenerate, shortcut, or specification-violating submission can 
     return body
 
 
-def assert_no_symlink_qa_ancestors(dst: Path) -> None:
-    if dst.is_symlink():
-        raise ValueError(f"QA staging destination cannot be a symlink: {dst}")
-    raw_abs = dst if dst.is_absolute() else (Path.cwd() / dst)
-    for part in (raw_abs, *raw_abs.parents):
-        if not part.is_symlink():
-            continue
-        if sys.platform == "darwin" and part in darwin_system_symlinks:
-            try:
-                if os.lstat(part).st_uid == 0:
-                    continue
-            except OSError:
-                pass
-        raise ValueError(f"QA staging destination cannot traverse symlink: {part}")
-
-
-def prepare_clean_qa_destination(src: Path, dst: Path) -> Path:
-    assert_no_symlink_qa_ancestors(dst)
-    resolved_dst = dst.resolve()
-    if (
-        resolved_dst == Path("/")
-        or resolved_dst == src
-        or src.is_relative_to(resolved_dst)
-        or resolved_dst.is_relative_to(src)
-    ):
+def validate_qa_destination_leaf(dst: Path) -> str:
+    if ".." in dst.parts:
+        raise ValueError(f"QA staging destination cannot contain '..': {dst}")
+    leaf = dst.name
+    if not leaf or leaf in {".", ".."}:
         raise ValueError(f"unsafe QA staging destination: {dst}")
-    if resolved_dst.exists():
-        shutil.rmtree(resolved_dst)
-    return resolved_dst
+    return leaf
+
+
+def check_qa_destination_overlap(
+    src_canonical: Path, target_canonical: Path, *, raw_dst: Path
+) -> None:
+    if (
+        target_canonical == Path("/")
+        or target_canonical == src_canonical
+        or src_canonical.is_relative_to(target_canonical)
+        or target_canonical.is_relative_to(src_canonical)
+    ):
+        raise ValueError(f"unsafe QA staging destination: {raw_dst}")
+
+
+def check_existing_qa_leaf(parent_fd: int, leaf: str, *, label: Path) -> None:
+    try:
+        dst_st = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(dst_st.st_mode):
+        raise ValueError(f"QA staging destination cannot be a symlink: {label}")
+    if dst_st.st_uid != os.geteuid():
+        raise ValueError(f"QA staging destination is foreign-owned: {label}")
 
 
 def is_skipped_qa_mirror_dir(rel: PurePosixPath) -> bool:
@@ -1487,56 +1489,94 @@ def write_qa_instruction(
 
 def stage_qa_task(task_dir: Path, dst: Path) -> Path:
     """Clone a built Harbor task into `dst` configured for white-box QA auditing."""
-    src = task_dir.resolve()
-    resolved_dst = prepare_clean_qa_destination(src, dst)
-    resolved_dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_stage = Path(tempfile.mkdtemp(prefix=".ria-qa-stage-", dir=resolved_dst.parent))
-    os.chmod(tmp_stage, private_dir_mode)
+    if ".." in task_dir.parts:
+        raise ValueError(f"QA task source cannot contain '..': {task_dir}")
+    leaf = validate_qa_destination_leaf(dst)
+    src_fd, src_canonical = open_dir_no_symlinks(
+        task_dir, context="QA task source", allow_create=False
+    )
     try:
-        copy_task_tree_safe(src, tmp_stage, skip_env_files=False)
-
-        prod_toml = load_task_toml(tmp_stage)
-        task_id = task_id_from_toml(prod_toml, fallback=src.name)
-        workdir = read_workdir(prod_toml)
-        qa_notes = load_qa_notes(tmp_stage)
-
-        snapshot_dir = mirror_task_without_secrets(tmp_stage)
-        has_verifier_venv = has_verifier_venv_files(snapshot_dir)
-
-        append_qa_layers_to_dockerfile(
-            tmp_stage, workdir=workdir, has_verifier_venv=has_verifier_venv
+        parent_fd, parent_canonical = open_dir_no_symlinks(
+            dst.parent,
+            context="QA staging destination",
+            allow_create=True,
+            require_trusted_ancestors=True,
+            require_trusted_target=True,
         )
-        write_qa_task_toml(tmp_stage, prod_toml, workdir=workdir)
-        write_qa_instruction(
-            tmp_stage,
-            task_id,
-            workdir=workdir,
-            qa_notes=qa_notes,
-            has_verifier_venv=has_verifier_venv,
-        )
-        assert_no_symlink_qa_ancestors(dst)
         try:
-            dst_st = os.lstat(resolved_dst)
-        except FileNotFoundError:
-            dst_st = None
-        if dst_st is not None:
-            if stat.S_ISLNK(dst_st.st_mode):
-                raise ValueError(
-                    f"QA staging destination cannot be a symlink: {resolved_dst}"
+            target_canonical = parent_canonical / leaf
+            check_qa_destination_overlap(src_canonical, target_canonical, raw_dst=dst)
+            check_existing_qa_leaf(parent_fd, leaf, label=target_canonical)
+
+            tmp_stage = Path(
+                tempfile.mkdtemp(prefix=".ria-qa-stage-", dir=parent_canonical)
+            )
+            os.chmod(tmp_stage, private_dir_mode)
+            try:
+                copy_dir_fd_checked(
+                    src_fd,
+                    tmp_stage,
+                    limits=tree_limits(
+                        max_depth=max_task_tree_depth,
+                        max_files=max_task_tree_files,
+                        max_dirs=max_task_tree_dirs,
+                        max_bytes=max_task_tree_bytes,
+                    ),
+                    context="task tree",
+                    skip_file=None,
+                    skip_dir=None,
+                    preserve_exec=True,
                 )
-            shutil.rmtree(resolved_dst)
-        os.rename(tmp_stage, resolved_dst)
-    except BaseException:
-        if tmp_stage.exists():
-            shutil.rmtree(tmp_stage)
-        raise
-    return resolved_dst
+
+                prod_toml = load_task_toml(tmp_stage)
+                task_id = task_id_from_toml(prod_toml, fallback=src_canonical.name)
+                workdir = read_workdir(prod_toml)
+                qa_notes = load_qa_notes(tmp_stage)
+
+                snapshot_dir = mirror_task_without_secrets(tmp_stage)
+                has_verifier_venv = has_verifier_venv_files(snapshot_dir)
+
+                append_qa_layers_to_dockerfile(
+                    tmp_stage, workdir=workdir, has_verifier_venv=has_verifier_venv
+                )
+                write_qa_task_toml(tmp_stage, prod_toml, workdir=workdir)
+                write_qa_instruction(
+                    tmp_stage,
+                    task_id,
+                    workdir=workdir,
+                    qa_notes=qa_notes,
+                    has_verifier_venv=has_verifier_venv,
+                )
+                remove_tree_at_fd(
+                    parent_fd,
+                    leaf,
+                    label=str(target_canonical),
+                    context="QA staging destination",
+                    require_owner=True,
+                )
+                os.rename(
+                    tmp_stage.name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd
+                )
+            except BaseException:
+                remove_tree_at_fd(
+                    parent_fd,
+                    tmp_stage.name,
+                    label=str(tmp_stage),
+                    context="QA staging cleanup",
+                    require_owner=True,
+                )
+                raise
+            return target_canonical
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(src_fd)
 
 
 def stage_qa_task_in_tempdir(task_dir: Path, task_id: str, tmp_root: str) -> Path:
     root_path = Path(tmp_root).resolve()
     safe_id = validate_task_id(task_id)
-    dst = (root_path / safe_id).resolve()
+    dst = root_path / safe_id
     if dst.parent != root_path:
         raise ValueError(f"QA staging path escaped temporary directory: {dst}")
     return stage_qa_task(task_dir, dst)
