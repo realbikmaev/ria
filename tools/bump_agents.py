@@ -1,5 +1,6 @@
 import argparse
 import ast
+import errno
 import hashlib
 import http.client
 import io
@@ -18,7 +19,10 @@ import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, cast, override
+from typing import IO, ClassVar, cast, override
+from uuid import uuid4
+
+from ria.fs import is_trusted_file_stat, open_dir_no_symlinks, safe_write_flags
 
 version_re = re.compile(r"([0-9]+(?:\.[0-9]+){2})(?:-([A-Za-z0-9.]+))?")
 sha256_re = re.compile(r"[0-9a-f]{64}")
@@ -31,13 +35,32 @@ max_json_bytes = 2 * 1024 * 1024
 max_binary_bytes = 512 * 1024 * 1024
 user_agent = "ria-bump-agents"
 
-allowed_initial_url_prefixes: tuple[str, ...] = (
+claude_url_prefixes: tuple[str, ...] = (
     "https://downloads.claude.ai/claude-code-releases/",
+)
+codex_api_prefixes: tuple[str, ...] = (
     "https://api.github.com/repos/openai/codex/releases/",
-    "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/",
+)
+codex_download_prefixes: tuple[str, ...] = (
     "https://github.com/openai/codex/releases/download/",
+)
+agy_api_prefixes: tuple[str, ...] = (
+    "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/",
+)
+agy_download_prefixes: tuple[str, ...] = (
     "https://github.com/google-antigravity/antigravity-cli/releases/download/",
 )
+allowed_initial_url_prefixes: tuple[str, ...] = (
+    *claude_url_prefixes,
+    *codex_api_prefixes,
+    *agy_api_prefixes,
+    *codex_download_prefixes,
+    *agy_download_prefixes,
+)
+github_repo_slugs: dict[str, str] = {
+    "codex": "openai/codex",
+    "antigravity-cli": "google-antigravity/antigravity-cli",
+}
 allowed_redirect_hosts = frozenset(
     {
         "objects.githubusercontent.com",
@@ -45,6 +68,8 @@ allowed_redirect_hosts = frozenset(
     }
 )
 github_api_host = "api.github.com"
+max_redirect_hops = 3
+max_agent_file_bytes = 2 * 1024 * 1024
 
 claude_latest_url = "https://downloads.claude.ai/claude-code-releases/latest"
 claude_manifest_template = (
@@ -94,8 +119,42 @@ class agent_release:
     download_urls: dict[str, str] = field(default_factory=dict)
 
 
-def validate_https_url(url: str, *, allow_redirect_hosts: bool = False) -> str:
-    if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+@dataclass(frozen=True, slots=True)
+class pinned_agent_file:
+    parent_fd: int
+    leaf: str
+    st_dev: int
+    st_ino: int
+    mode: int
+    text: str
+
+
+def validate_clean_url_path(raw_path: str, *, url: str) -> None:
+    if not raw_path.startswith("/") or "//" in raw_path:
+        raise ValueError(f"invalid URL path in {url!r}")
+    lower_raw = raw_path.lower()
+    if any(tok in lower_raw for tok in ("%2e", "%2f", "%5c", "%00")):
+        raise ValueError(f"encoded traversal or separator forbidden in URL: {url!r}")
+    decoded = urllib.parse.unquote(raw_path)
+    if "\\" in decoded or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        raise ValueError(f"invalid decoded path in URL: {url!r}")
+    for path_str in (raw_path, decoded):
+        segments = path_str.lstrip("/").split("/")
+        if any(seg in {"", ".", ".."} for seg in segments):
+            raise ValueError(f"unsafe path segment in URL: {url!r}")
+
+
+def validate_https_url(
+    url: str,
+    *,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    allow_redirect_hosts: bool = False,
+) -> str:
+    if (
+        not url
+        or "\\" in url
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url)
+    ):
         raise ValueError(f"expected clean https URL, got {url!r}")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
@@ -104,8 +163,13 @@ def validate_https_url(url: str, *, allow_redirect_hosts: bool = False) -> str:
         raise ValueError("URL cannot include embedded credentials")
     if parsed.port not in {None, 443}:
         raise ValueError(f"unexpected non-443 port in URL: {url!r}")
+    if parsed.fragment:
+        raise ValueError(f"URL fragment forbidden: {url!r}")
+    validate_clean_url_path(parsed.path, url=url)
     host = (parsed.hostname or "").lower()
-    if any(url.startswith(prefix) for prefix in allowed_initial_url_prefixes):
+    if any(url.startswith(prefix) for prefix in allowed_prefixes):
+        if parsed.query:
+            raise ValueError(f"unexpected query string in URL: {url!r}")
         return url
     if allow_redirect_hosts and host in allowed_redirect_hosts:
         return url
@@ -154,6 +218,26 @@ def validate_sha256(raw: str, *, label: str) -> str:
 
 
 class strict_redirect_handler(urllib.request.HTTPRedirectHandler):
+    max_redirections: ClassVar[int] = max_redirect_hops
+    max_repeats: ClassVar[int] = 1
+
+    def __init__(
+        self,
+        *,
+        deadline: float | None = None,
+        total_timeout_sec: float = max_text_total_sec,
+        allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+        allow_redirect_hosts: bool = True,
+        bearer_prefix: str | None = None,
+    ) -> None:
+        super().__init__()
+        self.deadline: float | None = deadline
+        self.total_timeout_sec: float = total_timeout_sec
+        self.allowed_prefixes: tuple[str, ...] = allowed_prefixes
+        self.allow_redirect_hosts: bool = allow_redirect_hosts
+        self.bearer_prefix: str | None = bearer_prefix
+        self.redirect_count: int = 0
+
     @override
     def redirect_request(
         self,
@@ -165,29 +249,130 @@ class strict_redirect_handler(urllib.request.HTTPRedirectHandler):
         newurl: str,
     ) -> urllib.request.Request | None:
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        safe_url = validate_https_url(resolved, allow_redirect_hosts=True)
+        safe_url = validate_https_url(
+            resolved,
+            allowed_prefixes=self.allowed_prefixes,
+            allow_redirect_hosts=self.allow_redirect_hosts,
+        )
         next_req = super().redirect_request(req, fp, code, msg, headers, safe_url)
         if next_req is None:
             return None
-        parsed_new = urllib.parse.urlsplit(safe_url)
-        new_host = (parsed_new.hostname or "").lower()
-        if new_host != github_api_host or parsed_new.port not in {None, 443}:
+        if self.bearer_prefix is None or not safe_url.startswith(self.bearer_prefix):
             for header_map in (next_req.headers, next_req.unredirected_hdrs):
                 for key in list(header_map):
                     if key.lower() == "authorization":
                         _ = header_map.pop(key, None)
         return next_req
 
+    @override
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> object:
+        try:
+            fp.close()
+        except OSError:
+            pass
+        newurl = headers.get("location") or headers.get("uri")
+        if not newurl:
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, None)
+        self.redirect_count += 1
+        if self.redirect_count > self.max_redirections:
+            raise ValueError(
+                f"too many redirects ({self.redirect_count} > {self.max_redirections})"
+            )
+        hop_timeout = request_timeout_sec
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"redirect from {req.full_url} exceeded total deadline ({self.total_timeout_sec}s)"
+                )
+            hop_timeout = min(request_timeout_sec, remaining)
+        next_req = self.redirect_request(req, fp, code, msg, headers, newurl)
+        if next_req is None:
+            raise urllib.error.HTTPError(req.full_url, code, msg, headers, None)
+        return cast(object, self.parent.open(next_req, timeout=hop_timeout))
 
-def build_strict_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(strict_redirect_handler())
+    @override
+    def http_error_301(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> object:
+        return self.http_error_302(req, fp, code, msg, headers)
+
+    @override
+    def http_error_303(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> object:
+        return self.http_error_302(req, fp, code, msg, headers)
+
+    @override
+    def http_error_307(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> object:
+        return self.http_error_302(req, fp, code, msg, headers)
+
+    @override
+    def http_error_308(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> object:
+        return self.http_error_302(req, fp, code, msg, headers)
 
 
-def build_request(url: str) -> urllib.request.Request:
-    safe_url = validate_https_url(url)
-    host = (urllib.parse.urlsplit(safe_url).hostname or "").lower()
+def build_strict_opener(
+    *,
+    deadline: float | None = None,
+    total_timeout_sec: float = max_text_total_sec,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    allow_redirect_hosts: bool = True,
+    bearer_prefix: str | None = None,
+) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        strict_redirect_handler(
+            deadline=deadline,
+            total_timeout_sec=total_timeout_sec,
+            allowed_prefixes=allowed_prefixes,
+            allow_redirect_hosts=allow_redirect_hosts,
+            bearer_prefix=bearer_prefix,
+        )
+    )
+
+
+def build_request(
+    url: str,
+    *,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    bearer_prefix: str | None = None,
+) -> urllib.request.Request:
+    safe_url = validate_https_url(
+        url, allowed_prefixes=allowed_prefixes, allow_redirect_hosts=False
+    )
     headers = {"User-Agent": user_agent}
-    if host == github_api_host:
+    if bearer_prefix is not None and safe_url.startswith(bearer_prefix):
         headers["Accept"] = "application/vnd.github+json"
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if token:
@@ -195,20 +380,61 @@ def build_request(url: str) -> urllib.request.Request:
     return urllib.request.Request(safe_url, headers=headers)
 
 
+def check_response_status(resp: http.client.HTTPResponse, *, url: str) -> None:
+    status = cast(object, getattr(resp, "status", None))
+    if status != 200:
+        raise ValueError(f"unexpected HTTP status {status!r} from {url}")
+
+
 def check_content_length(
     resp: http.client.HTTPResponse, *, max_bytes: int, url: str
-) -> None:
-    raw_len = resp.headers.get("Content-Length")
-    if raw_len is None:
-        return
-    try:
-        declared = int(raw_len.strip())
-    except ValueError:
-        return
-    if declared > max_bytes:
+) -> int | None:
+    headers = resp.headers
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        raw_values = cast(list[str] | None, get_all("Content-Length")) or []
+    else:
+        single = headers.get("Content-Length")
+        raw_values = [single] if single is not None else []
+    declared: int | None = None
+    for raw in raw_values:
+        parts = raw.split(",")
+        if not parts:
+            raise ValueError(f"malformed Content-Length header from {url}: {raw!r}")
+        for part in parts:
+            token = part.strip()
+            if not (token.isascii() and token.isdigit()):
+                raise ValueError(f"malformed Content-Length header from {url}: {raw!r}")
+            val = int(token)
+            if declared is not None and declared != val:
+                raise ValueError(f"conflicting Content-Length headers from {url}")
+            declared = val
+    if declared is not None and declared > max_bytes:
         raise ValueError(
             f"response from {url} declared Content-Length {declared} exceeding cap {max_bytes}"
         )
+    return declared
+
+
+def verify_complete_body(
+    resp: http.client.HTTPResponse,
+    *,
+    total: int,
+    declared: int | None,
+    url: str,
+    require_non_empty: bool = False,
+) -> None:
+    if declared is not None and total != declared:
+        raise ValueError(
+            f"truncated response from {url}: read {total} of {declared} declared bytes"
+        )
+    remaining_attr = cast(object, getattr(resp, "length", None))
+    if isinstance(remaining_attr, int) and remaining_attr > 0:
+        raise ValueError(
+            f"incomplete response from {url}: {remaining_attr} bytes remaining"
+        )
+    if require_non_empty and total == 0:
+        raise ValueError(f"empty response body from {url}")
 
 
 def read_chunk_within_deadline(
@@ -235,10 +461,25 @@ def read_chunk_within_deadline(
     return resp.read(stream_chunk_bytes)
 
 
-def fetch_text(url: str, *, total_timeout_sec: float = max_text_total_sec) -> str:
-    req = build_request(url)
-    opener = build_strict_opener()
+def fetch_text(
+    url: str,
+    *,
+    total_timeout_sec: float = max_text_total_sec,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    allow_redirect_hosts: bool = False,
+    bearer_prefix: str | None = None,
+) -> str:
+    req = build_request(
+        url, allowed_prefixes=allowed_prefixes, bearer_prefix=bearer_prefix
+    )
     deadline = time.monotonic() + total_timeout_sec
+    opener = build_strict_opener(
+        deadline=deadline,
+        total_timeout_sec=total_timeout_sec,
+        allowed_prefixes=allowed_prefixes,
+        allow_redirect_hosts=allow_redirect_hosts,
+        bearer_prefix=bearer_prefix,
+    )
     chunks: list[bytes] = []
     total = 0
     open_timeout = min(request_timeout_sec, max(0.001, deadline - time.monotonic()))
@@ -246,7 +487,8 @@ def fetch_text(url: str, *, total_timeout_sec: float = max_text_total_sec) -> st
         http.client.HTTPResponse,
         opener.open(req, timeout=open_timeout),
     ) as resp:
-        check_content_length(resp, max_bytes=max_json_bytes, url=url)
+        check_response_status(resp, url=url)
+        declared = check_content_length(resp, max_bytes=max_json_bytes, url=url)
         while True:
             chunk = read_chunk_within_deadline(
                 resp, deadline=deadline, url=url, total_timeout_sec=total_timeout_sec
@@ -257,11 +499,28 @@ def fetch_text(url: str, *, total_timeout_sec: float = max_text_total_sec) -> st
             if total > max_json_bytes:
                 raise ValueError(f"response from {url} exceeded {max_json_bytes} bytes")
             chunks.append(chunk)
+        verify_complete_body(resp, total=total, declared=declared, url=url)
     return b"".join(chunks).decode("utf-8")
 
 
-def fetch_json_object(url: str) -> dict[str, object]:
-    raw = cast(object, json.loads(fetch_text(url)))
+def fetch_json_object(
+    url: str,
+    *,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    allow_redirect_hosts: bool = False,
+    bearer_prefix: str | None = None,
+) -> dict[str, object]:
+    raw = cast(
+        object,
+        json.loads(
+            fetch_text(
+                url,
+                allowed_prefixes=allowed_prefixes,
+                allow_redirect_hosts=allow_redirect_hosts,
+                bearer_prefix=bearer_prefix,
+            )
+        ),
+    )
     match raw:
         case dict():
             return cast(dict[str, object], raw)
@@ -274,10 +533,18 @@ def fetch_sha256(
     *,
     max_bytes: int = max_binary_bytes,
     total_timeout_sec: float = max_binary_total_sec,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    allow_redirect_hosts: bool = False,
 ) -> str:
-    req = build_request(url)
-    opener = build_strict_opener()
+    req = build_request(url, allowed_prefixes=allowed_prefixes, bearer_prefix=None)
     deadline = time.monotonic() + total_timeout_sec
+    opener = build_strict_opener(
+        deadline=deadline,
+        total_timeout_sec=total_timeout_sec,
+        allowed_prefixes=allowed_prefixes,
+        allow_redirect_hosts=allow_redirect_hosts,
+        bearer_prefix=None,
+    )
     hasher = hashlib.sha256()
     total = 0
     open_timeout = min(request_timeout_sec, max(0.001, deadline - time.monotonic()))
@@ -285,7 +552,8 @@ def fetch_sha256(
         http.client.HTTPResponse,
         opener.open(req, timeout=open_timeout),
     ) as resp:
-        check_content_length(resp, max_bytes=max_bytes, url=url)
+        check_response_status(resp, url=url)
+        declared = check_content_length(resp, max_bytes=max_bytes, url=url)
         while True:
             chunk = read_chunk_within_deadline(
                 resp, deadline=deadline, url=url, total_timeout_sec=total_timeout_sec
@@ -296,6 +564,9 @@ def fetch_sha256(
             if total > max_bytes:
                 raise ValueError(f"download from {url} exceeded {max_bytes} bytes")
             hasher.update(chunk)
+        verify_complete_body(
+            resp, total=total, declared=declared, url=url, require_non_empty=True
+        )
     return hasher.hexdigest()
 
 
@@ -307,10 +578,18 @@ def fetch_verified_tarball_member_sha256(
     label: str,
     max_bytes: int = max_binary_bytes,
     total_timeout_sec: float = max_binary_total_sec,
+    allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
+    allow_redirect_hosts: bool = True,
 ) -> str:
-    req = build_request(url)
-    opener = build_strict_opener()
+    req = build_request(url, allowed_prefixes=allowed_prefixes, bearer_prefix=None)
     deadline = time.monotonic() + total_timeout_sec
+    opener = build_strict_opener(
+        deadline=deadline,
+        total_timeout_sec=total_timeout_sec,
+        allowed_prefixes=allowed_prefixes,
+        allow_redirect_hosts=allow_redirect_hosts,
+        bearer_prefix=None,
+    )
     tar_hasher = hashlib.sha256()
     total = 0
     open_timeout = min(request_timeout_sec, max(0.001, deadline - time.monotonic()))
@@ -319,7 +598,8 @@ def fetch_verified_tarball_member_sha256(
             http.client.HTTPResponse,
             opener.open(req, timeout=open_timeout),
         ) as resp:
-            check_content_length(resp, max_bytes=max_bytes, url=url)
+            check_response_status(resp, url=url)
+            declared = check_content_length(resp, max_bytes=max_bytes, url=url)
             while True:
                 chunk = read_chunk_within_deadline(
                     resp,
@@ -334,6 +614,9 @@ def fetch_verified_tarball_member_sha256(
                     raise ValueError(f"download from {url} exceeded {max_bytes} bytes")
                 tar_hasher.update(chunk)
                 _ = tmp_tar.write(chunk)
+            verify_complete_body(
+                resp, total=total, declared=declared, url=url, require_non_empty=True
+            )
         actual_tar_sha = tar_hasher.hexdigest()
         if actual_tar_sha != expected_tarball_sha256:
             raise ValueError(
@@ -408,13 +691,40 @@ def parse_checksums_text(text: str) -> dict[str, str]:
     return found
 
 
+def validate_release_asset_url(
+    url: str, *, repo_slug: str, tag: str, name: str, label: str
+) -> str:
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in name)
+    ):
+        raise ValueError(f"{label} release contains unsafe asset name {name!r}")
+    download_prefix = f"https://github.com/{repo_slug}/releases/download/"
+    safe_url = validate_https_url(
+        url, allowed_prefixes=(download_prefix,), allow_redirect_hosts=False
+    )
+    expected_url = f"{download_prefix}{tag}/{name}"
+    if safe_url != expected_url:
+        raise ValueError(
+            f"{label} asset {name!r} download URL mismatch: expected {expected_url!r}, got {safe_url!r}"
+        )
+    return safe_url
+
+
 def parse_github_release(
     payload: Mapping[str, object],
     *,
     expected_assets: Mapping[str, str],
     tag_prefix: str,
     label: str,
+    repo_slug: str | None = None,
 ) -> tuple[str, dict[str, str], dict[str, str], str | None]:
+    resolved_slug = repo_slug or github_repo_slugs.get(label)
+    if resolved_slug is None:
+        raise ValueError(f"unknown GitHub repo slug for {label!r}")
     raw_tag = payload.get("tag_name")
     if not isinstance(raw_tag, str) or not raw_tag.strip():
         raise ValueError(f"{label} GitHub release missing tag_name")
@@ -449,11 +759,15 @@ def parse_github_release(
             continue
         lower_name = name.lower()
         if "checksum" in lower_name or lower_name.endswith(".sha256"):
-            checksums_url = validate_https_url(url)
+            checksums_url = validate_release_asset_url(
+                url, repo_slug=resolved_slug, tag=tag, name=name, label=label
+            )
         key = by_filename.get(name)
         if key is None:
             continue
-        download_urls[key] = validate_https_url(url)
+        download_urls[key] = validate_release_asset_url(
+            url, repo_slug=resolved_slug, tag=tag, name=name, label=label
+        )
         raw_digest = asset.get("digest")
         if isinstance(raw_digest, str) and raw_digest.strip():
             digests[key] = validate_sha256(raw_digest, label=f"{label} {name}")
@@ -461,10 +775,23 @@ def parse_github_release(
 
 
 def fetch_claude_release(*, allow_tofu: bool = False) -> agent_release:
-    version = validate_version(fetch_text(claude_latest_url), label="claude-code")
+    version = validate_version(
+        fetch_text(
+            claude_latest_url,
+            allowed_prefixes=claude_url_prefixes,
+            allow_redirect_hosts=False,
+        ),
+        label="claude-code",
+    )
     manifest_url = claude_manifest_template.format(version=version)
     try:
-        digests = parse_claude_manifest(fetch_json_object(manifest_url))
+        digests = parse_claude_manifest(
+            fetch_json_object(
+                manifest_url,
+                allowed_prefixes=claude_url_prefixes,
+                allow_redirect_hosts=False,
+            )
+        )
     except (urllib.error.URLError, ValueError, json.JSONDecodeError) as err:
         if not allow_tofu:
             raise ValueError(
@@ -476,7 +803,9 @@ def fetch_claude_release(*, allow_tofu: bool = False) -> agent_release:
         )
         digests = {
             plat: fetch_sha256(
-                claude_binary_template.format(version=version, plat=plat)
+                claude_binary_template.format(version=version, plat=plat),
+                allowed_prefixes=claude_url_prefixes,
+                allow_redirect_hosts=False,
             )
             for _, _, plat in claude_targets
         }
@@ -490,16 +819,35 @@ def fetch_github_agent_release(
     tag_prefix: str,
     label: str,
     allow_tofu: bool = False,
+    repo_slug: str | None = None,
 ) -> agent_release:
-    payload = fetch_json_object(url)
+    resolved_slug = repo_slug or github_repo_slugs.get(label)
+    if resolved_slug is None:
+        raise ValueError(f"unknown GitHub repo slug for {label!r}")
+    api_prefix = f"https://api.github.com/repos/{resolved_slug}/releases/"
+    download_prefix = f"https://github.com/{resolved_slug}/releases/download/"
+    payload = fetch_json_object(
+        url,
+        allowed_prefixes=(api_prefix,),
+        allow_redirect_hosts=False,
+        bearer_prefix=api_prefix,
+    )
     version, digests, download_urls, checksums_url = parse_github_release(
         payload,
         expected_assets=expected_assets,
         tag_prefix=tag_prefix,
         label=label,
+        repo_slug=resolved_slug,
     )
     if len(digests) < len(expected_assets) and checksums_url is not None:
-        checksum_map = parse_checksums_text(fetch_text(checksums_url))
+        checksum_map = parse_checksums_text(
+            fetch_text(
+                checksums_url,
+                allowed_prefixes=(download_prefix,),
+                allow_redirect_hosts=True,
+                bearer_prefix=None,
+            )
+        )
         for key, filename in expected_assets.items():
             if key not in digests and filename in checksum_map:
                 digests[key] = validate_sha256(
@@ -520,7 +868,12 @@ def fetch_github_agent_release(
             file=sys.stderr,
         )
         digests[key] = validate_sha256(
-            fetch_sha256(asset_url), label=f"{label} {filename}"
+            fetch_sha256(
+                asset_url,
+                allowed_prefixes=(download_prefix,),
+                allow_redirect_hosts=True,
+            ),
+            label=f"{label} {filename}",
         )
     return agent_release(
         version=version,
@@ -780,33 +1133,118 @@ def update_agent_lock_source(
     return updated
 
 
-def atomic_write_text(path: Path, text: str) -> None:
-    target = path.resolve()
-    orig_mode = stat.S_IMODE(os.stat(target).st_mode)
-    tmp_path: Path | None = None
+def open_pinned_agent_file(
+    path: Path, *, max_bytes: int = max_agent_file_bytes
+) -> pinned_agent_file:
+    if ".." in path.parts:
+        raise ValueError(f"agent lockfile path cannot contain '..': {path}")
+    leaf = path.name
+    if not leaf or leaf in {".", ".."} or "/" in leaf:
+        raise ValueError(f"invalid agent lockfile filename: {path}")
+    candidate = path if path.is_absolute() else Path.cwd() / path
+    parent_fd, _ = open_dir_no_symlinks(
+        candidate.parent,
+        context="agent lockfile directory",
+        allow_create=False,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+    )
+    file_fd = -1
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=target.parent,
-            prefix=".bump-agents-",
-            delete=False,
-        ) as tmp_file:
-            tmp_path = Path(tmp_file.name)
-            _ = tmp_file.write(text)
-            tmp_file.flush()
-            os.fsync(tmp_file.fileno())
-        os.chmod(tmp_path, orig_mode)
-        os.replace(tmp_path, target)
-        tmp_path = None
-        dir_fd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        flags = (
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+            file_fd = os.open(leaf, flags, dir_fd=parent_fd)
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise ValueError(f"symlink refused for agent lockfile: {path}") from err
+            raise
+        st = os.fstat(file_fd)
+        if not is_trusted_file_stat(st, fd=file_fd):
+            raise ValueError(
+                f"agent lockfile must be a trusted regular non-hardlinked file owned by current user: {path}"
+            )
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"agent lockfile exceeds byte cap ({st.st_size} > {max_bytes}): {path}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, stream_chunk_bytes)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"agent lockfile exceeded byte cap ({max_bytes}): {path}"
+                )
+            chunks.append(chunk)
+        os.close(file_fd)
+        file_fd = -1
+        return pinned_agent_file(
+            parent_fd=parent_fd,
+            leaf=leaf,
+            st_dev=st.st_dev,
+            st_ino=st.st_ino,
+            mode=stat.S_IMODE(st.st_mode),
+            text=b"".join(chunks).decode("utf-8"),
+        )
+    except BaseException:
+        if file_fd >= 0:
+            os.close(file_fd)
+        os.close(parent_fd)
+        raise
+
+
+def atomic_write_text(
+    path: Path, text: str, *, pinned: pinned_agent_file | None = None
+) -> None:
+    owned_pinned = pinned is None
+    active = open_pinned_agent_file(path) if pinned is None else pinned
+    tmp_name = f".bump-agents-{uuid4().hex}"
+    tmp_fd = -1
+    tmp_created = False
+    try:
+        safe_mode = active.mode & 0o666
+        tmp_fd = os.open(tmp_name, safe_write_flags, 0o600, dir_fd=active.parent_fd)
+        tmp_created = True
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+            tmp_fd = -1
+            _ = handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), safe_mode)
+        cur_st = os.stat(active.leaf, dir_fd=active.parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(cur_st.st_mode)
+            or cur_st.st_dev != active.st_dev
+            or cur_st.st_ino != active.st_ino
+            or cur_st.st_nlink != 1
+            or cur_st.st_uid != os.geteuid()
+        ):
+            raise ValueError(
+                f"agent lockfile changed concurrently before atomic replace: {path}"
+            )
+        os.replace(
+            tmp_name,
+            active.leaf,
+            src_dir_fd=active.parent_fd,
+            dst_dir_fd=active.parent_fd,
+        )
+        tmp_created = False
+        os.fsync(active.parent_fd)
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            tmp_path.unlink()
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=active.parent_fd)
+            except FileNotFoundError:
+                pass
+        if owned_pinned:
+            os.close(active.parent_fd)
 
 
 def fetch_latest_releases(
@@ -846,6 +1284,12 @@ def populate_tarball_binary_digests(
             binary_digests=dict(current_rel.binary_digests),
             download_urls=dict(rel.download_urls),
         )
+    resolved_slug = github_repo_slugs.get(label)
+    download_prefixes = (
+        (f"https://github.com/{resolved_slug}/releases/download/",)
+        if resolved_slug is not None
+        else allowed_initial_url_prefixes
+    )
     bin_digests: dict[str, str] = {}
     for key, member_name in member_for_key.items():
         asset_url = rel.download_urls.get(key)
@@ -858,6 +1302,8 @@ def populate_tarball_binary_digests(
             expected_tarball_sha256=rel.digests[key],
             member_name=member_name,
             label=f"{label} {key}",
+            allowed_prefixes=download_prefixes,
+            allow_redirect_hosts=True,
         )
     return agent_release(
         version=rel.version,
@@ -925,49 +1371,56 @@ def main(argv: list[str] | None = None) -> int:
     allow_repin = cast(bool, ns.allow_repin)
 
     try:
-        current_source = agent_file.read_text(encoding="utf-8")
-        current_lock = extract_current_lock(current_source)
-        claude, codex, agy = fetch_latest_releases(allow_tofu=allow_tofu)
-        check_lock_policy(
-            current_lock,
-            claude=claude,
-            codex=codex,
-            agy=agy,
-            allow_downgrade=allow_downgrade,
-            allow_repin=allow_repin,
-        )
-        summary = f"claude-code={claude.version} codex={codex.version} antigravity-cli={agy.version}"
-        if check_only:
-            if not has_release_changes(
-                current_lock, claude=claude, codex=codex, agy=agy
-            ):
+        pinned = open_pinned_agent_file(agent_file)
+        try:
+            current_source = pinned.text
+            current_lock = extract_current_lock(current_source)
+            claude, codex, agy = fetch_latest_releases(allow_tofu=allow_tofu)
+            check_lock_policy(
+                current_lock,
+                claude=claude,
+                codex=codex,
+                agy=agy,
+                allow_downgrade=allow_downgrade,
+                allow_repin=allow_repin,
+            )
+            summary = f"claude-code={claude.version} codex={codex.version} antigravity-cli={agy.version}"
+            if check_only:
+                if not has_release_changes(
+                    current_lock, claude=claude, codex=codex, agy=agy
+                ):
+                    print(f"up to date ({summary})")
+                    return 0
+                print(f"updates available ({summary})")
+                return 1
+            codex_full = populate_tarball_binary_digests(
+                codex,
+                current_rel=current_lock["codex"],
+                member_for_key={
+                    arch: f"codex-{arch}-unknown-linux-musl"
+                    for arch, _ in codex_targets
+                },
+                label="codex",
+            )
+            agy_full = populate_tarball_binary_digests(
+                agy,
+                current_rel=current_lock["antigravity-cli"],
+                member_for_key={
+                    target: "antigravity" for _, _, target, _ in agy_targets
+                },
+                label="antigravity-cli",
+            )
+            updated_source = update_agent_lock_source(
+                current_source, claude=claude, codex=codex_full, agy=agy_full
+            )
+            if updated_source == current_source:
                 print(f"up to date ({summary})")
                 return 0
-            print(f"updates available ({summary})")
-            return 1
-        codex_full = populate_tarball_binary_digests(
-            codex,
-            current_rel=current_lock["codex"],
-            member_for_key={
-                arch: f"codex-{arch}-unknown-linux-musl" for arch, _ in codex_targets
-            },
-            label="codex",
-        )
-        agy_full = populate_tarball_binary_digests(
-            agy,
-            current_rel=current_lock["antigravity-cli"],
-            member_for_key={target: "antigravity" for _, _, target, _ in agy_targets},
-            label="antigravity-cli",
-        )
-        updated_source = update_agent_lock_source(
-            current_source, claude=claude, codex=codex_full, agy=agy_full
-        )
-        if updated_source == current_source:
-            print(f"up to date ({summary})")
+            atomic_write_text(agent_file, updated_source, pinned=pinned)
+            print(f"updated {agent_file} ({summary})")
             return 0
-        atomic_write_text(agent_file, updated_source)
-        print(f"updated {agent_file} ({summary})")
-        return 0
+        finally:
+            os.close(pinned.parent_fd)
     except (
         OSError,
         ValueError,
