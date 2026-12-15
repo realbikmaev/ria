@@ -1,4 +1,10 @@
+import http.client
+import io
+import os
+import stat
+import urllib.request
 from pathlib import Path
+from typing import Self, cast
 
 import pytest
 
@@ -99,19 +105,26 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
     )
     copy_agent = tmp_path / "agent.py"
     _ = copy_agent.write_text(original, encoding="utf-8")
+    copy_agent.chmod(0o640)
 
-    def fake_current() -> tuple[
+    def fake_current(
+        *, allow_tofu: bool = False
+    ) -> tuple[
         bump_agents.agent_release,
         bump_agents.agent_release,
         bump_agents.agent_release,
     ]:
+        _ = allow_tofu
         return current_releases
 
-    def fake_bumped() -> tuple[
+    def fake_bumped(
+        *, allow_tofu: bool = False
+    ) -> tuple[
         bump_agents.agent_release,
         bump_agents.agent_release,
         bump_agents.agent_release,
     ]:
+        _ = allow_tofu
         return bumped_releases
 
     monkeypatch.setattr(bump_agents, "fetch_latest_releases", fake_current)
@@ -125,6 +138,7 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
 
     assert bump_agents.main(["--agent-file", str(copy_agent)]) == 0
     assert "updated" in capsys.readouterr().out
+    assert stat.S_IMODE(os.lstat(copy_agent).st_mode) == 0o640
     new_text = copy_agent.read_text(encoding="utf-8")
     assert 'claude_code_version = "2.2.0"' in new_text
     assert 'codex_version = "0.180.0"' in new_text
@@ -137,3 +151,146 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
         _ = bump_agents.validate_version("bad-ver", label="claude-code")
     with pytest.raises(ValueError, match="invalid codex sha256"):
         _ = bump_agents.validate_sha256("not-a-sha", label="codex")
+
+
+def test_bump_agents_security_redirects_rollback_ast_tofu_and_exit_codes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(ValueError, match="expected https URL"):
+        _ = bump_agents.validate_https_url("http://downloads.claude.ai/latest")
+    with pytest.raises(ValueError, match="not in allowed fetch hosts"):
+        _ = bump_agents.validate_https_url("https://evil.example/latest")
+
+    handler = bump_agents.strict_redirect_handler()
+    req = urllib.request.Request(
+        "https://api.github.com/repos/openai/codex/releases/latest",
+        headers={"Authorization": "Bearer ghp_SENTINEL", "User-Agent": "ria"},
+    )
+    msg = http.client.HTTPMessage()
+    with pytest.raises(ValueError, match="expected https URL"):
+        _ = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", msg, "http://github.com/downgrade"
+        )
+    with pytest.raises(ValueError, match="not in allowed fetch hosts"):
+        _ = handler.redirect_request(
+            req, io.BytesIO(b""), 302, "Found", msg, "https://attacker.example/steal"
+        )
+    redirected = handler.redirect_request(
+        req,
+        io.BytesIO(b""),
+        302,
+        "Found",
+        msg,
+        "https://objects.githubusercontent.com/asset.tar.gz",
+    )
+    assert redirected is not None
+    assert all(k.lower() != "authorization" for k in redirected.headers)
+    assert all(k.lower() != "authorization" for k in redirected.unredirected_hdrs)
+
+    agent_py = Path(__file__).resolve().parents[1] / "ria" / "agent.py"
+    original = agent_py.read_text(encoding="utf-8")
+    copy_agent = tmp_path / "agent.py"
+    _ = copy_agent.write_text(original, encoding="utf-8")
+
+    claude_digests = {plat: sha for _, (plat, sha) in claude_code_sha256.items()}
+    downgrade_releases = (
+        bump_agents.agent_release(version="0.0.1", digests=claude_digests),
+        bump_agents.agent_release(version=codex_version, digests=dict(codex_sha256)),
+        bump_agents.agent_release(
+            version=antigravity_version,
+            digests={target: sha for _, (target, sha) in antigravity_sha256.items()},
+        ),
+    )
+
+    def fake_downgrade(
+        *, allow_tofu: bool = False
+    ) -> tuple[
+        bump_agents.agent_release,
+        bump_agents.agent_release,
+        bump_agents.agent_release,
+    ]:
+        _ = allow_tofu
+        return downgrade_releases
+
+    monkeypatch.setattr(bump_agents, "fetch_latest_releases", fake_downgrade)
+    assert bump_agents.main(["--check", "--agent-file", str(copy_agent)]) == 2
+    assert "refusing downgrade" in capsys.readouterr().err
+    assert (
+        bump_agents.main(
+            ["--check", "--allow-downgrade", "--agent-file", str(copy_agent)]
+        )
+        == 1
+    )
+
+    with_extra_between = original.replace(
+        "codex_version =", "extra_var = 1\ncodex_version =", 1
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        _ = bump_agents.update_agent_lock_source(
+            with_extra_between,
+            claude=downgrade_releases[0],
+            codex=downgrade_releases[1],
+            agy=downgrade_releases[2],
+        )
+
+    def fake_fetch_text(url: str, *, total_timeout_sec: float = 60.0) -> str:
+        _ = total_timeout_sec
+        if url.endswith("/latest"):
+            return "2.2.0"
+        raise ValueError("corrupt manifest")
+
+    monkeypatch.setattr(bump_agents, "fetch_text", fake_fetch_text)
+    with pytest.raises(ValueError, match="--allow-tofu"):
+        _ = bump_agents.fetch_claude_release(allow_tofu=False)
+
+    def fake_fetch_sha(
+        url: str, *, max_bytes: int = 1, total_timeout_sec: float = 1.0
+    ) -> str:
+        _ = (url, max_bytes, total_timeout_sec)
+        return "a" * 64
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bump_agents, "fetch_sha256", fake_fetch_sha)
+        _ = capsys.readouterr()
+        tofu_rel = bump_agents.fetch_claude_release(allow_tofu=True)
+        assert tofu_rel.version == "2.2.0"
+        assert "WARNING: --allow-tofu" in capsys.readouterr().err
+
+    def fake_open_too_big(
+        req_arg: urllib.request.Request, *, timeout: float = 30.0
+    ) -> http.client.HTTPResponse:
+        _ = (req_arg, timeout)
+
+        class fake_resp:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {"Content-Length": str(1024)}
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                _ = args
+
+            def read(self, n: int = -1) -> bytes:
+                _ = n
+                return b""
+
+        return cast(http.client.HTTPResponse, cast(object, fake_resp()))
+
+    class fake_opener:
+        def open(
+            self, req_arg: urllib.request.Request, *, timeout: float = 30.0
+        ) -> http.client.HTTPResponse:
+            return fake_open_too_big(req_arg, timeout=timeout)
+
+    def fake_build_opener() -> urllib.request.OpenerDirector:
+        return cast(urllib.request.OpenerDirector, cast(object, fake_opener()))
+
+    monkeypatch.setattr(bump_agents, "build_strict_opener", fake_build_opener)
+    with pytest.raises(ValueError, match="exceeding cap"):
+        _ = bump_agents.fetch_sha256(
+            "https://downloads.claude.ai/claude-code-releases/2.2.0/linux-x64/claude",
+            max_bytes=512,
+        )

@@ -1,23 +1,44 @@
 import argparse
+import ast
 import hashlib
 import http.client
 import json
 import os
 import re
+import stat
+import sys
+import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import IO, cast, override
 
-version_re = re.compile(r"[0-9]+(?:\.[0-9]+){2}(?:-[A-Za-z0-9.]+)?")
+version_re = re.compile(r"([0-9]+(?:\.[0-9]+){2})(?:-([A-Za-z0-9.]+))?")
 sha256_re = re.compile(r"[0-9a-f]{64}")
 checksum_line_re = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(\S+)\s*$")
-request_timeout_sec = 30
+request_timeout_sec = 30.0
+max_text_total_sec = 60.0
+max_binary_total_sec = 300.0
 stream_chunk_bytes = 65_536
 max_json_bytes = 2 * 1024 * 1024
+max_binary_bytes = 512 * 1024 * 1024
 user_agent = "ria-bump-agents"
+
+allowed_fetch_hosts = frozenset(
+    {
+        "downloads.claude.ai",
+        "storage.googleapis.com",
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+github_api_host = "api.github.com"
 
 claude_latest_url = "https://downloads.claude.ai/claude-code-releases/latest"
 claude_manifest_template = (
@@ -47,6 +68,14 @@ agy_targets: tuple[tuple[str, str, str, str], ...] = (
     ("x86_64", "musl", "x64_musl", "agy_cli_linux_x64_musl.tar.gz"),
     ("aarch64", "musl", "arm64_musl", "agy_cli_linux_arm64_musl.tar.gz"),
 )
+lock_assignment_names: tuple[str, ...] = (
+    "claude_code_version",
+    "claude_code_sha256",
+    "codex_version",
+    "codex_sha256",
+    "antigravity_version",
+    "antigravity_sha256",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,8 +85,16 @@ class agent_release:
 
 
 def validate_https_url(url: str) -> str:
-    if not url.startswith("https://") or any(ch.isspace() for ch in url):
+    if not url or any(ch.isspace() for ch in url):
         raise ValueError(f"expected clean https URL, got {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"expected https URL, got {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL cannot include embedded credentials")
+    host = (parsed.hostname or "").lower()
+    if host not in allowed_fetch_hosts:
+        raise ValueError(f"host {host!r} is not in allowed fetch hosts")
     return url
 
 
@@ -66,6 +103,15 @@ def validate_version(raw: str, *, label: str) -> str:
     if not version_re.fullmatch(cleaned):
         raise ValueError(f"invalid {label} version: {raw!r}")
     return cleaned
+
+
+def version_sort_key(version: str) -> tuple[tuple[int, ...], int, str]:
+    matched = version_re.fullmatch(version.strip())
+    if matched is None:
+        raise ValueError(f"invalid version for comparison: {version!r}")
+    nums = tuple(int(part) for part in matched.group(1).split("."))
+    pre = matched.group(2)
+    return (nums, 1 if pre is None else 0, pre or "")
 
 
 def validate_sha256(raw: str, *, label: str) -> str:
@@ -77,10 +123,40 @@ def validate_sha256(raw: str, *, label: str) -> str:
     return cleaned
 
 
+class strict_redirect_handler(urllib.request.HTTPRedirectHandler):
+    @override
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        safe_url = validate_https_url(resolved)
+        next_req = super().redirect_request(req, fp, code, msg, headers, safe_url)
+        if next_req is None:
+            return None
+        new_host = (urllib.parse.urlsplit(safe_url).hostname or "").lower()
+        if new_host != github_api_host:
+            for header_map in (next_req.headers, next_req.unredirected_hdrs):
+                for key in list(header_map):
+                    if key.lower() == "authorization":
+                        _ = header_map.pop(key, None)
+        return next_req
+
+
+def build_strict_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(strict_redirect_handler())
+
+
 def build_request(url: str) -> urllib.request.Request:
     safe_url = validate_https_url(url)
+    host = (urllib.parse.urlsplit(safe_url).hostname or "").lower()
     headers = {"User-Agent": user_agent}
-    if safe_url.startswith("https://api.github.com/"):
+    if host == github_api_host:
         headers["Accept"] = "application/vnd.github+json"
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if token:
@@ -88,16 +164,46 @@ def build_request(url: str) -> urllib.request.Request:
     return urllib.request.Request(safe_url, headers=headers)
 
 
-def fetch_text(url: str) -> str:
+def check_content_length(
+    resp: http.client.HTTPResponse, *, max_bytes: int, url: str
+) -> None:
+    raw_len = resp.headers.get("Content-Length")
+    if raw_len is None:
+        return
+    try:
+        declared = int(raw_len.strip())
+    except ValueError:
+        return
+    if declared > max_bytes:
+        raise ValueError(
+            f"response from {url} declared Content-Length {declared} exceeding cap {max_bytes}"
+        )
+
+
+def fetch_text(url: str, *, total_timeout_sec: float = max_text_total_sec) -> str:
     req = build_request(url)
+    opener = build_strict_opener()
+    deadline = time.monotonic() + total_timeout_sec
+    chunks: list[bytes] = []
+    total = 0
     with cast(
         http.client.HTTPResponse,
-        urllib.request.urlopen(req, timeout=request_timeout_sec),
+        opener.open(req, timeout=request_timeout_sec),
     ) as resp:
-        data = resp.read(max_json_bytes + 1)
-    if len(data) > max_json_bytes:
-        raise ValueError(f"response from {url} exceeded {max_json_bytes} bytes")
-    return data.decode("utf-8")
+        check_content_length(resp, max_bytes=max_json_bytes, url=url)
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"response from {url} exceeded total deadline ({total_timeout_sec}s)"
+                )
+            chunk = resp.read(stream_chunk_bytes)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_json_bytes:
+                raise ValueError(f"response from {url} exceeded {max_json_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks).decode("utf-8")
 
 
 def fetch_json_object(url: str) -> dict[str, object]:
@@ -109,17 +215,33 @@ def fetch_json_object(url: str) -> dict[str, object]:
             raise ValueError(f"expected JSON object from {url}")
 
 
-def fetch_sha256(url: str) -> str:
+def fetch_sha256(
+    url: str,
+    *,
+    max_bytes: int = max_binary_bytes,
+    total_timeout_sec: float = max_binary_total_sec,
+) -> str:
     req = build_request(url)
+    opener = build_strict_opener()
+    deadline = time.monotonic() + total_timeout_sec
     hasher = hashlib.sha256()
+    total = 0
     with cast(
         http.client.HTTPResponse,
-        urllib.request.urlopen(req, timeout=request_timeout_sec),
+        opener.open(req, timeout=request_timeout_sec),
     ) as resp:
+        check_content_length(resp, max_bytes=max_bytes, url=url)
         while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"download from {url} exceeded total deadline ({total_timeout_sec}s)"
+                )
             chunk = resp.read(stream_chunk_bytes)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"download from {url} exceeded {max_bytes} bytes")
             hasher.update(chunk)
     return hasher.hexdigest()
 
@@ -212,12 +334,20 @@ def parse_github_release(
     return version, digests, download_urls, checksums_url
 
 
-def fetch_claude_release() -> agent_release:
+def fetch_claude_release(*, allow_tofu: bool = False) -> agent_release:
     version = validate_version(fetch_text(claude_latest_url), label="claude-code")
     manifest_url = claude_manifest_template.format(version=version)
     try:
         digests = parse_claude_manifest(fetch_json_object(manifest_url))
-    except (urllib.error.URLError, ValueError, json.JSONDecodeError):
+    except (urllib.error.URLError, ValueError, json.JSONDecodeError) as err:
+        if not allow_tofu:
+            raise ValueError(
+                f"claude-code manifest fetch/validation failed ({err}); pass --allow-tofu to hash downloaded binaries directly"
+            ) from err
+        print(
+            f"WARNING: --allow-tofu enabled; hashing claude-code {version} binaries directly after manifest error: {err}",
+            file=sys.stderr,
+        )
         digests = {
             plat: fetch_sha256(
                 claude_binary_template.format(version=version, plat=plat)
@@ -258,6 +388,52 @@ def fetch_github_agent_release(
             fetch_sha256(asset_url), label=f"{label} {filename}"
         )
     return agent_release(version=version, digests=digests)
+
+
+def assignment_target_name(stmt: ast.stmt) -> str | None:
+    match stmt:
+        case ast.Assign(targets=[ast.Name(id=name)]):
+            return name
+        case ast.AnnAssign(target=ast.Name(id=name)):
+            return name
+        case _:
+            return None
+
+
+def extract_current_versions(source: str) -> dict[str, str]:
+    tree = ast.parse(source)
+    found: dict[str, str] = {}
+    for stmt in tree.body:
+        name = assignment_target_name(stmt)
+        if name not in {"claude_code_version", "codex_version", "antigravity_version"}:
+            continue
+        value_node = (
+            stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
+        )
+        if isinstance(value_node, ast.Constant) and isinstance(value_node.value, str):
+            found[name] = validate_version(value_node.value, label=name)
+    if len(found) != 3:
+        raise ValueError("ria/agent.py missing pinned version constants")
+    return found
+
+
+def check_no_downgrade(
+    current: Mapping[str, str],
+    *,
+    claude: agent_release,
+    codex: agent_release,
+    agy: agent_release,
+) -> None:
+    checks = (
+        ("claude-code", current["claude_code_version"], claude.version),
+        ("codex", current["codex_version"], codex.version),
+        ("antigravity-cli", current["antigravity_version"], agy.version),
+    )
+    for label, old_ver, new_ver in checks:
+        if version_sort_key(new_ver) < version_sort_key(old_ver):
+            raise ValueError(
+                f"refusing downgrade for {label}: pinned {old_ver} -> upstream {new_ver}; pass --allow-downgrade to force"
+            )
 
 
 def render_lock_section(
@@ -311,20 +487,79 @@ def update_agent_lock_source(
     codex: agent_release,
     agy: agent_release,
 ) -> str:
-    start_marker = "claude_code_version = "
-    end_marker = "\n\nagent_lock:"
-    start_idx = source.find(start_marker)
-    if start_idx < 0:
-        raise ValueError("ria/agent.py missing claude_code_version anchor")
-    end_idx = source.find(end_marker, start_idx)
-    if end_idx < 0:
-        raise ValueError("ria/agent.py missing agent_lock anchor")
-    rendered = render_lock_section(claude=claude, codex=codex, agy=agy)
-    return source[:start_idx] + rendered + source[end_idx:]
+    tree = ast.parse(source)
+    positions: dict[str, int] = {}
+    for idx, stmt in enumerate(tree.body):
+        name = assignment_target_name(stmt)
+        if name in lock_assignment_names:
+            if name in positions:
+                raise ValueError(f"ria/agent.py defines {name!r} more than once")
+            positions[name] = idx
+    if set(positions) != set(lock_assignment_names):
+        missing = sorted(set(lock_assignment_names) - set(positions))
+        raise ValueError(f"ria/agent.py missing lock assignment(s): {missing}")
+
+    base_idx = positions[lock_assignment_names[0]]
+    for offset, expected_name in enumerate(lock_assignment_names):
+        if positions[expected_name] != base_idx + offset:
+            raise ValueError(
+                "ria/agent.py lock assignments must remain contiguous and in canonical order"
+            )
+
+    first_stmt = tree.body[base_idx]
+    last_stmt = tree.body[base_idx + len(lock_assignment_names) - 1]
+    if last_stmt.end_lineno is None:
+        raise ValueError("ria/agent.py AST missing end line number")
+
+    lines = source.splitlines(keepends=True)
+    rendered = render_lock_section(claude=claude, codex=codex, agy=agy) + "\n"
+    updated = (
+        "".join(lines[: first_stmt.lineno - 1])
+        + rendered
+        + "".join(lines[last_stmt.end_lineno :])
+    )
+    reparsed = extract_current_versions(updated)
+    if (
+        reparsed["claude_code_version"] != claude.version
+        or reparsed["codex_version"] != codex.version
+        or reparsed["antigravity_version"] != agy.version
+    ):
+        raise ValueError("updated ria/agent.py failed post-rewrite AST verification")
+    return updated
 
 
-def fetch_latest_releases() -> tuple[agent_release, agent_release, agent_release]:
-    claude = fetch_claude_release()
+def atomic_write_text(path: Path, text: str) -> None:
+    orig_mode = stat.S_IMODE(os.lstat(path).st_mode)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=".bump-agents-",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            _ = tmp_file.write(text)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.chmod(tmp_path, orig_mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+        dir_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink()
+
+
+def fetch_latest_releases(
+    *, allow_tofu: bool = False
+) -> tuple[agent_release, agent_release, agent_release]:
+    claude = fetch_claude_release(allow_tofu=allow_tofu)
     codex = fetch_github_agent_release(
         codex_release_url,
         expected_assets=dict(codex_targets),
@@ -347,7 +582,17 @@ def main(argv: list[str] | None = None) -> int:
     _ = parser.add_argument(
         "--check",
         action="store_true",
-        help="Check for newer agent releases without modifying ria/agent.py.",
+        help="Check for newer agent releases without modifying ria/agent.py (exit 0 up-to-date, 1 updates available, 2 error).",
+    )
+    _ = parser.add_argument(
+        "--allow-tofu",
+        action="store_true",
+        help="Allow hashing claude-code binaries directly if manifest.json fails.",
+    )
+    _ = parser.add_argument(
+        "--allow-downgrade",
+        action="store_true",
+        help="Allow pinning a version lower than the currently locked version.",
     )
     _ = parser.add_argument(
         "--agent-file",
@@ -358,22 +603,38 @@ def main(argv: list[str] | None = None) -> int:
     ns = parser.parse_args(argv)
     agent_file = cast(Path, ns.agent_file)
     check_only = cast(bool, ns.check)
+    allow_tofu = cast(bool, ns.allow_tofu)
+    allow_downgrade = cast(bool, ns.allow_downgrade)
 
-    current_source = agent_file.read_text(encoding="utf-8")
-    claude, codex, agy = fetch_latest_releases()
-    updated_source = update_agent_lock_source(
-        current_source, claude=claude, codex=codex, agy=agy
-    )
-    summary = f"claude-code={claude.version} codex={codex.version} antigravity-cli={agy.version}"
-    if updated_source == current_source:
-        print(f"up to date ({summary})")
+    try:
+        current_source = agent_file.read_text(encoding="utf-8")
+        current_versions = extract_current_versions(current_source)
+        claude, codex, agy = fetch_latest_releases(allow_tofu=allow_tofu)
+        if not allow_downgrade:
+            check_no_downgrade(current_versions, claude=claude, codex=codex, agy=agy)
+        updated_source = update_agent_lock_source(
+            current_source, claude=claude, codex=codex, agy=agy
+        )
+        summary = f"claude-code={claude.version} codex={codex.version} antigravity-cli={agy.version}"
+        if updated_source == current_source:
+            print(f"up to date ({summary})")
+            return 0
+        if check_only:
+            print(f"updates available ({summary})")
+            return 1
+        atomic_write_text(agent_file, updated_source)
+        print(f"updated {agent_file} ({summary})")
         return 0
-    if check_only:
-        print(f"updates available ({summary})")
-        return 1
-    _ = agent_file.write_text(updated_source, encoding="utf-8")
-    print(f"updated {agent_file} ({summary})")
-    return 0
+    except (
+        OSError,
+        ValueError,
+        TimeoutError,
+        urllib.error.URLError,
+        json.JSONDecodeError,
+        KeyError,
+    ) as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
