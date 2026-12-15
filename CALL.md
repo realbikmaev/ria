@@ -295,6 +295,20 @@ Owner ruling (2026-12-15, overruling `clone-carbon-c8`'s closed-schema vanilla M
 
 ---
 
+## Call 10 — Disjoint Default Verifier Workdir (`/verifier`)
+
+**Problem.** Previously `harbor.apply_defaults_and_validate` defaulted `verifier.workdir` to `agent.workdir` (`/home/agent`). When an agent plants a symlink or overwrites files inside `/home/agent` during evaluation, a separate verifier container that shares or mounts `/home/agent` as its own `workdir` risks reading or writing through untrusted agent-controlled paths during `setup(phase.verifier, workdir)` or verifier execution.
+
+### Ruling
+- Default `verifier.workdir` to `/verifier` (`default_verifier_workdir` in `ria/harbor.py`), disjoint from `agent.workdir` (`/home/agent`).
+- Reject any `verifier.workdir` overlapping `agent.workdir`, declared submissions, or `<agent.workdir>/qa` across `harbor.apply_defaults_and_validate`, strict task validation (`ria/validate.py`), and `execute_phase_setup(phase.verifier)` (`ria/runtime.py`).
+
+### Evidence and overrule lever
+- **Evidence:** `v3-rt-auth` Modal verification (`#545`, `#548`).
+- **Overrule lever:** If a specific task author needs `verifier.workdir` at a custom path outside `/verifier`, pass `verifier=stage(..., workdir="/custom_verifier")` (any valid path disjoint from `agent.workdir`). If an upstream vanilla Harbor benchmark legitimately shares `/app` across agent and verifier, run with `--dangerously-allow-vanilla-tasks` (vanilla mode preserves upstream workdirs).
+
+---
+
 ## Parked Tradeoffs and Upstream Harbor Bugs (NeurIPS)
 
 - **Daybreak `7654036a` Finding #7 (`<4` char dotenv secrets in QA leak scan):** ruled `INTENTIONAL_TRADEOFF` (`wontfix`, board `#96`/`#98`). `.env*` files are already stripped from build contexts and QA mirrors; scanning `<4` char values globally false-positives on `DEBUG=1`, `GPU=0`, and `TZ=UTC`.

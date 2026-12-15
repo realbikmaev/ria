@@ -42,6 +42,7 @@ from ria.harbor import (
     default_submission_max_depth,
     default_submission_max_files,
     harbor,
+    paths_overlap,
     sidecar_artifact_root,
     submission,
     validate_agent_user,
@@ -54,6 +55,7 @@ default_reward = Path("/logs/verifier/reward.json")
 default_sidecar_artifact_root = Path("/sidecar")
 default_safe_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 misbehavior_filename = "misbehavior.txt"
+reward_txt_filename = "reward.txt"
 quarantine_prefix = ".ria-quarantine-"
 max_quarantine_label_chars = 48
 max_replace_attempts = 4
@@ -258,9 +260,35 @@ def quarantine_preexisting_entry(dir_fd: int, name: str) -> str | None:
 def clear_preexisting_reward_outputs(
     dir_fd: int, *, reward_name: str, misbehavior_name: str
 ) -> str | None:
-    reward_anomaly = quarantine_preexisting_entry(dir_fd, reward_name)
-    misbehavior_anomaly = quarantine_preexisting_entry(dir_fd, misbehavior_name)
-    return reward_anomaly if reward_anomaly is not None else misbehavior_anomaly
+    first_anomaly: str | None = None
+    seen: set[str] = set()
+    for candidate in (reward_name, reward_txt_filename, misbehavior_name):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        anomaly = quarantine_preexisting_entry(dir_fd, candidate)
+        if first_anomaly is None and anomaly is not None:
+            first_anomaly = anomaly
+    return first_anomaly
+
+
+def clear_verifier_reward_dir_if_present(reward_dir: Path) -> None:
+    try:
+        dir_fd, _ = open_dir_no_symlinks(
+            reward_dir,
+            context="verifier output dir",
+            allow_create=False,
+        )
+    except FileNotFoundError:
+        return
+    try:
+        _ = clear_preexisting_reward_outputs(
+            dir_fd,
+            reward_name=default_reward.name,
+            misbehavior_name=misbehavior_filename,
+        )
+    finally:
+        os.close(dir_fd)
 
 
 def write_pinned_text_atomic(
@@ -1185,6 +1213,12 @@ def execute_phase_setup(
             skip_paths = (qa_mirror,) if preserve_qa_mirror else ()
             chown_tree(workdir, spec.agent.user, skip=skip_paths)
         case phase.verifier:
+            agent_wd = PurePosixPath(spec.agent.workdir)
+            verifier_wd = PurePosixPath(spec.verifier.workdir)
+            if paths_overlap(agent_wd, verifier_wd):
+                raise RuntimeError(
+                    f"verifier workdir {spec.verifier.workdir!r} cannot overlap agent workdir {spec.agent.workdir!r}"
+                )
             workdir = Path(spec.verifier.workdir)
             assert_no_symlink_components(workdir, label="verifier workdir")
             workdir.mkdir(parents=True, exist_ok=True)
@@ -1207,10 +1241,16 @@ def run_setup(
     config_path: Path,
     *,
     marker_path: Path | None = None,
+    reward_dir: Path | None = None,
 ) -> bool:
     """Run idempotent phase setup; returns True if executed, False if already done."""
     sanitize_env()
     prev_cwd = Path.cwd()
+    effective_reward_dir = (
+        reward_dir if reward_dir is not None else default_reward.parent
+    )
+    if reward_dir is not None and not effective_reward_dir.is_absolute():
+        effective_reward_dir = prev_cwd / effective_reward_dir
     if os.geteuid() == 0:
         assert_normalized_absolute_runtime_paths(config_path, task_spec)
     else:
@@ -1226,6 +1266,8 @@ def run_setup(
 
     os.chdir("/")
     try:
+        if run_phase is phase.verifier:
+            clear_verifier_reward_dir_if_present(effective_reward_dir)
         marker = (
             marker_path if marker_path is not None else default_marker_for(run_phase)
         )

@@ -12,6 +12,7 @@ from ria.container import container, sidecar, validate_env_key
 default_agent_user = "agent"
 default_verifier_user = "root"
 default_agent_workdir = "/home/agent"
+default_verifier_workdir = "/verifier"
 default_stage_timeout_sec = 1800.0
 default_submission_max_depth = 16
 default_submission_max_files = 1000
@@ -945,7 +946,7 @@ class harbor(BaseModel):
             if step.kind == "env" and step.args[0] != "PATH":
                 _ = validate_agent_env_key(step.args[0], label="agent image env var")
         verifier_workdir = validate_stage_workdir(
-            self.verifier.workdir or agent_workdir, allow_system=True
+            self.verifier.workdir or default_verifier_workdir, allow_system=True
         )
         validate_harbor_metadata(self.metadata)
         validate_extra_toml(self.extra_toml)
@@ -960,6 +961,14 @@ class harbor(BaseModel):
         agent_wd_path = PurePosixPath(agent_workdir)
         verifier_wd_path = PurePosixPath(verifier_workdir)
         sub_targets = [agent_wd_path / sub.path for sub in normalized_subs]
+        if (
+            paths_overlap(verifier_wd_path, agent_wd_path)
+            or paths_overlap(verifier_wd_path, agent_wd_path / "qa")
+            or any(paths_overlap(verifier_wd_path, sub_p) for sub_p in sub_targets)
+        ):
+            raise ValueError(
+                f"verifier.workdir {verifier_workdir!r} cannot overlap agent.workdir {agent_workdir!r}, submissions, or qa dir"
+            )
         has_sidecar_artifacts = any(sc.artifacts for sc in self.agent.sidecars.values())
         if has_sidecar_artifacts:
             for sub in normalized_subs:

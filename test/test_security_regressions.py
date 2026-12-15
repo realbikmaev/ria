@@ -126,7 +126,7 @@ def write_minimal_task(
         task_spec=task_spec,
         task_id=task_id,
         agent_workdir="/home/agent",
-        verifier_workdir="/home/agent",
+        verifier_workdir="/verifier",
     )
     (task_dir / "solution").mkdir(parents=True, exist_ok=True)
     (task_dir / "environment" / "ria" / "runtime").mkdir(parents=True, exist_ok=True)
@@ -168,7 +168,7 @@ network_mode = "no-network"
 
 [verifier.environment]
 network_mode = "no-network"
-workdir = "/home/agent"
+workdir = "/verifier"
 """,
         encoding="utf-8",
     )
@@ -460,7 +460,7 @@ def test_harbor_models_block_unsafe_hosts_workdirs_gid_zero_and_extra_toml() -> 
         agent=stage(container=box, workdir="/workspace"),
         verifier=stage(container=box),
     )
-    assert custom_spec.verifier.workdir == "/workspace"
+    assert custom_spec.verifier.workdir == "/verifier"
 
     bad_extras: tuple[dict[str, object], ...] = (
         {"agent": {"user": "root"}},
@@ -6548,3 +6548,31 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
         empty_ria_task, tomllib.loads(toml_path.read_text(encoding="utf-8"))
     )
     assert any("[metadata.ria] must specify 'agents'" in v for v in violations)
+
+
+def test_disjoint_verifier_workdir_default_and_overlap_rejection(
+    tmp_path: Path,
+) -> None:
+    from ria.validate import collect_strict_task_violations
+
+    box = container(image=image.from_base(pinned_image))
+    default_spec = harbor(agent=stage(container=box), verifier=stage(container=box))
+    assert default_spec.agent.workdir == "/home/agent"
+    assert default_spec.verifier.workdir == "/verifier"
+
+    for bad_vwd in ("/home/agent", "/home/agent/sub", "/home", "/"):
+        with pytest.raises(ValidationError, match="cannot overlap"):
+            _ = harbor(
+                agent=stage(container=box, workdir="/home/agent"),
+                verifier=stage(container=box, workdir=bad_vwd),
+            )
+
+    project = init_project("sdpa", into=tmp_path)
+    overlap_task = write_minimal_task(project, "overlap_vwd")
+    toml_path = overlap_task / "task.toml"
+    mutated = toml_path.read_text(encoding="utf-8").replace(
+        'workdir = "/verifier"', 'workdir = "/home/agent"', 1
+    )
+    _ = toml_path.write_text(mutated, encoding="utf-8")
+    violations = collect_strict_task_violations(overlap_task, tomllib.loads(mutated))
+    assert any("cannot overlap" in v for v in violations)

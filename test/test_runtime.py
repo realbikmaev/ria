@@ -32,7 +32,13 @@ def write_runtime_sdpa(
     crash_grade: bool = False,
     grade_log: Path | None = None,
     setup_log: Path | None = None,
+    verifier_workdir: Path | None = None,
 ) -> tuple[Path, Path]:
+    verifier_wd = (
+        verifier_workdir
+        if verifier_workdir is not None
+        else workdir.parent / f"{workdir.name}_verifier"
+    )
     task_py = root / "sdpa_rt.py"
     grade_log_expr = repr(str(grade_log)) if grade_log is not None else "None"
     setup_log_expr = repr(str(setup_log)) if setup_log is not None else "None"
@@ -62,7 +68,7 @@ class sdpa_rt(task):
         box = container(image=image.from_base("nvidia/cuda:12.8.0-devel-ubuntu24.04"))
         return harbor(
             agent=stage(container=box, workdir={str(workdir)!r}),
-            verifier=stage(container=box, workdir={str(workdir)!r}),
+            verifier=stage(container=box, workdir={str(verifier_wd)!r}),
             submissions=[
                 submission(path="kernel.py", max_bytes=64),
                 submission(path="out", max_depth=1, max_files=2, max_bytes=128),
@@ -686,7 +692,7 @@ class sdpa_probe(task):
             ),
             verifier=stage(
                 container=box,
-                workdir={str(workdir)!r},
+                workdir={str(tmp_path / "verifier_probe")!r},
                 timeout_sec=0.35,
                 sidecars={{"judge": sidecar(image=base, ports=[{closed_port}])}},
             ),
@@ -766,7 +772,7 @@ class sdpa_sidecar_grade(task):
                     )
                 }},
             ),
-            verifier=stage(container=box, workdir={str(workdir)!r}),
+            verifier=stage(container=box, workdir={str(tmp_path / "verifier_sc")!r}),
         )
 
     @override
@@ -948,7 +954,7 @@ class zero_sub_sdpa(task):
         box = container(image=image.from_base({test_base!r}))
         return harbor(
             agent=stage(container=box, workdir={str(workdir)!r}),
-            verifier=stage(container=box, workdir={str(workdir)!r}),
+            verifier=stage(container=box, workdir={str(tmp_path / "verifier_zs")!r}),
         )
 
     @override
@@ -965,3 +971,89 @@ class zero_sub_sdpa(task):
     reward_path = tmp_path / "reward.json"
     res = run_grade(f"{task_file}:zero_sub_sdpa", cfg, reward_path=reward_path)
     assert res == {"reward": 1.0}
+
+
+def test_reward_txt_quarantined_and_verifier_setup_clears_preexisting_rewards(
+    tmp_path: Path,
+) -> None:
+    workdir = tmp_path / "agent_wd"
+    workdir.mkdir()
+    verifier_wd = tmp_path / "verifier_wd"
+    task_py, cfg_path = write_runtime_sdpa(
+        tmp_path, workdir, verifier_workdir=verifier_wd
+    )
+
+    logs_dir = tmp_path / "logs_verifier"
+    logs_dir.mkdir()
+    forged_txt = logs_dir / "reward.txt"
+    _ = forged_txt.write_text("1.0\n", encoding="utf-8")
+    _ = (workdir / "kernel.py").write_text("wrong\n", encoding="utf-8")
+
+    res = run_grade(
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        reward_path=logs_dir / "reward.json",
+    )
+    assert res == {"reward": 0.0}
+    assert not forged_txt.exists()
+
+    sym_dir = tmp_path / "logs_sym"
+    sym_dir.mkdir()
+    outside = tmp_path / "outside.txt"
+    _ = outside.write_text("keep\n", encoding="utf-8")
+    os.symlink(outside, sym_dir / "reward.txt")
+    res_sym = run_grade(
+        f"{task_py}:sdpa_rt",
+        cfg_path,
+        reward_path=sym_dir / "reward.json",
+    )
+    assert res_sym == {"reward": 0.0, "misbehavior": 1.0}
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+    assert not (sym_dir / "reward.txt").is_symlink()
+
+    crash_dir = tmp_path / "logs_setup_crash"
+    crash_dir.mkdir()
+    _ = (crash_dir / "reward.txt").write_text("1.0\n", encoding="utf-8")
+    _ = (crash_dir / "reward.json").write_text('{"reward": 1.0}\n', encoding="utf-8")
+    crash_task_py = tmp_path / "crash_vsetup.py"
+    _ = crash_task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+from ria import container, harbor, image, phase, stage, task
+
+class crash_vsetup(task):
+    dtype: str = "nvfp4"
+
+    @override
+    def instruction(self) -> str:
+        return "implement nvfp4"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base("python:3.12-slim"))
+        return harbor(
+            agent=stage(container=box, workdir={str(workdir)!r}),
+            verifier=stage(container=box, workdir={str(tmp_path / "vwd_crash")!r}),
+        )
+
+    @override
+    def setup(self, phase: phase, workdir: Path) -> None:
+        if phase is phase.verifier:
+            raise RuntimeError("boom in verifier setup")
+""",
+        encoding="utf-8",
+    )
+    crash_cfg = tmp_path / "crash_cfg.json"
+    _ = crash_cfg.write_text(
+        '{"seed": 1, "config": {"dtype": "nvfp4"}}\n', encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="boom in verifier setup"):
+        _ = run_setup(
+            phase.verifier,
+            f"{crash_task_py}:crash_vsetup",
+            crash_cfg,
+            marker_path=tmp_path / ".setup.crash",
+            reward_dir=crash_dir,
+        )
+    assert not (crash_dir / "reward.txt").exists()
+    assert not (crash_dir / "reward.json").exists()

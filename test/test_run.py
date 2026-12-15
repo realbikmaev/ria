@@ -42,7 +42,7 @@ def write_fake_task(
         task_spec=task_spec,
         task_id=task_id,
         agent_workdir="/home/agent",
-        verifier_workdir="/home/agent",
+        verifier_workdir="/verifier",
     )
     (task_dir / "solution").mkdir(parents=True, exist_ok=True)
     (task_dir / "environment" / "ria" / "runtime").mkdir(parents=True, exist_ok=True)
@@ -83,7 +83,7 @@ network_mode = "no-network"
 
 [verifier.environment]
 network_mode = "no-network"
-workdir = "/home/agent"
+workdir = "/verifier"
 """,
         encoding="utf-8",
     )

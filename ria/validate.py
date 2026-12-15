@@ -464,6 +464,10 @@ def check_strict_artifacts(
                 violations.append(
                     f"task.toml sidecar artifact {raw_source!r} overlaps verifier workdir"
                 )
+        if verifier_workdir is not None and paths_overlap(parsed, verifier_workdir):
+            violations.append(
+                f"task.toml artifact {raw_source!r} overlaps verifier workdir"
+            )
         if any(paths_overlap(parsed, prev) for prev in seen_targets):
             violations.append(
                 f"task.toml artifact {raw_source!r} overlaps another declared artifact"
@@ -897,6 +901,17 @@ def collect_strict_task_violations(
         task_toml, task_id=task_id, violations=violations
     )
     verifier_workdir = check_strict_verifier_table(task_toml, violations)
+    if (
+        agent_workdir is not None
+        and verifier_workdir is not None
+        and (
+            paths_overlap(agent_workdir, verifier_workdir)
+            or paths_overlap(agent_workdir / "qa", verifier_workdir)
+        )
+    ):
+        violations.append(
+            f"task.toml [verifier.environment].workdir {verifier_workdir.as_posix()!r} cannot overlap [environment].workdir {agent_workdir.as_posix()!r}"
+        )
 
     target_fd = open_dir_checked(target, label=str(target), context="task bundle")
     try:

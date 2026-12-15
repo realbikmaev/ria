@@ -197,7 +197,7 @@ def test_harbor_defaults_submissions_and_root_guard() -> None:
     assert spec.agent.user == "agent"
     assert spec.agent.workdir == "/home/agent"
     assert spec.verifier.user == "root"
-    assert spec.verifier.workdir == "/home/agent"
+    assert spec.verifier.workdir == "/verifier"
     assert spec.agent.sidecars == {"judge": judge_sc}
     assert spec.verifier.sidecars == {"judge": judge_sc}
     assert spec.submissions == (

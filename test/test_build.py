@@ -192,7 +192,6 @@ class sdpa(task):
             verifier=stage(
                 container=verifier_box,
                 timeout_sec=600,
-                workdir={agent_workdir!r},
                 env={{"HF_TOKEN": "${{HF_TOKEN}}"}},
             ),
             solve=Path({str(solve_path)!r}),
