@@ -159,6 +159,10 @@ blocked_host_env_prefixes = (
     "TWILIO_",
     "SLACK_",
     "TELEGRAM_",
+    "OPENSSL_",
+    "BUILDKIT_",
+    "BUILDX_",
+    "AGY_CLI_",
 )
 blocked_host_env_names = frozenset(
     {
@@ -220,6 +224,10 @@ blocked_host_env_names = frozenset(
         "GITHUB_TOKEN",
         "GH_TOKEN",
         "GOOGLE_APPLICATION_CREDENTIALS",
+        "RES_OPTIONS",
+        "LOCALDOMAIN",
+        "CONFIG_PATH",
+        "SWEAGENT_COMPLETION_KWARGS",
     }
 )
 

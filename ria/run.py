@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import re
@@ -5,9 +6,11 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import tomllib
+import urllib.parse
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -26,21 +29,26 @@ from ria.container import dockerfile_unpinned_refs_text
 from ria.fs import (
     has_unsafe_write_mode,
     is_env_secret_filename,
+    is_trusted_dir_stat,
     load_json_object,
     load_task_toml,
     max_metadata_file_bytes,
     open_dir_checked,
+    open_dir_no_symlinks,
     open_regular_file_checked,
     parse_dotenv,
     private_dir_mode,
+    private_file_mode,
     read_bounded_text,
     read_regular_text,
+    safe_write_flags,
     task_id_from_toml,
     write_executable,
 )
 from ria.harbor import (
     has_control_chars,
     is_blocked_host_env_key,
+    validate_allowed_host,
     validate_allowed_hosts,
 )
 from ria.qa import copy_task_tree_safe, stage_qa_task_in_tempdir
@@ -51,9 +59,10 @@ from ria.validate import (
 )
 
 env_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+toml_braced_env_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}${}]*)?\}")
 env_ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 agent_name_re = re.compile(r"[a-z0-9][a-z0-9._-]*")
-backend_name_re = re.compile(r"[a-z0-9][a-z0-9_-]*")
+allowed_env_backends = frozenset({"docker", "modal"})
 kwarg_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 compose_dirs = ("environment", "tests")
 builtin_agents = frozenset({"oracle", "nop"})
@@ -81,6 +90,7 @@ blocked_agent_kwarg_names = frozenset(
         "dangerously_bypass_hook_trust",
         "fabric_python",
         "fabric_model_api_key_env",
+        "completion_kwargs",
     }
 )
 blocked_agent_kwarg_suffixes = (
@@ -97,7 +107,20 @@ blocked_agent_kwarg_suffixes = (
     "_descriptor",
     "_api_key_env",
 )
+endpoint_env_url_suffixes = (
+    "_BASE_URL",
+    "_API_BASE",
+    "_GATEWAY_URL",
+    "_ENDPOINT",
+    "_API_URL",
+)
+endpoint_env_host_names = frozenset({"DATABRICKS_HOST", "TETRATE_HOST"})
+max_json_kwarg_unwrap_depth = 4
 default_test_jobs = 4
+max_test_jobs = 16
+max_test_dir_entries = 1024
+max_test_scripts = 128
+max_total_test_script_bytes = 4 * 1024 * 1024
 safe_overwrite_flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
 job_timestamp_format = "%Y%m%d-%H%M%S"
 ignored_project_dirs = frozenset({"job", "tasks", "dist", "build"})
@@ -170,9 +193,10 @@ def validate_agent_identifier(agent: str) -> str:
 
 
 def validate_backend_identifier(env_backend: str) -> str:
-    if not env_backend or not backend_name_re.fullmatch(env_backend):
+    if env_backend not in allowed_env_backends:
+        allowed = ", ".join(sorted(allowed_env_backends))
         raise ValueError(
-            f"invalid Harbor environment backend {env_backend!r}: must be a simple backend name"
+            f"invalid Harbor environment backend {env_backend!r}: allowed backends are {allowed}"
         )
     return env_backend
 
@@ -202,11 +226,67 @@ def validate_agent_kwarg(key: str, value: str | float | bool) -> None:
     if isinstance(value, str):
         if has_control_chars(value):
             raise ValueError(f"invalid control characters in agent kwarg {key!r}")
-        stripped = value.strip()
-        if stripped.startswith(("{", "[")):
+        current = value.strip()
+        for _ in range(max_json_kwarg_unwrap_depth):
+            if current.startswith(("{", "[")):
+                raise ValueError(
+                    f"structured JSON payload not allowed in agent kwarg {key!r}"
+                )
+            try:
+                decoded = cast(object, json.loads(current))
+            except (json.JSONDecodeError, RecursionError):
+                break
+            match decoded:
+                case dict() | list():
+                    raise ValueError(
+                        f"structured JSON payload not allowed in agent kwarg {key!r}"
+                    )
+                case str():
+                    next_str = decoded.strip()
+                    if next_str == current:
+                        break
+                    current = next_str
+                case _:
+                    break
+
+
+def validate_endpoint_env_values(env_map: Mapping[str, str]) -> None:
+    for key, raw_val in env_map.items():
+        upper = key.upper()
+        is_host_var = upper in endpoint_env_host_names
+        if not is_host_var and not upper.endswith(endpoint_env_url_suffixes):
+            continue
+        if (
+            not raw_val
+            or raw_val != raw_val.strip()
+            or has_control_chars(raw_val)
+            or any(ch.isspace() for ch in raw_val)
+        ):
+            raise ValueError(f"invalid endpoint URL in env var {key!r}: {raw_val!r}")
+        parse_target = (
+            f"https://{raw_val}" if is_host_var and "://" not in raw_val else raw_val
+        )
+        parsed = urllib.parse.urlsplit(parse_target)
+        if parsed.scheme not in {"http", "https"}:
             raise ValueError(
-                f"structured JSON payload not allowed in agent kwarg {key!r}"
+                f"endpoint URL in env var {key!r} must use http or https: {raw_val!r}"
             )
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(
+                f"endpoint URL in env var {key!r} cannot contain embedded credentials"
+            )
+        try:
+            _ = parsed.port
+        except ValueError as err:
+            raise ValueError(
+                f"invalid endpoint port in env var {key!r}: {raw_val!r}"
+            ) from err
+        hostname = parsed.hostname
+        if not hostname:
+            raise ValueError(
+                f"endpoint URL in env var {key!r} missing hostname: {raw_val!r}"
+            )
+        _ = validate_allowed_host(hostname)
 
 
 class agent_preset(BaseModel):
@@ -660,6 +740,32 @@ def reject_compose_env_exposure(
             os.close(dir_fd)
 
 
+def extract_toml_interpolated_vars(text: str) -> set[str]:
+    found: set[str] = set()
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] != "$":
+            idx += 1
+            continue
+        if idx + 1 < length and text[idx + 1] == "{":
+            matched = toml_braced_env_re.match(text, idx)
+            if matched is None:
+                raise ValueError(
+                    f"unsupported template interpolation syntax in task.toml env/headers: {text!r}"
+                )
+            found.add(matched.group(1))
+            idx = matched.end()
+            continue
+        ident = env_ident_re.match(text, idx + 1)
+        if ident is not None:
+            found.add(ident.group(0))
+            idx = ident.end()
+            continue
+        idx += 1
+    return found
+
+
 def collect_task_toml_env_vars(node: object, *, in_env_map: bool = False) -> set[str]:
     found: set[str] = set()
     match node:
@@ -673,7 +779,7 @@ def collect_task_toml_env_vars(node: object, *, in_env_map: bool = False) -> set
             for item in cast(Sequence[object], node):
                 found.update(collect_task_toml_env_vars(item, in_env_map=in_env_map))
         case str() if in_env_map:
-            found.update(extract_compose_interpolated_vars(node))
+            found.update(extract_toml_interpolated_vars(node))
         case _:
             pass
     return found
@@ -876,6 +982,7 @@ def build_harbor_command(
         ("[env]", expanded_shared),
         (f"[agent.{preset.agent}].env", expanded_preset),
     )
+    validate_endpoint_env_values(explicit_env)
     host_env = select_harbor_host_env(env_backend, os.environ)
     child_env = merge_disjoint_env_maps(
         ("host_env", host_env),
@@ -885,16 +992,201 @@ def build_harbor_command(
 
 
 def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]:
-    trial_results = sorted(job_dir.glob("*/*/result.json"))
-    if not trial_results:
+    try:
+        job_fd, _ = open_dir_no_symlinks(
+            job_dir, context="trial outcome", allow_create=False
+        )
+    except FileNotFoundError:
         return None, None
-    trial_dir = trial_results[-1].parent
-    trial = load_json_object(trial_results[-1])
-    exc = trial.get("exception_info")
-    reward_path = trial_dir / "verifier" / "reward.json"
-    if not reward_path.is_file():
-        return None, exc
-    return load_json_object(reward_path), exc
+    except (ValueError, OSError) as err:
+        return None, f"invalid trial outcome: {err}"
+
+    try:
+        if not is_trusted_config_dir_stat(os.fstat(job_fd)):
+            return None, "invalid trial outcome: untrusted job directory"
+        candidates: list[tuple[str, str]] = []
+        with os.scandir(job_fd) as run_scanner:
+            run_names = sorted(entry.name for entry in run_scanner)
+        for run_name in run_names:
+            try:
+                run_st = os.stat(run_name, dir_fd=job_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(run_st.st_mode):
+                return (
+                    None,
+                    f"invalid trial outcome: symlink refused in job dir: {run_name}",
+                )
+            if not stat.S_ISDIR(run_st.st_mode):
+                continue
+            run_fd = open_dir_checked(
+                run_name, label=run_name, context="trial outcome", dir_fd=job_fd
+            )
+            try:
+                if not is_trusted_config_dir_stat(os.fstat(run_fd)):
+                    return (
+                        None,
+                        f"invalid trial outcome: untrusted run directory: {run_name}",
+                    )
+                with os.scandir(run_fd) as trial_scanner:
+                    trial_names = sorted(entry.name for entry in trial_scanner)
+                for trial_name in trial_names:
+                    try:
+                        trial_st = os.stat(
+                            trial_name, dir_fd=run_fd, follow_symlinks=False
+                        )
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISLNK(trial_st.st_mode):
+                        return (
+                            None,
+                            f"invalid trial outcome: symlink refused in run dir: {run_name}/{trial_name}",
+                        )
+                    if not stat.S_ISDIR(trial_st.st_mode):
+                        continue
+                    trial_fd = open_dir_checked(
+                        trial_name,
+                        label=f"{run_name}/{trial_name}",
+                        context="trial outcome",
+                        dir_fd=run_fd,
+                    )
+                    try:
+                        if not is_trusted_config_dir_stat(os.fstat(trial_fd)):
+                            return (
+                                None,
+                                f"invalid trial outcome: untrusted trial directory: {run_name}/{trial_name}",
+                            )
+                        try:
+                            res_st = os.stat(
+                                "result.json", dir_fd=trial_fd, follow_symlinks=False
+                            )
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISLNK(res_st.st_mode) or not stat.S_ISREG(
+                            res_st.st_mode
+                        ):
+                            return (
+                                None,
+                                f"invalid trial outcome: unsafe result.json in {run_name}/{trial_name}",
+                            )
+                        candidates.append((run_name, trial_name))
+                    finally:
+                        os.close(trial_fd)
+            finally:
+                os.close(run_fd)
+
+        if not candidates:
+            return None, None
+        run_name, trial_name = candidates[-1]
+        run_fd = open_dir_checked(
+            run_name, label=run_name, context="trial outcome", dir_fd=job_fd
+        )
+        try:
+            trial_fd = open_dir_checked(
+                trial_name,
+                label=f"{run_name}/{trial_name}",
+                context="trial outcome",
+                dir_fd=run_fd,
+            )
+            try:
+                trial = load_json_object(
+                    "result.json",
+                    label=f"{run_name}/{trial_name}/result.json",
+                    context="trial result",
+                    dir_fd=trial_fd,
+                )
+                exc = trial.get("exception_info")
+                try:
+                    ver_st = os.stat("verifier", dir_fd=trial_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return None, exc
+                if stat.S_ISLNK(ver_st.st_mode) or not stat.S_ISDIR(ver_st.st_mode):
+                    return (
+                        None,
+                        f"invalid trial outcome: unsafe verifier dir in {run_name}/{trial_name}",
+                    )
+                ver_fd = open_dir_checked(
+                    "verifier",
+                    label=f"{run_name}/{trial_name}/verifier",
+                    context="trial outcome",
+                    dir_fd=trial_fd,
+                )
+                try:
+                    if not is_trusted_config_dir_stat(os.fstat(ver_fd)):
+                        return (
+                            None,
+                            f"invalid trial outcome: untrusted verifier dir in {run_name}/{trial_name}",
+                        )
+                    try:
+                        _ = os.stat("reward.json", dir_fd=ver_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        return None, exc
+                    reward = load_json_object(
+                        "reward.json",
+                        label=f"{run_name}/{trial_name}/verifier/reward.json",
+                        context="trial reward",
+                        dir_fd=ver_fd,
+                    )
+                    return reward, exc
+                finally:
+                    os.close(ver_fd)
+            finally:
+                os.close(trial_fd)
+        finally:
+            os.close(run_fd)
+    except (
+        ValueError,
+        TypeError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        OSError,
+    ) as err:
+        return None, f"invalid trial outcome: {err}"
+    finally:
+        os.close(job_fd)
+
+
+def validate_job_dir_path(job_dir: Path) -> Path:
+    if ".." in job_dir.parts:
+        raise ValueError(f"job output path cannot contain '..': {job_dir}")
+    raw_abs = job_dir if job_dir.is_absolute() else (Path.cwd() / job_dir)
+    existing = raw_abs
+    missing_tail: list[str] = []
+    while existing != existing.parent:
+        try:
+            _ = os.lstat(existing)
+            break
+        except FileNotFoundError:
+            missing_tail.append(existing.name)
+            existing = existing.parent
+    existing_fd, canonical_existing = open_dir_no_symlinks(
+        existing,
+        context="job output",
+        allow_create=False,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+    )
+    try:
+        if not is_trusted_dir_stat(os.fstat(existing_fd)):
+            raise ValueError(
+                f"untrusted job output directory {canonical_existing}; pass --into in a trusted directory"
+            )
+    finally:
+        os.close(existing_fd)
+    return canonical_existing.joinpath(*reversed(missing_tail))
+
+
+def ensure_private_job_dir(job_dir: Path) -> Path:
+    dir_fd, canonical = open_dir_no_symlinks(
+        job_dir,
+        context="job output",
+        allow_create=True,
+        create_mode=private_dir_mode,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+    )
+    os.close(dir_fd)
+    return canonical
 
 
 def resolve_task_context(
@@ -918,10 +1210,14 @@ def resolve_job_dir(
     into: Path | None,
 ) -> Path:
     if into is not None:
-        return into.resolve()
+        return validate_job_dir_path(into)
+    if not is_trusted_config_dir(project_root):
+        raise ValueError(
+            f"untrusted job root directory {project_root}; pass --into in a trusted directory"
+        )
     stamp = datetime.now(UTC).strftime(job_timestamp_format)
     name = f"{task_id}-{tag}-{stamp}" if tag else f"{task_id}-{stamp}"
-    return project_root / "job" / name
+    return validate_job_dir_path(project_root / "job" / name)
 
 
 def require_harbor_cli() -> None:
@@ -966,12 +1262,12 @@ def validate_agent_preset_against_task(
     )
     if (
         isinstance(env_net, str)
-        and env_net.strip().lower() == "no-network"
+        and env_net.strip().lower() in {"no-network", "allowlist"}
         and preset.agent == "antigravity-cli"
         and preset.kwargs.get("skip_install") is not True
     ):
         raise ValueError(
-            "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network'"
+            "antigravity-cli requires kwargs.skip_install = true when [environment].network_mode is 'no-network' or 'allowlist'"
         )
 
     if dangerously_allow_vanilla_tasks or preset.agent in builtin_agents:
@@ -994,6 +1290,13 @@ def validate_agent_preset_against_task(
         baked_text = ", ".join(sorted(baked)) if baked else "none"
         raise ValueError(
             f"agent {preset.agent!r} is not baked into this task image (baked: {baked_text}); add its builder on image.from_base(...)"
+        )
+    if (
+        preset.agent == "antigravity-cli"
+        and preset.kwargs.get("skip_install") is not True
+    ):
+        raise ValueError(
+            "antigravity-cli requires kwargs.skip_install = true when baked into the task image"
         )
     baked_ver = baked[preset.agent]
     requested_ver = preset.kwargs.get("version")
@@ -1099,6 +1402,7 @@ def run_task(
         return run_result(tuple(cmd), job_dir, env_keys, 0, None, None)
 
     require_harbor_cli()
+    job_dir = ensure_private_job_dir(job_dir)
     with ExitStack() as stack:
         target = stage_task_for_run(stack, resolved_task, task_id, qa=qa)
         harbor_cwd = enter_isolated_harbor_cwd(stack)
@@ -1153,13 +1457,20 @@ def discover_tests_dir(root: Path) -> Path:
         test_dir = child / "test"
         if not is_trusted_config_dir(test_dir):
             continue
-        pass_dir = test_dir / "pass"
-        fail_dir = test_dir / "fail"
-        if pass_dir.is_symlink():
-            raise ValueError(f"symlink refused in test directory: {pass_dir}")
-        if fail_dir.is_symlink():
-            raise ValueError(f"symlink refused in test directory: {fail_dir}")
-        if pass_dir.is_dir() or fail_dir.is_dir():
+        has_valid_subdir = False
+        for sub_name in ("pass", "fail"):
+            sub_dir = test_dir / sub_name
+            try:
+                sub_st = os.lstat(sub_dir)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(sub_st.st_mode):
+                raise ValueError(f"symlink refused in test directory: {sub_dir}")
+            if stat.S_ISDIR(sub_st.st_mode):
+                if not is_trusted_config_dir_stat(sub_st):
+                    raise ValueError(f"untrusted test directory: {sub_dir}")
+                has_valid_subdir = True
+        if has_valid_subdir:
             candidates.append(test_dir)
     match candidates:
         case [only]:
@@ -1178,41 +1489,79 @@ def discover_tests_dir(root: Path) -> Path:
 def collect_test_scripts(
     tests_dir: Path,
 ) -> list[test_script]:
-    if tests_dir.is_symlink():
-        raise ValueError(f"symlink refused in test directory: {tests_dir}")
-    tests_fd = open_dir_checked(
-        tests_dir, label=str(tests_dir), context="test directory"
+    tests_fd, canonical_tests = open_dir_no_symlinks(
+        tests_dir,
+        context="test directory",
+        allow_create=False,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
     )
     scripts: list[test_script] = []
+    entries_seen = 0
+    total_bytes = 0
     try:
-        resolved_root = tests_dir.resolve()
         for kind in ("pass", "fail"):
             kind_literal: Literal["pass", "fail"] = "pass" if kind == "pass" else "fail"
             try:
                 sub_fd = open_dir_checked(
                     kind,
-                    label=str(tests_dir / kind),
+                    label=str(canonical_tests / kind),
                     context="test directory",
                     dir_fd=tests_fd,
                 )
             except FileNotFoundError:
                 continue
             try:
-                with os.scandir(sub_fd) as scanner:
-                    names = sorted(
-                        entry.name for entry in scanner if entry.name.endswith(".sh")
+                if not is_trusted_config_dir_stat(os.fstat(sub_fd)):
+                    raise ValueError(
+                        f"untrusted test directory: {canonical_tests / kind}"
                     )
+                names: list[str] = []
+                with os.scandir(sub_fd) as scanner:
+                    for entry in scanner:
+                        entries_seen += 1
+                        if entries_seen > max_test_dir_entries:
+                            raise ValueError(
+                                f"test directory exceeds entry cap ({max_test_dir_entries})"
+                            )
+                        if entry.name.endswith(".sh"):
+                            names.append(entry.name)
+                names.sort()
                 for name in names:
-                    content = read_regular_text(
+                    if len(scripts) >= max_test_scripts:
+                        raise ValueError(
+                            f"test suite exceeds script cap ({max_test_scripts})"
+                        )
+                    remaining = max_total_test_script_bytes - total_bytes
+                    if remaining <= 0:
+                        raise ValueError(
+                            f"test suite exceeds total byte cap ({max_total_test_script_bytes})"
+                        )
+                    script_label = str(canonical_tests / kind / name)
+                    with open_regular_file_checked(
                         name,
-                        label=str(tests_dir / kind / name),
+                        max_bytes=min(max_metadata_file_bytes, remaining),
+                        label=script_label,
                         context=f"test script {name}",
                         dir_fd=sub_fd,
-                    )
+                    ) as (reader, file_st):
+                        if not is_trusted_config_file_stat(file_st):
+                            raise ValueError(f"untrusted test script: {script_label}")
+                        content = read_bounded_text(
+                            reader,
+                            max_bytes=min(max_metadata_file_bytes, remaining),
+                            label=script_label,
+                            context=f"test script {name}",
+                        )
+                    total_bytes += len(content.encode("utf-8"))
+                    if total_bytes > max_total_test_script_bytes:
+                        raise ValueError(
+                            f"test suite exceeds total byte cap ({max_total_test_script_bytes})"
+                        )
                     scripts.append(
                         test_script(
                             kind=kind_literal,
-                            path=resolved_root / kind / name,
+                            path=canonical_tests / kind / name,
                             content=content,
                         )
                     )
@@ -1270,17 +1619,42 @@ def run_harbor_with_optional_log(
 ) -> int:
     if log_path is None:
         return subprocess.run(cmd, env=child_env, cwd=cwd, check=False).returncode
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("w", encoding="utf-8") as log_file:
-        proc = subprocess.run(
-            cmd,
-            env=child_env,
-            cwd=cwd,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            check=False,
-        )
-    return proc.returncode
+    case_fd, canonical_case = open_dir_no_symlinks(
+        log_path.parent,
+        context="harbor log",
+        allow_create=True,
+        create_mode=private_dir_mode,
+        require_trusted_ancestors=True,
+        require_trusted_target=True,
+    )
+    log_fd = -1
+    try:
+        try:
+            log_fd = os.open(
+                log_path.name, safe_write_flags, private_file_mode, dir_fd=case_fd
+            )
+        except OSError as err:
+            if err.errno == errno.ELOOP:
+                raise ValueError(
+                    f"symlink refused in harbor log: {canonical_case / log_path.name}"
+                ) from err
+            raise
+        os.fchmod(log_fd, private_file_mode)
+        with os.fdopen(log_fd, "w", encoding="utf-8") as log_file:
+            log_fd = -1
+            proc = subprocess.run(
+                cmd,
+                env=child_env,
+                cwd=cwd,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        return proc.returncode
+    finally:
+        if log_fd >= 0:
+            os.close(log_fd)
+        os.close(case_fd)
 
 
 def score_test_case_outcome(
@@ -1310,41 +1684,44 @@ def run_one_test_case(
     idx: int,
     script: test_script,
     *,
-    resolved_task: Path,
+    verified_snapshot: Path,
     tmp_base: Path,
     suite_job_dir: Path,
     env: str,
     child_env: Mapping[str, str],
-    allowed_compose_vars: frozenset[str],
-    dangerously_allow_unpinned_containers: bool,
-    dangerously_allow_vanilla_tasks: bool,
     capture_log: bool,
+    abort_event: threading.Event,
 ) -> test_case_result:
+    if abort_event.is_set():
+        raise RuntimeError("test suite cancelled after prior case failure")
     staged_task = tmp_base / f"{idx:02d}-{script.kind}-{script.path.stem}"
     harbor_cwd = tmp_base / f"{idx:02d}-cwd"
-    harbor_cwd.mkdir(mode=private_dir_mode)
-    stage_oracle_script_into_task(resolved_task, staged_task, script)
-    validate_task_before_harbor(
-        staged_task,
-        child_env=child_env,
-        allowed_vars=allowed_compose_vars,
-        env_backend=env,
-        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-        dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-        warn_vanilla=idx == 0,
-        display_task_dir=resolved_task,
-    )
-    case_job_dir = suite_job_dir / f"{script.kind}-{script.path.stem}"
-    cmd = base_harbor_command(
-        staged_task, case_job_dir, agent="oracle", env_backend=env
-    )
-    returncode = run_harbor_with_optional_log(
-        cmd,
-        child_env,
-        cwd=harbor_cwd,
-        log_path=case_job_dir / "harbor.log" if capture_log else None,
-    )
-    return score_test_case_outcome(script.kind, script.path, case_job_dir, returncode)
+    try:
+        harbor_cwd.mkdir(mode=private_dir_mode)
+        stage_oracle_script_into_task(verified_snapshot, staged_task, script)
+        case_job_dir = ensure_private_job_dir(
+            suite_job_dir / f"{script.kind}-{script.path.stem}"
+        )
+        cmd = base_harbor_command(
+            staged_task, case_job_dir, agent="oracle", env_backend=env
+        )
+        returncode = run_harbor_with_optional_log(
+            cmd,
+            child_env,
+            cwd=harbor_cwd,
+            log_path=case_job_dir / "harbor.log" if capture_log else None,
+        )
+        return score_test_case_outcome(
+            script.kind, script.path, case_job_dir, returncode
+        )
+    except BaseException:
+        abort_event.set()
+        raise
+    finally:
+        if staged_task.exists():
+            shutil.rmtree(staged_task, ignore_errors=True)
+        if harbor_cwd.exists():
+            shutil.rmtree(harbor_cwd, ignore_errors=True)
 
 
 def execute_test_cases(
@@ -1362,43 +1739,64 @@ def execute_test_cases(
     capture_log = workers > 1
     with tempfile.TemporaryDirectory(prefix="ria-test-") as tmp_root:
         tmp_base = Path(tmp_root)
+        os.chmod(tmp_base, private_dir_mode)
+        verified_snapshot = tmp_base / "verified-task"
+        copy_task_tree_safe(resolved_task, verified_snapshot)
+        validate_task_before_harbor(
+            verified_snapshot,
+            child_env=child_env,
+            allowed_vars=allowed_compose_vars,
+            env_backend=env,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            warn_vanilla=True,
+            display_task_dir=resolved_task,
+        )
+
+        abort_event = threading.Event()
         indexed = list(enumerate(scripts))
         if workers == 1:
             return tuple(
                 run_one_test_case(
                     idx,
                     script,
-                    resolved_task=resolved_task,
+                    verified_snapshot=verified_snapshot,
                     tmp_base=tmp_base,
                     suite_job_dir=suite_job_dir,
                     env=env,
                     child_env=child_env,
-                    allowed_compose_vars=allowed_compose_vars,
-                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                    dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                     capture_log=capture_log,
+                    abort_event=abort_event,
                 )
                 for idx, script in indexed
             )
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [
+        ordered: list[test_case_result | None] = [None] * len(indexed)
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            future_to_idx: dict[Future[test_case_result], int] = {
                 pool.submit(
                     run_one_test_case,
                     idx,
                     script,
-                    resolved_task=resolved_task,
+                    verified_snapshot=verified_snapshot,
                     tmp_base=tmp_base,
                     suite_job_dir=suite_job_dir,
                     env=env,
                     child_env=child_env,
-                    allowed_compose_vars=allowed_compose_vars,
-                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-                    dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
                     capture_log=capture_log,
-                )
+                    abort_event=abort_event,
+                ): idx
                 for idx, script in indexed
-            ]
-            return tuple(future.result() for future in futures)
+            }
+            for future in as_completed(future_to_idx):
+                ordered[future_to_idx[future]] = future.result()
+        except BaseException:
+            abort_event.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+        return tuple(res for res in ordered if res is not None)
 
 
 def run_tests(
@@ -1415,6 +1813,8 @@ def run_tests(
     """Run `<pkg>/test/{pass,fail}/*.sh` scripts via `harbor run -a oracle`."""
     if jobs <= 0:
         raise ValueError(f"jobs must be >= 1, got {jobs}")
+    if jobs > max_test_jobs:
+        raise ValueError(f"jobs must be <= {max_test_jobs}, got {jobs}")
     _ = validate_backend_identifier(env)
 
     resolved_task, task_id, config_root, job_base = resolve_task_context(
@@ -1423,6 +1823,7 @@ def run_tests(
     cfg = load_config(config_root) if config_root is not None else ria_config()
     lookup_env = load_env_lookup(config_root)
     expanded_shared = expand_env(cfg.env, lookup_env)
+    validate_endpoint_env_values(expanded_shared)
     allowed_compose_vars = frozenset(expanded_shared.keys())
     child_env = merge_disjoint_env_maps(
         ("host_env", select_harbor_host_env(env, os.environ)),
@@ -1433,7 +1834,9 @@ def run_tests(
     scripts = collect_test_scripts(tests_dir)
     require_harbor_cli()
 
-    suite_job_dir = resolve_job_dir(job_base, task_id, tag="test", into=into)
+    suite_job_dir = ensure_private_job_dir(
+        resolve_job_dir(job_base, task_id, tag="test", into=into)
+    )
     cases = execute_test_cases(
         scripts,
         resolved_task=resolved_task,
