@@ -5925,3 +5925,83 @@ model = "openai/gpt-6.2-sol"
     )
     assert antigravity_binary_sha256[("x86_64", "glibc")] in pre_cmd
     assert "/home/agent/.local/bin/agy" in pre_cmd
+
+
+def test_codegen_excludes_custom_solve_and_blocks_ancestor_dotenv_copy(
+    tmp_path: Path,
+) -> None:
+    pkg = tmp_path / "custom_solve_pkg"
+    (pkg / "solutions").mkdir(parents=True)
+    _ = (pkg / "__init__.py").write_text("", encoding="utf-8")
+    _ = (pkg / "oracle.sh").write_text(
+        "#!/bin/sh\necho secret_oracle\n", encoding="utf-8"
+    )
+    _ = (pkg / "solutions" / "solve_nvfp4.sh").write_text(
+        "#!/bin/sh\necho nested_secret\n", encoding="utf-8"
+    )
+    _ = (pkg / "task.py").write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+    bf16 = ...
+
+
+class custom_solve_sdpa(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "solve"
+
+    @override
+    def build(self) -> harbor:
+        base = image.from_base({pinned_image!r})
+        box = container(image=base)
+        solve_path = (
+            Path(__file__).resolve().parent / "solutions" / "solve_nvfp4.sh"
+            if self.dtype is dtype.nvfp4
+            else Path(__file__).resolve().parent / "oracle.sh"
+        )
+        return harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            solve=solve_path,
+        )
+""",
+        encoding="utf-8",
+    )
+    built = build_tasks(str(pkg / "task.py"), into=tmp_path / "out_solve", lint=False)
+    by_id = {path.name: path for path in built.written}
+    assert (by_id["nvfp4"] / "solution" / "solve.sh").is_file()
+    assert not (
+        by_id["nvfp4"]
+        / "environment"
+        / "ria"
+        / "src"
+        / "custom_solve_pkg"
+        / "solutions"
+        / "solve_nvfp4.sh"
+    ).exists()
+    assert (by_id["bf16"] / "solution" / "solve.sh").is_file()
+    assert not (
+        by_id["bf16"] / "environment" / "ria" / "src" / "custom_solve_pkg" / "oracle.sh"
+    ).exists()
+
+    env_dir = tmp_path / ".env.d"
+    (env_dir / "sub").mkdir(parents=True)
+    secret_file = env_dir / "api_key.txt"
+    _ = secret_file.write_text("sk-secret-9999\n", encoding="utf-8")
+    sec_env_dir = tmp_path / "secrets.env"
+    sec_env_dir.mkdir()
+    sec_tok = sec_env_dir / "token.txt"
+    _ = sec_tok.write_text("tok-secret-8888\n", encoding="utf-8")
+
+    for bad_src in (secret_file, env_dir / "sub", sec_tok):
+        img = image.from_base(pinned_image).copy(bad_src, "/app/leaked")
+        with pytest.raises(ValueError, match="secret dotenv file refused"):
+            _ = stage_image_steps(img, tmp_path / "ctx")

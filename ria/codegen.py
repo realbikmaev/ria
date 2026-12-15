@@ -811,8 +811,15 @@ def is_ignored_task_source_dir(rel: PurePosixPath) -> bool:
 
 
 def copy_task_source(
-    source: task_source, *, ria_src_dir: Path, ria_src_fd: int | None = None
+    source: task_source,
+    *,
+    ria_src_dir: Path,
+    ria_src_fd: int | None = None,
+    excluded_solve_rel: PurePosixPath | None = None,
 ) -> None:
+    def is_excluded_solve(rel: PurePosixPath) -> bool:
+        return excluded_solve_rel is not None and rel == excluded_solve_rel
+
     owned_dst_fd = -1
     try:
         if ria_src_fd is None:
@@ -840,6 +847,9 @@ def copy_task_source(
                         limits=source_copy_limits,
                         context="task source",
                         skip_file=is_ignored_task_source_file,
+                        skip_rel_file=is_excluded_solve
+                        if excluded_solve_rel is not None
+                        else None,
                         skip_dir=is_ignored_task_source_dir,
                         preserve_exec=True,
                     )
@@ -1003,6 +1013,7 @@ def stage_ria_bundle(
     task_id: str,
     config_json: str,
     source: task_source,
+    excluded_solve_rel: PurePosixPath | None = None,
 ) -> None:
     ria_dir = context_dir / "ria"
     ria_fd = open_or_create_dir_checked(
@@ -1023,7 +1034,12 @@ def stage_ria_bundle(
             "src", label=str(ria_dir / "src"), context="ria bundle", dir_fd=ria_fd
         )
         try:
-            copy_task_source(source, ria_src_dir=ria_dir / "src", ria_src_fd=src_fd)
+            copy_task_source(
+                source,
+                ria_src_dir=ria_dir / "src",
+                ria_src_fd=src_fd,
+                excluded_solve_rel=excluded_solve_rel,
+            )
         finally:
             os.close(src_fd)
         write_regular_text_pinned(
@@ -1096,7 +1112,10 @@ def stage_image_steps(
                             raise ValueError(
                                 f"symlink refused in image.copy: {src_path}"
                             )
-                        if is_env_secret_filename(src_path.name):
+                        if any(
+                            is_env_secret_filename(part)
+                            for part in (*src_path.parts, *canonical_src.parts)
+                        ):
                             raise ValueError(
                                 f"secret dotenv file refused in image.copy: {src_path}"
                             )
@@ -1281,6 +1300,7 @@ def prepare_context_and_dockerfile(
     workdir: str,
     include_tests: bool,
     label: str = "base image",
+    excluded_solve_rel: PurePosixPath | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
 ) -> None:
@@ -1317,6 +1337,7 @@ def prepare_context_and_dockerfile(
                 task_id=task_id,
                 config_json=config_json,
                 source=source,
+                excluded_solve_rel=excluded_solve_rel,
             )
             tail = [
                 "USER root",
@@ -1368,6 +1389,7 @@ def prepare_context_and_dockerfile(
             task_id=task_id,
             config_json=config_json,
             source=source,
+            excluded_solve_rel=excluded_solve_rel,
         )
 
         lines = [
@@ -1938,6 +1960,30 @@ def copy_optional_solve_script(
             os.close(owned_task_fd)
 
 
+def resolve_excluded_solve_rel_path(
+    solve_path: Path | None, source: task_source
+) -> PurePosixPath | None:
+    if solve_path is None or not source.is_package:
+        return None
+    if (
+        ".." in solve_path.parts
+        or not solve_path.name
+        or solve_path.name in {".", ".."}
+    ):
+        return None
+    try:
+        parent_fd, canonical_parent = open_dir_no_symlinks(
+            solve_path.parent, context="solve script", allow_create=False
+        )
+    except FileNotFoundError:
+        return None
+    os.close(parent_fd)
+    canonical_solve = canonical_parent / solve_path.name
+    if not canonical_solve.is_relative_to(source.path):
+        return None
+    return PurePosixPath(canonical_solve.relative_to(source.path).as_posix())
+
+
 def check_build_output_overlap(source_path: Path, target_canonical: Path) -> None:
     if (
         target_canonical == Path("/")
@@ -1995,6 +2041,7 @@ def build_task(
                 )
 
         config_json = item.dump_config(seed=seed, overrides=overrides)
+        excluded_solve_rel = resolve_excluded_solve_rel_path(spec.solve, source)
         tmp_stage = Path(tempfile.mkdtemp(prefix=".ria-build-", dir=canonical_into))
         os.chmod(tmp_stage, private_dir_mode)
         stage_fd = open_dir_checked(
@@ -2041,6 +2088,7 @@ def build_task(
                     workdir=spec.agent.workdir,
                     include_tests=False,
                     label="agent base image",
+                    excluded_solve_rel=excluded_solve_rel,
                     dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                     dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
                 )
@@ -2099,6 +2147,7 @@ def build_task(
                         workdir=spec.verifier.workdir,
                         include_tests=True,
                         label="verifier base image",
+                        excluded_solve_rel=excluded_solve_rel,
                         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                         dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
                     )

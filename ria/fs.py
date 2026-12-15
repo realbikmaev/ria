@@ -628,6 +628,7 @@ def copy_dir_fd_to_fd_checked(
     context: str,
     rel_root: PurePosixPath | None = None,
     skip_file: Callable[[str], bool] | None = None,
+    skip_rel_file: Callable[[PurePosixPath], bool] | None = None,
     skip_dir: Callable[[PurePosixPath], bool] | None = None,
     preserve_exec: bool = False,
 ) -> None:
@@ -711,6 +712,8 @@ def copy_dir_fd_to_fd_checked(
                 case stat.S_IFREG:
                     if skip_file is not None and skip_file(name):
                         continue
+                    if skip_rel_file is not None and skip_rel_file(entry_rel):
+                        continue
                     files_seen += 1
                     if files_seen > limits.max_files:
                         raise ValueError(
@@ -746,6 +749,7 @@ def copy_dir_fd_checked(
     context: str,
     rel_root: PurePosixPath | None = None,
     skip_file: Callable[[str], bool] | None = None,
+    skip_rel_file: Callable[[PurePosixPath], bool] | None = None,
     skip_dir: Callable[[PurePosixPath], bool] | None = None,
     preserve_exec: bool = False,
 ) -> None:
@@ -764,6 +768,7 @@ def copy_dir_fd_checked(
             context=context,
             rel_root=rel_root,
             skip_file=skip_file,
+            skip_rel_file=skip_rel_file,
             skip_dir=skip_dir,
             preserve_exec=preserve_exec,
         )
@@ -779,6 +784,7 @@ def copy_tree_checked(
     context: str,
     label_root: Path | None = None,
     skip_file: Callable[[str], bool] | None = None,
+    skip_rel_file: Callable[[PurePosixPath], bool] | None = None,
     skip_dir: Callable[[PurePosixPath], bool] | None = None,
     preserve_exec: bool = False,
 ) -> None:
@@ -796,6 +802,7 @@ def copy_tree_checked(
             context=context,
             rel_root=rel_root,
             skip_file=skip_file,
+            skip_rel_file=skip_rel_file,
             skip_dir=skip_dir,
             preserve_exec=preserve_exec,
         )
