@@ -585,11 +585,11 @@ def render_venv_layers(box: container, context_dir: Path) -> list[str]:
         copy_venv_files(box.venv, context_dir / "venv")
         lines.append("COPY venv/pyproject.toml venv/uv.lock /opt/venv-src/")
         lines.append(
-            f"RUN {render_venv_sync_run('/opt/venv', project_dir='/opt/venv-src')}"
+            f"RUN {render_venv_sync_run('/opt/venv', project_dir='/opt/venv-src')} && rm -rf /ria/runtime /opt/venv-src"
         )
         lines.append('ENV PATH="/opt/venv/bin:${PATH}"')
     else:
-        lines.append(f"RUN {render_venv_sync_run('/opt/ria')}")
+        lines.append(f"RUN {render_venv_sync_run('/opt/ria')} && rm -rf /ria/runtime")
         lines.append('ENV PATH="/opt/ria/bin:${PATH}"')
     return lines
 

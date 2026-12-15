@@ -1,3 +1,4 @@
+import fcntl
 import grp
 import json
 import math
@@ -10,7 +11,8 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -25,6 +27,7 @@ from ria.fs import (
     private_dir_mode,
     private_file_mode,
     tree_limits,
+    validate_task_id,
     write_bit_mask,
 )
 from ria.harbor import (
@@ -614,6 +617,10 @@ def sanitize_diagnostic_text(text: str) -> str:
     return escaped
 
 
+def is_expected_root_uid(uid: int) -> bool:
+    return uid == 0
+
+
 def assert_private_root_owned(path: Path, *, expect_dir: bool, label: str) -> None:
     if path.is_symlink():
         raise RuntimeError(f"{label} cannot be a symlink: {path}")
@@ -628,11 +635,166 @@ def assert_private_root_owned(path: Path, *, expect_dir: bool, label: str) -> No
         raise RuntimeError(f"{label} must be a directory: {path}")
     if not expect_dir and not stat.S_ISREG(st.st_mode):
         raise RuntimeError(f"{label} must be a regular file: {path}")
-    if st.st_uid != 0:
+    if not is_expected_root_uid(st.st_uid):
         raise RuntimeError(f"{label} must be owned by root: {path}")
     if st.st_mode & group_other_mask:
         raise RuntimeError(
             f"{label} must not be group/world accessible (got {oct(stat.S_IMODE(st.st_mode))}): {path}"
+        )
+
+
+def agent_wipe_task_id(
+    run_phase: phase,
+    config_path: Path,
+    task_spec: str,
+    *,
+    marker_path: Path | None,
+) -> str | None:
+    if run_phase is not phase.agent or os.geteuid() != 0 or marker_path is not None:
+        return None
+    if config_path.parent != default_marker_dir or not config_path.name.endswith(
+        ".json"
+    ):
+        return None
+    raw_id = config_path.name.removesuffix(".json")
+    try:
+        safe_id = validate_task_id(raw_id)
+    except ValueError:
+        return None
+    if config_path != default_marker_dir / f"{safe_id}.json":
+        return None
+    raw_task_path, sep, _ = task_spec.rpartition(":")
+    spec_file = PurePosixPath(raw_task_path if sep else task_spec)
+    src_root = PurePosixPath(default_marker_dir.as_posix()) / "src"
+    if (
+        not spec_file.is_absolute()
+        or ".." in spec_file.parts
+        or spec_file == src_root
+        or not spec_file.is_relative_to(src_root)
+    ):
+        return None
+    return safe_id
+
+
+@contextmanager
+def open_locked_ria_dir_fd(ria_dir: Path) -> Generator[tuple[int, int]]:
+    assert_private_root_owned(ria_dir, expect_dir=True, label="ria runtime dir")
+    dir_fd = open_dir_checked(ria_dir, label=str(ria_dir), context="ria runtime dir")
+    locked = False
+    try:
+        dir_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dir_st.st_mode) or not is_expected_root_uid(dir_st.st_uid):
+            raise RuntimeError(f"ria runtime dir custody failed: {ria_dir}")
+        if dir_st.st_mode & group_other_mask:
+            raise RuntimeError(f"ria runtime dir permissions unsafe: {ria_dir}")
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        locked = True
+        yield dir_fd, dir_st.st_dev
+    finally:
+        try:
+            if locked:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(dir_fd)
+
+
+def remove_root_entry_at(
+    parent_fd: int,
+    name: str,
+    *,
+    expected_dev: int,
+    expect_dir: bool | None,
+    label: str,
+) -> None:
+    try:
+        st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if st.st_dev != expected_dev:
+        raise RuntimeError(f"mount crossing refused during /ria wipe: {label}")
+    if not is_expected_root_uid(st.st_uid):
+        raise RuntimeError(f"non-root entry refused during /ria wipe: {label}")
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"symlink refused during /ria wipe: {label}")
+    if stat.S_ISDIR(st.st_mode):
+        if expect_dir is False:
+            raise RuntimeError(f"expected regular file during /ria wipe: {label}")
+        sub_fd = open_dir_checked(
+            name, label=label, context="ria wipe", dir_fd=parent_fd
+        )
+        try:
+            sub_st = os.fstat(sub_fd)
+            if sub_st.st_dev != expected_dev or not is_expected_root_uid(sub_st.st_uid):
+                raise RuntimeError(f"custody mismatch inside /ria during wipe: {label}")
+            with os.scandir(sub_fd) as scanner:
+                child_names = sorted(entry.name for entry in scanner)
+            for child_name in child_names:
+                remove_root_entry_at(
+                    sub_fd,
+                    child_name,
+                    expected_dev=expected_dev,
+                    expect_dir=None,
+                    label=f"{label}/{child_name}",
+                )
+        finally:
+            os.close(sub_fd)
+        os.rmdir(name, dir_fd=parent_fd)
+        return
+    if stat.S_ISREG(st.st_mode):
+        if expect_dir is True:
+            raise RuntimeError(f"expected directory during /ria wipe: {label}")
+        os.unlink(name, dir_fd=parent_fd)
+        return
+    raise RuntimeError(f"special file refused during /ria wipe: {label}")
+
+
+def wipe_agent_bundle(
+    ria_dir_fd: int,
+    *,
+    expected_dev: int,
+    task_id: str,
+    marker_name: str,
+) -> None:
+    remove_root_entry_at(
+        ria_dir_fd,
+        "src",
+        expected_dev=expected_dev,
+        expect_dir=True,
+        label="/ria/src",
+    )
+    remove_root_entry_at(
+        ria_dir_fd,
+        f"{task_id}.json",
+        expected_dev=expected_dev,
+        expect_dir=False,
+        label=f"/ria/{task_id}.json",
+    )
+    remove_root_entry_at(
+        ria_dir_fd,
+        "runtime",
+        expected_dev=expected_dev,
+        expect_dir=True,
+        label="/ria/runtime",
+    )
+    try:
+        marker_st = os.stat(marker_name, dir_fd=ria_dir_fd, follow_symlinks=False)
+    except FileNotFoundError as err:
+        raise RuntimeError(
+            f"missing setup marker after agent setup wipe: /ria/{marker_name}"
+        ) from err
+    if (
+        stat.S_ISLNK(marker_st.st_mode)
+        or not stat.S_ISREG(marker_st.st_mode)
+        or marker_st.st_dev != expected_dev
+        or not is_expected_root_uid(marker_st.st_uid)
+        or (marker_st.st_mode & group_other_mask)
+    ):
+        raise RuntimeError(f"invalid setup marker custody: /ria/{marker_name}")
+    remaining = sorted(os.listdir(ria_dir_fd))
+    unexpected = [entry for entry in remaining if entry != marker_name]
+    if unexpected:
+        raise RuntimeError(
+            f"unexpected entries remaining in /ria after agent setup wipe: {', '.join(repr(e) for e in unexpected)}"
         )
 
 
@@ -671,20 +833,12 @@ def load_task_and_spec(task_spec: str, config_path: Path) -> tuple[task, harbor]
     return item, spec
 
 
-def run_setup(
+def execute_phase_setup(
     run_phase: phase,
     task_spec: str,
     config_path: Path,
-    *,
-    marker_path: Path | None = None,
-) -> bool:
-    """Run idempotent phase setup; returns True if executed, False if already done."""
-    marker = marker_path if marker_path is not None else default_marker_for(run_phase)
-    if marker.is_symlink():
-        raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
-    if marker.exists():
-        return False
-
+    marker: Path,
+) -> None:
     assert_ria_runtime_custody(config_path, task_spec)
     item, spec = load_task_and_spec(task_spec, config_path)
     assert spec.agent.user is not None
@@ -735,6 +889,51 @@ def run_setup(
                     os.chdir(prev_cwd)
 
     write_text_atomic(marker, "", mode=private_file_mode, prefix=".ria-tmp-")
+
+
+def run_setup(
+    run_phase: phase,
+    task_spec: str,
+    config_path: Path,
+    *,
+    marker_path: Path | None = None,
+) -> bool:
+    """Run idempotent phase setup; returns True if executed, False if already done."""
+    marker = marker_path if marker_path is not None else default_marker_for(run_phase)
+    wipe_id = agent_wipe_task_id(
+        run_phase, config_path, task_spec, marker_path=marker_path
+    )
+    if wipe_id is not None:
+        with open_locked_ria_dir_fd(default_marker_dir) as (ria_fd, ria_dev):
+            try:
+                marker_st = os.stat(marker.name, dir_fd=ria_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                marker_st = None
+            if marker_st is not None:
+                if stat.S_ISLNK(marker_st.st_mode):
+                    raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
+                wipe_agent_bundle(
+                    ria_fd,
+                    expected_dev=ria_dev,
+                    task_id=wipe_id,
+                    marker_name=marker.name,
+                )
+                return False
+            execute_phase_setup(run_phase, task_spec, config_path, marker)
+            wipe_agent_bundle(
+                ria_fd,
+                expected_dev=ria_dev,
+                task_id=wipe_id,
+                marker_name=marker.name,
+            )
+            return True
+
+    if marker.is_symlink():
+        raise RuntimeError(f"setup marker cannot be a symlink: {marker}")
+    if marker.exists():
+        return False
+
+    execute_phase_setup(run_phase, task_spec, config_path, marker)
     return True
 
 

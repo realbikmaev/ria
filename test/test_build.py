@@ -303,7 +303,10 @@ def test_build_single_image_emits_valid_harbor_and_lints_clean(tmp_path: Path) -
         "uv sync --project /ria/runtime --inexact --frozen --no-install-project --no-dev"
         in dockerfile
     )
-    assert "/opt/venv/bin/python /ria/runtime/install.py" in dockerfile
+    assert (
+        "/opt/venv/bin/python /ria/runtime/install.py && rm -rf /ria/runtime /opt/venv-src"
+        in dockerfile
+    )
     assert 'test "$(id -u agent)" -ne 0' in dockerfile
     assert not (task_dir / "environment" / "ria" / ".env").exists()
     assert (task_dir / "environment" / "ria" / "src" / "sdpa" / "helper.py").is_file()
@@ -477,6 +480,7 @@ exit 0
     )
     assert f"COPY --from={uv_image} /uv /usr/local/bin/uv" in agent_df
     assert "uv venv /opt/ria" in agent_df
+    assert "&& rm -rf /ria/runtime\n" in agent_df
 
     test_sh = built.written[0] / "tests" / "test.sh"
     test_sh_text = test_sh.read_text(encoding="utf-8")

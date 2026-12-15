@@ -675,3 +675,61 @@ class sdpa_sidecar_grade(task):
     assert "max_bytes" in reward_path.with_name("misbehavior.txt").read_text(
         encoding="utf-8"
     )
+
+
+def test_run_setup_wipes_live_agent_ria_bundle_and_recovers_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_ria = tmp_path / "ria"
+    fake_src = fake_ria / "src"
+    fake_runtime = fake_ria / "runtime"
+    fake_src.mkdir(parents=True)
+    fake_runtime.mkdir(parents=True)
+    _ = (fake_runtime / "install.py").write_text("pass\n", encoding="utf-8")
+
+    workdir = tmp_path / "agent_home"
+    task_py, cfg_src = write_runtime_sdpa(fake_src, workdir)
+    cfg_path = fake_ria / "nvfp4.json"
+    _ = shutil.move(str(cfg_src), str(cfg_path))
+    os.chmod(fake_ria, 0o700)
+    os.chmod(fake_src, 0o700)
+    os.chmod(fake_runtime, 0o700)
+    os.chmod(task_py, 0o600)
+    os.chmod(cfg_path, 0o600)
+
+    real_uid = os.lstat(fake_ria).st_uid
+
+    def match_real_uid(uid: int) -> bool:
+        return uid == real_uid
+
+    def noop_lchown(path: Path, uid: int, gid: int) -> None:
+        _ = (path, uid, gid)
+
+    monkeypatch.setattr(runtime_mod, "default_marker_dir", fake_ria)
+    monkeypatch.setattr(runtime_mod, "is_expected_root_uid", match_real_uid)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(pwd, "getpwnam", fake_agent_pw)
+    monkeypatch.setattr(os, "lchown", noop_lchown)
+
+    ran = run_setup(phase.agent, f"{task_py}:sdpa_rt", cfg_path)
+    assert ran is True
+    assert sorted(os.listdir(fake_ria)) == [".setup.agent"]
+    assert not (fake_ria / "src").exists()
+    assert not cfg_path.exists()
+    assert not (fake_ria / "runtime").exists()
+
+    (fake_ria / "src").mkdir(mode=0o700)
+    _ = (fake_ria / "src" / "leftover.py").write_text("x = 1\n", encoding="utf-8")
+    _ = cfg_path.write_text("{}\n", encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
+
+    ran_retry = run_setup(phase.agent, f"{task_py}:sdpa_rt", cfg_path)
+    assert ran_retry is False
+    assert sorted(os.listdir(fake_ria)) == [".setup.agent"]
+
+    rogue = fake_ria / "unexpected.txt"
+    _ = rogue.write_text("keep\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unexpected entries remaining in /ria"):
+        _ = run_setup(phase.agent, f"{task_py}:sdpa_rt", cfg_path)
+    assert rogue.is_file()
