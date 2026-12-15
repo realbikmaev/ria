@@ -6072,3 +6072,95 @@ BAZ=1 K7=sec_seven_7777
         "sec_seven_7777",
     ):
         assert expected in values
+
+
+def test_qa_redaction_service_named_build_json_escapes_compose_dollars_and_multistage(
+    tmp_path: Path,
+) -> None:
+    from ria.qa import redact_compose_ast_node, redact_config_overrides_dict
+
+    compose_doc: dict[str, object] = {
+        "services": {
+            "build": {
+                "image": pinned_image,
+                "environment": {"KEY": "s$$ecret_build_svc_9999"},
+                "command": [
+                    "srv",
+                    "--api-key",
+                    "cmd$$secret_8888",
+                    "--token=eq$$secret_7777",
+                    "Bearer br$$secret_6666",
+                ],
+            }
+        }
+    }
+    redacted_c: list[tuple[str, str]] = []
+    custom_dfs: list[tuple[Path, str, str, bool]] = []
+    assert redact_compose_ast_node(
+        compose_doc,
+        stage_dir=tmp_path,
+        rel_label="tests/docker-compose.yaml",
+        redacted=redacted_c,
+        custom_dockerfiles=custom_dfs,
+    )
+    vals_c = {val for _, val in redacted_c}
+    assert "s$ecret_build_svc_9999" in vals_c
+    assert "cmd$secret_8888" in vals_c
+    assert "eq$secret_7777" in vals_c
+    assert "br$secret_6666" in vals_c
+
+    overrides_map: dict[str, object] = {
+        "foo.command": {"env": {"HIDDEN_OVERRIDE": "override_secret_5555"}}
+    }
+    redacted_o: list[tuple[str, str]] = []
+    assert redact_config_overrides_dict(
+        overrides_map, rel_label="tests/ria/x.json", redacted=redacted_o
+    )
+    assert any(v == "override_secret_5555" for _, v in redacted_o)
+
+    modern_df = f"""FROM {pinned_image}
+ENV MULTILINE="line1\\ncaf\\u00e9-secret-9999" TABBED="prefix\\tdummy-tab-secret-9999"
+ARG PEM="a\\"b\\ncaf\\u00e9-arg-9999\\$tail"
+"""
+    redacted_df: list[tuple[str, str]] = []
+    _, df_changed = sanitize_dockerfile_text(
+        modern_df,
+        rel_label="tests/Dockerfile",
+        strip_dotenv_copy=True,
+        redact_env=True,
+        redacted=redacted_df,
+    )
+    assert df_changed is True
+    vals_df = {val for _, val in redacted_df}
+    assert "line1\ncafé-secret-9999" in vals_df
+    assert "prefix\tdummy-tab-secret-9999" in vals_df
+    assert 'a"b\ncafé-arg-9999$tail' in vals_df
+
+    multi_agent_df = f"""FROM {pinned_image} AS builder
+ARG HF_TOKEN="hf_stage1_secret_1111"
+ENV BUILD_KEY="stage1_env_secret_2222"
+FROM {pinned_image}
+ARG FINAL_ARG="final_arg_secret_3333"
+ONBUILD ENV ONB_KEY="onbuild_secret_4444"
+ENV PATH="/opt/ria/bin:${{PATH}}"
+ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"
+"""
+    redacted_multi: list[tuple[str, str]] = []
+    out_multi, multi_changed = sanitize_dockerfile_text(
+        multi_agent_df,
+        rel_label="environment/Dockerfile",
+        strip_dotenv_copy=True,
+        redact_env=False,
+        redacted=redacted_multi,
+    )
+    assert multi_changed is True
+    for leaked in (
+        "hf_stage1_secret_1111",
+        "stage1_env_secret_2222",
+        "final_arg_secret_3333",
+        "onbuild_secret_4444",
+    ):
+        assert leaked not in out_multi
+        assert any(v == leaked for _, v in redacted_multi)
+    assert 'ENV PATH="/opt/ria/bin:${PATH}"' in out_multi
+    assert 'ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"' in out_multi

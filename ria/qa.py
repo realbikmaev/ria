@@ -489,11 +489,27 @@ def is_dotenv_copy_line(line: str) -> bool:
     return False
 
 
+def record_redacted_secret(
+    redacted: list[tuple[str, str]],
+    label: str,
+    val: str,
+    *,
+    unescape_compose_dollars: bool = False,
+) -> None:
+    if len(val) >= min_secret_scan_len:
+        redacted.append((label, val))
+    if unescape_compose_dollars and "$$" in val:
+        unescaped = val.replace("$$", "$")
+        if unescaped != val and len(unescaped) >= min_secret_scan_len:
+            redacted.append((label, unescaped))
+
+
 def redact_command_secret_args(
     cmd: list[object],
     *,
     label: str,
     redacted: list[tuple[str, str]],
+    unescape_compose_dollars: bool = False,
 ) -> bool:
     changed = False
     idx = 0
@@ -510,8 +526,12 @@ def redact_command_secret_args(
                 and raw_val != redacted_placeholder
                 and not placeholder_env_re.fullmatch(raw_val.strip())
             ):
-                if len(raw_val) >= min_secret_scan_len:
-                    redacted.append((f"{label}.{flag}", raw_val))
+                record_redacted_secret(
+                    redacted,
+                    f"{label}.{flag}",
+                    raw_val,
+                    unescape_compose_dollars=unescape_compose_dollars,
+                )
                 cmd[idx] = f"{flag}={redacted_placeholder}"
                 changed = True
                 idx += 1
@@ -524,8 +544,12 @@ def redact_command_secret_args(
                 and nxt != redacted_placeholder
                 and not placeholder_env_re.fullmatch(nxt.strip())
             ):
-                if len(nxt) >= min_secret_scan_len:
-                    redacted.append((f"{label}.{item}", nxt))
+                record_redacted_secret(
+                    redacted,
+                    f"{label}.{item}",
+                    nxt,
+                    unescape_compose_dollars=unescape_compose_dollars,
+                )
                 cmd[idx + 1] = redacted_placeholder
                 changed = True
                 idx += 2
@@ -536,8 +560,12 @@ def redact_command_secret_args(
             if secret_tok != redacted_placeholder and not placeholder_env_re.fullmatch(
                 secret_tok.strip()
             ):
-                if len(secret_tok) >= min_secret_scan_len:
-                    redacted.append((f"{label}.bearer", secret_tok))
+                record_redacted_secret(
+                    redacted,
+                    f"{label}.bearer",
+                    secret_tok,
+                    unescape_compose_dollars=unescape_compose_dollars,
+                )
                 cmd[idx] = bearer_secret_re.sub(
                     lambda m: f"{m.group(1)}{redacted_placeholder}", item
                 )
@@ -805,8 +833,8 @@ def redact_config_overrides_dict(
                     overrides[key] = new_val
                     changed = True
             continue
-        if "command" in parts or "entrypoint" in parts:
-            if isinstance(value, list) and redact_command_secret_args(
+        if ("command" in parts or "entrypoint" in parts) and isinstance(value, list):
+            if redact_command_secret_args(
                 cast(list[object], value), label=child_path, redacted=redacted
             ):
                 changed = True
@@ -1092,8 +1120,79 @@ def unquote_scalar_literal(raw: str) -> str:
     return cleaned
 
 
-def tokenize_dockerfile_words(body: str, *, escape_char: str) -> list[str] | None:
-    tokens: list[str] = []
+def decode_double_quoted_escapes(inner: str) -> str:
+    simple_map = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "b": "\b",
+        "f": "\f",
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "$": "$",
+    }
+    out: list[str] = []
+    idx = 0
+    n = len(inner)
+    while idx < n:
+        ch = inner[idx]
+        if ch == "\\" and idx + 1 < n:
+            nxt = inner[idx + 1]
+            mapped = simple_map.get(nxt)
+            if mapped is not None:
+                out.append(mapped)
+                idx += 2
+                continue
+            if nxt == "u" and idx + 6 <= n:
+                hex4 = inner[idx + 2 : idx + 6]
+                if all(c in "0123456789abcdefABCDEF" for c in hex4):
+                    chunk_len = 6
+                    if (
+                        0xD800 <= int(hex4, 16) <= 0xDBFF
+                        and idx + 12 <= n
+                        and inner[idx + 6 : idx + 8] == "\\u"
+                        and all(
+                            c in "0123456789abcdefABCDEF"
+                            for c in inner[idx + 8 : idx + 12]
+                        )
+                    ):
+                        chunk_len = 12
+                    try:
+                        decoded = cast(
+                            object, json.loads('"' + inner[idx : idx + chunk_len] + '"')
+                        )
+                    except json.JSONDecodeError:
+                        decoded = None
+                    if isinstance(decoded, str):
+                        out.append(decoded)
+                        idx += chunk_len
+                        continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def decode_dockerfile_secret_variants(val: str, raw_rhs: str) -> list[str]:
+    variants = [val]
+    stripped = raw_rhs.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        decoded: str | None = None
+        try:
+            parsed = cast(object, json.loads(stripped))
+            if isinstance(parsed, str):
+                decoded = parsed
+        except json.JSONDecodeError:
+            decoded = decode_double_quoted_escapes(stripped[1:-1])
+        if decoded is not None and decoded not in variants:
+            variants.append(decoded)
+    return variants
+
+
+def tokenize_dockerfile_words(
+    body: str, *, escape_char: str
+) -> list[tuple[str, str]] | None:
+    tokens: list[tuple[str, str]] = []
     n = len(body)
     idx = 0
     while idx < n:
@@ -1101,6 +1200,7 @@ def tokenize_dockerfile_words(body: str, *, escape_char: str) -> list[str] | Non
             idx += 1
         if idx >= n:
             break
+        start = idx
         chars: list[str] = []
         in_single = False
         in_double = False
@@ -1150,7 +1250,7 @@ def tokenize_dockerfile_words(body: str, *, escape_char: str) -> list[str] | Non
             idx += 1
         if in_single or in_double:
             return None
-        tokens.append("".join(chars))
+        tokens.append(("".join(chars), body[start:idx]))
     return tokens
 
 
@@ -1221,7 +1321,7 @@ def redact_dockerfile_env_or_arg_line(
             return f"# {redacted_placeholder}", True
         changed = False
         rendered: list[str] = []
-        for tok in tokens:
+        for tok, raw_tok in tokens:
             if "=" not in tok:
                 if not env_key_re.fullmatch(tok):
                     record_unparseable_dockerfile_secrets(
@@ -1231,14 +1331,16 @@ def redact_dockerfile_env_or_arg_line(
                 rendered.append(tok)
                 continue
             key, val = tok.split("=", 1)
+            _, _, raw_rhs = raw_tok.partition("=")
             if not env_key_re.fullmatch(key):
                 record_unparseable_dockerfile_secrets(
                     body, label=f"{rel_label}.ARG", redacted=redacted
                 )
                 return f"# {redacted_placeholder}", True
             if val and not placeholder_env_re.fullmatch(val.strip()):
-                if len(val) >= min_secret_scan_len:
-                    redacted.append((f"{rel_label}.ARG.{key}", val))
+                for candidate in decode_dockerfile_secret_variants(val, raw_rhs):
+                    if len(candidate) >= min_secret_scan_len:
+                        redacted.append((f"{rel_label}.ARG.{key}", candidate))
                 rendered.append(f'{key}="{redacted_placeholder}"')
                 changed = True
             else:
@@ -1257,21 +1359,23 @@ def redact_dockerfile_env_or_arg_line(
             return f"# {redacted_placeholder}", True
         changed = False
         rendered = []
-        for tok in tokens:
+        for tok, raw_tok in tokens:
             if "=" not in tok:
                 record_unparseable_dockerfile_secrets(
                     body, label=f"{rel_label}.ENV", redacted=redacted
                 )
                 return f"# {redacted_placeholder}", True
             key, val = tok.split("=", 1)
+            _, _, raw_rhs = raw_tok.partition("=")
             if not env_key_re.fullmatch(key):
                 record_unparseable_dockerfile_secrets(
                     body, label=f"{rel_label}.ENV", redacted=redacted
                 )
                 return f"# {redacted_placeholder}", True
             if key != "PATH" and val and not placeholder_env_re.fullmatch(val.strip()):
-                if len(val) >= min_secret_scan_len:
-                    redacted.append((f"{rel_label}.ENV.{key}", val))
+                for candidate in decode_dockerfile_secret_variants(val, raw_rhs):
+                    if len(candidate) >= min_secret_scan_len:
+                        redacted.append((f"{rel_label}.ENV.{key}", candidate))
                 rendered.append(f'{key}="{redacted_placeholder}"')
                 changed = True
             else:
@@ -1297,6 +1401,19 @@ def redact_dockerfile_env_or_arg_line(
     return logical_line, False
 
 
+def dockerfile_instruction_head(logical_line: str) -> tuple[bool, str]:
+    stripped = logical_line.lstrip(buildkit_ws)
+    parts = stripped.split(None, 1)
+    if not parts:
+        return False, ""
+    op = parts[0].upper()
+    if op == "ONBUILD":
+        rest = parts[1].lstrip(buildkit_ws) if len(parts) > 1 else ""
+        sub = rest.split(None, 1)
+        return (True, sub[0].upper()) if sub else (True, "")
+    return False, op
+
+
 def sanitize_dockerfile_text(
     text: str,
     *,
@@ -1306,9 +1423,16 @@ def sanitize_dockerfile_text(
     redacted: list[tuple[str, str]],
 ) -> tuple[str, bool]:
     parsed = parse_dockerfile(text)
+    final_from_idx = -1
+    for idx, entry in enumerate(parsed.entries):
+        if entry.kind != "instruction":
+            continue
+        is_onbuild, op = dockerfile_instruction_head(entry.logical_line)
+        if not is_onbuild and op == "FROM":
+            final_from_idx = idx
     out_lines: list[str] = []
     changed = False
-    for entry in parsed.entries:
+    for idx, entry in enumerate(parsed.entries):
         if entry.kind == "passthrough":
             out_lines.extend(entry.raw_lines)
             continue
@@ -1322,7 +1446,12 @@ def sanitize_dockerfile_text(
                 )
             changed = True
             continue
-        if redact_env:
+        should_redact_entry = redact_env
+        if not should_redact_entry:
+            is_onbuild, op = dockerfile_instruction_head(entry.logical_line)
+            if op == "ARG" or (op == "ENV" and (idx < final_from_idx or is_onbuild)):
+                should_redact_entry = True
+        if should_redact_entry:
             rewritten, line_changed = redact_dockerfile_env_or_arg_line(
                 entry.logical_line,
                 escape_char=parsed.escape_char,
@@ -1374,8 +1503,12 @@ def redact_compose_environment_value(
                     case str():
                         if not env_v or placeholder_env_re.fullmatch(env_v.strip()):
                             continue
-                        if len(env_v) >= min_secret_scan_len:
-                            redacted.append((f"{rel_label}.{env_k}", env_v))
+                        record_redacted_secret(
+                            redacted,
+                            f"{rel_label}.{env_k}",
+                            env_v,
+                            unescape_compose_dollars=True,
+                        )
                         env_dict[env_k] = redacted_placeholder
                         changed = True
                     case int() | float():
@@ -1401,11 +1534,20 @@ def redact_compose_environment_value(
                         )
                 env_k, env_v = item.split("=", 1)
                 if env_v and not placeholder_env_re.fullmatch(env_v.strip()):
-                    if len(env_v) >= min_secret_scan_len:
-                        redacted.append((f"{rel_label}.{env_k.strip()}", env_v))
+                    record_redacted_secret(
+                        redacted,
+                        f"{rel_label}.{env_k.strip()}",
+                        env_v,
+                        unescape_compose_dollars=True,
+                    )
                     unquoted = unquote_scalar_literal(env_v)
-                    if unquoted != env_v and len(unquoted) >= min_secret_scan_len:
-                        redacted.append((f"{rel_label}.{env_k.strip()}", unquoted))
+                    if unquoted != env_v:
+                        record_redacted_secret(
+                            redacted,
+                            f"{rel_label}.{env_k.strip()}",
+                            unquoted,
+                            unescape_compose_dollars=True,
+                        )
                     env_list[idx] = f"{env_k}={redacted_placeholder}"
                     changed = True
         case None:
@@ -1475,7 +1617,7 @@ def redact_compose_build_value(
     return changed
 
 
-def redact_compose_ast_node(
+def redact_compose_service_node(
     node: object,
     *,
     stage_dir: Path,
@@ -1504,6 +1646,7 @@ def redact_compose_ast_node(
                         cast(list[object], value),
                         label=f"{rel_label}.{key}",
                         redacted=redacted,
+                        unescape_compose_dollars=True,
                     ):
                         changed = True
                     continue
@@ -1517,7 +1660,7 @@ def redact_compose_ast_node(
                     ):
                         changed = True
                     continue
-                if redact_compose_ast_node(
+                if redact_compose_service_node(
                     value,
                     stage_dir=stage_dir,
                     rel_label=rel_label,
@@ -1527,7 +1670,7 @@ def redact_compose_ast_node(
                     changed = True
         case list():
             for elem in cast(list[object], node):
-                if redact_compose_ast_node(
+                if redact_compose_service_node(
                     elem,
                     stage_dir=stage_dir,
                     rel_label=rel_label,
@@ -1537,6 +1680,52 @@ def redact_compose_ast_node(
                     changed = True
         case _:
             pass
+    return changed
+
+
+def redact_compose_ast_node(
+    node: object,
+    *,
+    stage_dir: Path,
+    rel_label: str,
+    redacted: list[tuple[str, str]],
+    custom_dockerfiles: list[tuple[Path, str, str, bool]],
+) -> bool:
+    if not isinstance(node, dict):
+        return redact_compose_service_node(
+            node,
+            stage_dir=stage_dir,
+            rel_label=rel_label,
+            redacted=redacted,
+            custom_dockerfiles=custom_dockerfiles,
+        )
+    changed = False
+    root_map = cast(dict[str, object], node)
+    for key, value in list(root_map.items()):
+        lower_key = str(key).lower()
+        if lower_key in {"env_file", "secrets", "configs"}:
+            raise ValueError(
+                f"{rel_label} uses forbidden Compose directive {key!r} during QA staging"
+            )
+        if lower_key == "services" and isinstance(value, dict):
+            for svc_def in cast(dict[object, object], value).values():
+                if redact_compose_service_node(
+                    svc_def,
+                    stage_dir=stage_dir,
+                    rel_label=rel_label,
+                    redacted=redacted,
+                    custom_dockerfiles=custom_dockerfiles,
+                ):
+                    changed = True
+            continue
+        if redact_compose_service_node(
+            value,
+            stage_dir=stage_dir,
+            rel_label=rel_label,
+            redacted=redacted,
+            custom_dockerfiles=custom_dockerfiles,
+        ):
+            changed = True
     return changed
 
 
