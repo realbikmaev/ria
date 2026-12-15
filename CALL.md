@@ -248,6 +248,30 @@
 
 ---
 
+## Call 8 — Closed-Allowlist Vanilla `mcp_servers` (`#43`)
+
+Proxy clone ruling (`clone-carbon-c8`, `p = 0.78`, owner-delegated 2026-12-15) under the generalized Call 5 closed-allowlist doctrine and Call 9 standing rule.
+
+**Problem.** Harbor `0.27.0` executes MCP servers inside the container (never dialing or spawning them on the host), and its only host-boundary leak (`${VAR}` / `$${VAR}` header interpolation) is already blocked. However, Harbor's `MCPServerConfig` (`harbor/models/task/config.py:635`) lacks `extra="forbid"`, `[verifier.environment]` inherits `mcp_servers` unused, and future Harbor releases could add host-side MCP fields, auto-allowlisting, or host-executed MCP clients (such as `terminus-2`).
+
+### Ruling
+- **Strict mode (`ria/validate.py`):** keep `[environment].mcp_servers` and `[verifier.environment].mcp_servers` forbidden outright, and keep `[environment].mcp_servers` in `collect_strict_task_violations` so `--dangerously-allow-vanilla-tasks` always emits a loud stderr warning banner.
+- **Hard-banned placements in both strict and vanilla (`validate_task_hard_invariants`):** unconditionally forbid non-empty `[verifier.environment].mcp_servers` and any `mcp_servers` key on root, `[agent]`, `[verifier]`, `[solution]`, or anywhere inside `[[steps]]`.
+- **Closed positive schema allowlist on top-level `[[environment.mcp_servers]]` in vanilla mode (`validate_vanilla_mcp_servers`):**
+  - Must be a list of tables (cap `<= 32`).
+  - Required `name` (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, unique, no control chars, zero `$`); optional `transport` in `{"stdio", "sse", "streamable-http", "http"}` (default `"sse"`). Reject every unknown key.
+  - `transport == "stdio"`: keys subset of `{"name", "transport", "command", "args"}`; required non-empty `command` string and optional `args: list[str]`, zero `$` and zero control chars throughout.
+  - `transport in {"sse", "streamable-http", "http"}`: keys subset of `{"name", "transport", "url", "headers"}`.
+    - `url`: stripped non-empty `http://` or `https://` URL with zero whitespace/control chars/`$`/`\`, no credentials, valid port `!= 12345`, and hostname either (a) passing `validate_allowed_host`, (b) container-local `{"127.0.0.1", "::1", "localhost"}`, or (c) a declared `environment/docker-compose.yaml` service name (`read_declared_env_compose_services`).
+    - `headers`: optional `dict[str, str]` with RFC 9110 token keys minus `$` (`^[!#%&'*+.^_`|~0-9A-Za-z-]+$`), values with no control chars, and every `$` belonging to embedded plain `${NAME}` (`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`) where `NAME` is unconditionally in `allowed_vars` (top-level `ria.toml` `[env]`, never blocked host env keys or preset-only secrets, even when unset in `child_env`).
+- **In-container agent gate (`validate_agent_preset_against_task` in `ria/run.py`):** when `[environment].mcp_servers` is non-empty, require `preset.agent in {"oracle", "nop", "claude-code", "codex", "antigravity-cli"}` (rejecting host-executed agents like `terminus-2` or `dspy-rlm`).
+
+### Evidence and overrule lever
+- **Evidence:** `harbor/models/task/config.py:463, 596, 635`; `harbor/agents/terminus_2/terminus_2.py:1804-1812`; `CALL.md` Calls 5 & 9; zero personal `task.toml` files use `mcp_servers`.
+- **Overrule lever:** Hard-ban non-empty `[environment].mcp_servers` in vanilla mode too if YAGNI outweighs keeping closed-schema compatibility for external Harbor benchmarks.
+
+---
+
 ## Call 9 — Unsafe Upstream Harbor Defaults and Behaviors
 
 **Standing owner ruling (2026-12-15).** When Harbor `0.27.0` defaults or behaviors are unsafe (for example, `modal.py:349-354` collapsing passwd-absent `int` `user` in `su` to `uid=0(root)`, post-agent egress reopen, or top-level artifact symlink dereference as `root`), `ria` cannot fix Harbor directly. `ria` must loudly reject the unsafe surface, narrow to the safe subset where possible (such as requiring a named non-root POSIX username for `agent.user`), and log the upstream bug below rather than silently accepting Harbor's behavior.
