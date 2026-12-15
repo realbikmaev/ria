@@ -38,7 +38,7 @@ Host CLI and workflows:
 Repo checks and tests:
 
 - `ria/slop.py`: AST, token, and `pyproject.toml` convention linter (`uv run python -m ria.slop`), wired into `just tidy`.
-- `CALL.md`: recorded architectural rulings for Calls 1–3 (`sidecars`, airgapped setup + 4 baked agent CLIs, fail-closed runner contract).
+- `CALL.md`: recorded architectural rulings for Calls 1–6 and Call 9 (`sidecars`, airgapped setup + 4 baked agent CLIs, fail-closed runner contract, `cwd`-anchored root discovery, closed Compose allowlist, live agent `/ria` bundle wipe, and unsafe upstream Harbor handling).
 - `test/`: unit tests (`test_*.py`, including `test_security_regressions.py`) plus live Docker and Harbor e2e tests (`test_docker_e2e.py`, marked `docker`) exercising baked offline agents, Compose sidecars, `test/pass/pass.sh`, and exploit probes in `test/fail/*.sh`.
 
 ## writing environments
@@ -50,6 +50,8 @@ Keep `def grade(self, out: Path) -> float` around 10 to 20 lines. Trivial grader
 ## conventions
 
 Minimalism and YAGNI: only add fields and knobs needed right now. Do not add speculative flags or plumbing.
+
+Upstream Harbor boundaries (Call 9): when Harbor `0.27.0` defaults or behaviors are unsafe (for example, `modal.py:349-354` collapsing passwd-absent `int` `user` in `su` to `uid=0(root)`, post-agent egress reopen, or top-level artifact symlink dereference as `root`), `ria` cannot fix Harbor directly; loudly reject the unsafe surface, narrow to the safe subset where possible (such as requiring a named non-root POSIX username for `agent.user`), and log the upstream bug in `CALL.md`.
 
 Code style:
 

@@ -248,6 +248,12 @@
 
 ---
 
+## Call 9 — Unsafe Upstream Harbor Defaults and Behaviors
+
+**Standing owner ruling (2026-12-15).** When Harbor `0.27.0` defaults or behaviors are unsafe (for example, `modal.py:349-354` collapsing passwd-absent `int` `user` in `su` to `uid=0(root)`, post-agent egress reopen, or top-level artifact symlink dereference as `root`), `ria` cannot fix Harbor directly. `ria` must loudly reject the unsafe surface, narrow to the safe subset where possible (such as requiring a named non-root POSIX username for `agent.user`), and log the upstream bug below rather than silently accepting Harbor's behavior.
+
+---
+
 ## Parked Tradeoffs and Upstream Harbor Bugs (NeurIPS)
 
 - **Daybreak `7654036a` Finding #7 (`<4` char dotenv secrets in QA leak scan):** ruled `INTENTIONAL_TRADEOFF` (`wontfix`, board `#96`/`#98`). `.env*` files are already stripped from build contexts and QA mirrors; scanning `<4` char values globally false-positives on `DEBUG=1`, `GPU=0`, and `TZ=UTC`.
