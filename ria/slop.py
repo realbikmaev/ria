@@ -424,7 +424,7 @@ def check_repo(root: Path) -> list[violation]:
         found.extend(check_pyproject(root / "pyproject.toml", dir_fd=root_fd))
 
         budget = repo_scan_budget()
-        for dirname in ("ria", "test"):
+        for dirname in ("ria", "test", "tools"):
             found.extend(scan_python_folder(root_fd, root, dirname, budget))
 
         return sorted(

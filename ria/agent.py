@@ -26,37 +26,6 @@ class agent_spec:
     runtime_apt: tuple[str, ...]
 
 
-agent_lock: dict[agent_name, agent_spec] = {
-    agent_name.claude_code: agent_spec(
-        name=agent_name.claude_code,
-        builder="claude_code",
-        version="2.1.332",
-        binary="claude",
-        runtime_apt=("procps",),
-    ),
-    agent_name.codex: agent_spec(
-        name=agent_name.codex,
-        builder="codex",
-        version="0.172.0",
-        binary="codex",
-        runtime_apt=("ripgrep",),
-    ),
-    agent_name.antigravity_cli: agent_spec(
-        name=agent_name.antigravity_cli,
-        builder="antigravity",
-        version="1.5.24",
-        binary="agy",
-        runtime_apt=("findutils",),
-    ),
-    agent_name.terminus_2: agent_spec(
-        name=agent_name.terminus_2,
-        builder="terminus_2",
-        version=None,
-        binary=None,
-        runtime_apt=("tmux",),
-    ),
-}
-
 claude_code_version = "2.1.332"
 claude_code_sha256: dict[tuple[str, str], tuple[str, str]] = {
     ("x86_64", "glibc"): (
@@ -99,7 +68,38 @@ antigravity_sha256: dict[tuple[str, str], tuple[str, str]] = {
     ),
     ("aarch64", "musl"): (
         "arm64_musl",
-        "8e7544c22c1d2f48dddc4ea8a29d5ee6372d034fd65fe98c7e22960e398cd40",
+        "8e7544c22c1d2f48dddc4ea8a29d5ee6372d034fd65fe598c7e22960e398cd40",
+    ),
+}
+
+agent_lock: dict[agent_name, agent_spec] = {
+    agent_name.claude_code: agent_spec(
+        name=agent_name.claude_code,
+        builder="claude_code",
+        version=claude_code_version,
+        binary="claude",
+        runtime_apt=("procps",),
+    ),
+    agent_name.codex: agent_spec(
+        name=agent_name.codex,
+        builder="codex",
+        version=codex_version,
+        binary="codex",
+        runtime_apt=("ripgrep",),
+    ),
+    agent_name.antigravity_cli: agent_spec(
+        name=agent_name.antigravity_cli,
+        builder="antigravity",
+        version=antigravity_version,
+        binary="agy",
+        runtime_apt=("findutils",),
+    ),
+    agent_name.terminus_2: agent_spec(
+        name=agent_name.terminus_2,
+        builder="terminus_2",
+        version=None,
+        binary=None,
+        runtime_apt=("tmux",),
     ),
 }
 

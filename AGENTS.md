@@ -73,6 +73,7 @@ Dependencies and tests:
 ## workflow
 
 - `just tidy`: runs `ruff format`, `ruff check --fix`, `ria.slop`, `ty check`, `basedpyright`, and unit `pytest`. Must pass 100% before every commit.
+- `just bump-agents`: fetches latest release versions and SHA-256 digests for `claude-code`, `codex`, and `antigravity-cli` into `ria/agent.py` (pass `--check` for dry-run).
 - `just e2e`: runs live Docker and Harbor integration tests (`uv run pytest -m docker -v`).
 - `just install`: editable-installs `ria` via `uv tool`.
 - Fix and land all real QA and security-scan findings directly in the codebase (with regression tests and `just tidy` green) without pausing to ask whether to fix them.
