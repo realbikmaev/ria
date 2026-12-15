@@ -1080,6 +1080,13 @@ def parse_dotenv_entries(
             if idx >= n or clean[idx] == "\n":
                 entries.append((key, ""))
                 break
+            if include_shell_splits and head_match.group(0)[-1] in {" ", "\t"}:
+                if dotenv_assign_head_re.match(clean, idx) is not None:
+                    entries.append((key, ""))
+                    continue
+                if dotenv_decl_prefix_re.match(clean, idx) is not None:
+                    entries.append((key, ""))
+                    break
             if has_decl_prefix or first_word_has_quote_or_escape(clean, idx):
                 value, idx = read_dotenv_shell_word(clean, idx)
                 entries.append((key, value))

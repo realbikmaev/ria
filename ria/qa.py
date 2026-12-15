@@ -19,12 +19,16 @@ from ria.compose import (
     compose_relative_parts,
     open_compose_relative_parent_fd,
     parse_compose_manifest,
+    read_compose_relative_text,
     try_extract_json_compose_body,
     validate_compose_local_path,
+    validate_compose_manifest,
 )
 from ria.container import (
     buildkit_ws,
     buildkit_ws_set,
+    dockerfile_unpinned_refs_text,
+    ensure_refs_pinned,
     env_key_re,
     is_dockerfile_name,
     parse_dockerfile,
@@ -50,25 +54,42 @@ from ria.fs import (
 )
 from ria.harbor import default_agent_workdir, validate_stage_workdir
 from ria.toml import dump_toml, dump_yaml
+from ria.validate import (
+    collect_strict_task_violations,
+    validate_task_hard_invariants,
+)
 
 max_task_tree_depth = 32
 max_task_tree_files = 10_000
 max_task_tree_dirs = 2_000
 max_task_tree_bytes = 256 * 1024 * 1024
 max_total_dotenv_bytes = 1024 * 1024
+max_total_config_json_bytes = 4 * 1024 * 1024
+max_config_json_depth = 32
 max_secret_automaton_nodes = 200_000
+max_secret_needle_bytes = max_secret_automaton_nodes * 4
 min_secret_scan_len = 4
 min_b64_shifted_len = 5
 compound_secret_len_threshold = 512
 min_qa_agent_timeout_sec = 1200.0
 qa_mirror_rel_dir = PurePosixPath("environment") / "task"
 placeholder_env_re = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
-shell_fallback_re = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=]([^}\n\r]+)\}")
+shell_fallback_prefix_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*:?[-=]")
 quoted_secret_substr_re = re.compile(r'"([^"\n\r]{4,})"|\'([^\'\n\r]{4,})\'')
-secret_cmd_flag_re = re.compile(
-    r"^--?[A-Za-z0-9_.-]*(?:key|token|secret|pass|pwd|auth|cred|bearer|cookie|sig)[A-Za-z0-9_.-]*$",
-    re.IGNORECASE,
+cmd_flag_shape_re = re.compile(r"^--?[A-Za-z0-9_.-]+$")
+secret_cmd_flag_keywords = (
+    "key",
+    "token",
+    "secret",
+    "pass",
+    "pwd",
+    "auth",
+    "cred",
+    "bearer",
+    "cookie",
+    "sig",
 )
+empty_allowed_vars: frozenset[str] = frozenset()
 bearer_secret_re = re.compile(r"(?i)\b(bearer\s+)(\S+)")
 percent_hex_re = re.compile(r"%[0-9A-F]{2}")
 dockerfile_env_or_arg_re = re.compile(
@@ -287,18 +308,75 @@ def scan_dir_fd_for_secrets(
     return None
 
 
+def is_secret_cmd_flag(token: str) -> bool:
+    if cmd_flag_shape_re.fullmatch(token) is None:
+        return False
+    lowered = token.lower()
+    return any(kw in lowered for kw in secret_cmd_flag_keywords)
+
+
+def check_json_nesting_depth(node: object, *, max_depth: int, label: str) -> None:
+    stack: list[tuple[object, int]] = [(node, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(f"{label} exceeds JSON nesting cap ({max_depth})")
+        match cur:
+            case dict():
+                for val in cast(dict[object, object], cur).values():
+                    if isinstance(val, (dict, list)):
+                        stack.append((cast(object, val), depth + 1))
+            case list():
+                for item in cast(list[object], cur):
+                    if isinstance(item, (dict, list)):
+                        stack.append((cast(object, item), depth + 1))
+            case _:
+                pass
+
+
 def collect_json_secret_leaves(node: object, add: Callable[[str], None]) -> None:
-    match node:
-        case dict():
-            for val in cast(dict[object, object], node).values():
-                collect_json_secret_leaves(val, add)
-        case list():
-            for elem in cast(list[object], node):
-                collect_json_secret_leaves(elem, add)
-        case str():
-            add(node)
-        case _:
-            pass
+    stack: list[tuple[object, int]] = [(node, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_config_json_depth:
+            continue
+        match cur:
+            case dict():
+                for val in cast(dict[object, object], cur).values():
+                    stack.append((val, depth + 1))
+            case list():
+                for elem in cast(list[object], cur):
+                    stack.append((elem, depth + 1))
+            case str():
+                add(cur)
+            case _:
+                pass
+
+
+def extract_shell_fallback_values(val: str) -> list[str]:
+    found: list[str] = []
+    if "${" not in val or "}" not in val:
+        return found
+    for line in val.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if "${" not in line or "}" not in line:
+            continue
+        pos = 0
+        close = -1
+        while True:
+            start = line.find("${", pos)
+            if start == -1:
+                break
+            if close < start + 2:
+                close = line.find("}", start + 2)
+                if close == -1:
+                    break
+            prefix_match = shell_fallback_prefix_re.match(line, start + 2, close)
+            if prefix_match is not None and prefix_match.end() < close:
+                found.append(line[prefix_match.end() : close].strip())
+                pos = close + 1
+            else:
+                pos = start + 2
+    return found
 
 
 def encode_secret_candidate(candidate: str) -> list[bytes]:
@@ -361,13 +439,12 @@ def expand_secret_needles(val: str) -> list[bytes]:
         inner = quoted_match.group(1) or quoted_match.group(2)
         if inner:
             add_sub(inner)
-    for fallback_match in shell_fallback_re.finditer(val):
-        fallback_val = fallback_match.group(1).strip()
+    for fallback_val in extract_shell_fallback_values(val):
         add_sub(fallback_val)
         add_sub(unquote_scalar_literal(fallback_val))
 
     patterns: list[bytes] = []
-    if len(val) > compound_secret_len_threshold and sub_candidates:
+    if len(val) > compound_secret_len_threshold:
         patterns.append(val.encode("utf-8"))
     elif len(val) >= min_secret_scan_len:
         patterns.extend(encode_secret_candidate(val))
@@ -387,14 +464,25 @@ def verify_no_setup_secrets_leaked(
 ) -> None:
     """Fail closed if any setup `.env` or redacted literal secret appears anywhere in the QA snapshot."""
     raw_entries = [*collect_dotenv_secret_entries(src), *extra_secrets]
+    seen_raw: set[str] = set()
     seen_values: set[bytes] = set()
     needles: list[tuple[str, bytes]] = []
+    total_needle_bytes = 0
     for key, val in raw_entries:
-        if len(val) < min_secret_scan_len:
+        if len(val) < min_secret_scan_len or val in seen_raw:
             continue
+        seen_raw.add(val)
         for encoded in expand_secret_needles(val):
             if len(encoded) >= min_secret_scan_len and encoded not in seen_values:
                 seen_values.add(encoded)
+                total_needle_bytes += len(encoded)
+                if (
+                    len(needles) >= max_secret_automaton_nodes
+                    or total_needle_bytes > max_secret_needle_bytes
+                ):
+                    raise ValueError(
+                        f"QA secret scan exceeds cap ({max_secret_automaton_nodes} needles / {max_secret_needle_bytes} bytes)"
+                    )
                 needles.append((key, encoded))
     if not needles:
         return
@@ -521,7 +609,7 @@ def redact_command_secret_args(
         if "=" in item:
             flag, raw_val = item.split("=", 1)
             if (
-                secret_cmd_flag_re.fullmatch(flag)
+                is_secret_cmd_flag(flag)
                 and raw_val
                 and raw_val != redacted_placeholder
                 and not placeholder_env_re.fullmatch(raw_val.strip())
@@ -536,7 +624,7 @@ def redact_command_secret_args(
                 changed = True
                 idx += 1
                 continue
-        if secret_cmd_flag_re.fullmatch(item) and idx + 1 < len(cmd):
+        if is_secret_cmd_flag(item) and idx + 1 < len(cmd):
             nxt = cmd[idx + 1]
             if (
                 isinstance(nxt, str)
@@ -853,6 +941,7 @@ def redact_config_overrides_dict(
 
 def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str]]:
     redacted: list[tuple[str, str]] = []
+    total_json_bytes = 0
     for stage_dir in discover_mirror_stage_dirs(snapshot_dir, verifier_only=False):
         stage_label = stage_dir.relative_to(snapshot_dir).as_posix()
         stage_fd = open_dir_checked(stage_dir, label=stage_label, context="QA mirror")
@@ -890,7 +979,20 @@ def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str
                         context="config json",
                         dir_fd=ria_fd,
                     )
-                    parsed = cast(object, json.loads(text))
+                    total_json_bytes += len(text.encode("utf-8"))
+                    if total_json_bytes > max_total_config_json_bytes:
+                        raise ValueError(
+                            f"QA config json scan exceeds cumulative byte cap ({max_total_config_json_bytes}): {rel_label}"
+                        )
+                    try:
+                        parsed = cast(object, json.loads(text))
+                    except RecursionError as err:
+                        raise ValueError(
+                            f"{rel_label} exceeds JSON nesting cap ({max_config_json_depth})"
+                        ) from err
+                    check_json_nesting_depth(
+                        parsed, max_depth=max_config_json_depth, label=rel_label
+                    )
                     if not isinstance(parsed, dict):
                         continue
                     parsed_map = cast(dict[str, object], parsed)
@@ -934,10 +1036,26 @@ def redact_mirror_config_json_secrets(snapshot_dir: Path) -> list[tuple[str, str
                         ):
                             file_changed = True
                     if file_changed:
+                        rendered = (
+                            json.dumps(parsed_map, indent=2, ensure_ascii=False) + "\n"
+                        )
+                        if len(rendered.encode("utf-8")) > max_metadata_file_bytes:
+                            rendered = (
+                                json.dumps(
+                                    parsed_map,
+                                    separators=(",", ":"),
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+                        if len(rendered.encode("utf-8")) > max_metadata_file_bytes:
+                            raise ValueError(
+                                f"sanitized config json exceeds byte cap ({max_metadata_file_bytes}): {rel_label}"
+                            )
                         write_regular_text_pinned(
                             ria_fd,
                             name,
-                            json.dumps(parsed_map, indent=2, ensure_ascii=False) + "\n",
+                            rendered,
                             overwrite=True,
                             label=rel_label,
                             context="QA mirror",
@@ -2025,16 +2143,22 @@ def write_qa_task_toml(
     qa_artifact = PurePosixPath(workdir, "qa").as_posix()
     qa_artifact_path = PurePosixPath(qa_artifact)
     raw_artifacts = qa_toml.get("artifacts")
-    artifacts = (
-        list(cast(list[object], raw_artifacts))
-        if isinstance(raw_artifacts, list)
-        else []
-    )
+    match raw_artifacts:
+        case None:
+            artifacts: list[object] = []
+        case list():
+            artifacts = list(cast(list[object], raw_artifacts))
+        case _:
+            raise ValueError("task.toml artifacts must be a list")
     use_mapping_entries = any(isinstance(entry, Mapping) for entry in artifacts)
     filtered: list[object] = []
     has_qa_root = False
     for entry in artifacts:
         src_path = main_artifact_source(entry)
+        if src_path is not None and ".." in src_path.parts:
+            raise ValueError(
+                f"task.toml artifact path cannot contain '..': {src_path.as_posix()!r}"
+            )
         if src_path is not None and src_path.is_relative_to(qa_artifact_path):
             if src_path == qa_artifact_path:
                 has_qa_root = True
@@ -2067,7 +2191,107 @@ def write_qa_instruction(
     _ = (resolved_dst / "instruction.md").write_text(qa_instruction, encoding="utf-8")
 
 
-def stage_qa_task(task_dir: Path, dst: Path) -> Path:
+def discover_qa_stage_dirs(task_dir: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    for subdir_name in ("environment", "tests"):
+        sub_dir = task_dir / subdir_name
+        try:
+            sub_st = os.lstat(sub_dir)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(sub_st.st_mode) or not stat.S_ISDIR(sub_st.st_mode):
+            raise ValueError(
+                f"task {subdir_name}/ must be a regular directory: {sub_dir}"
+            )
+        found.append((subdir_name, sub_dir))
+    return found
+
+
+def validate_qa_staged_source(
+    tmp_stage: Path,
+    prod_toml: Mapping[str, object],
+    *,
+    allowed_vars: frozenset[str],
+    dangerously_allow_unpinned_containers: bool,
+) -> None:
+    stage_dirs = discover_qa_stage_dirs(tmp_stage)
+    validate_task_hard_invariants(
+        prod_toml,
+        stage_dirs=stage_dirs,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+    )
+    violations = collect_strict_task_violations(tmp_stage, prod_toml)
+    if violations:
+        details = "\n".join(f"  - {item}" for item in violations)
+        raise ValueError(f"QA staging requires a strict ria task bundle:\n{details}")
+
+    for subdir_label, sub_dir in stage_dirs:
+        dir_fd = open_dir_checked(
+            sub_dir, label=subdir_label, context=f"task {subdir_label}"
+        )
+        try:
+            for name in sorted(os.listdir(dir_fd)):
+                if is_env_secret_filename(name):
+                    raise ValueError(
+                        f"unexpected dotenv file in {subdir_label}/{name}; remove task-level Compose .env files"
+                    )
+            for filename in compose_filenames:
+                try:
+                    _ = os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                rel_label = f"{subdir_label}/{filename}"
+                compose_text = read_regular_text(
+                    filename,
+                    label=rel_label,
+                    context=rel_label,
+                    dir_fd=dir_fd,
+                )
+                canonical_doc, custom_dfs = validate_compose_manifest(
+                    compose_text,
+                    filename=rel_label,
+                    allowed_vars=allowed_vars,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    dangerously_allow_vanilla_tasks=False,
+                )
+                for ctx_rel, df_rel in custom_dfs:
+                    df_text = read_compose_relative_text(
+                        dir_fd,
+                        subdir_label=subdir_label,
+                        context_rel=ctx_rel,
+                        dockerfile_rel=df_rel,
+                    )
+                    rel_path = PurePosixPath(ctx_rel) / PurePosixPath(df_rel)
+                    ensure_refs_pinned(
+                        dockerfile_unpinned_refs_text(df_text),
+                        label=f"{subdir_label}/{rel_path.as_posix()}",
+                        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                    )
+                rendered_compose = (
+                    json.dumps(
+                        canonical_doc, indent=2, allow_nan=False, ensure_ascii=False
+                    )
+                    + "\n"
+                )
+                write_regular_text_pinned(
+                    dir_fd,
+                    filename,
+                    rendered_compose,
+                    overwrite=True,
+                    label=rel_label,
+                    context="canonical Compose",
+                )
+        finally:
+            os.close(dir_fd)
+
+
+def stage_qa_task(
+    task_dir: Path,
+    dst: Path,
+    *,
+    allowed_vars: frozenset[str] = empty_allowed_vars,
+    dangerously_allow_unpinned_containers: bool = False,
+) -> Path:
     """Clone a built Harbor task into `dst` configured for white-box QA auditing."""
     if ".." in task_dir.parts:
         raise ValueError(f"QA task source cannot contain '..': {task_dir}")
@@ -2109,6 +2333,12 @@ def stage_qa_task(task_dir: Path, dst: Path) -> Path:
                 )
 
                 prod_toml = load_task_toml(tmp_stage)
+                validate_qa_staged_source(
+                    tmp_stage,
+                    prod_toml,
+                    allowed_vars=allowed_vars,
+                    dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+                )
                 task_id = task_id_from_toml(prod_toml, fallback=src_canonical.name)
                 workdir = read_workdir(prod_toml)
                 qa_notes = load_qa_notes(tmp_stage)
@@ -2153,10 +2383,22 @@ def stage_qa_task(task_dir: Path, dst: Path) -> Path:
         os.close(src_fd)
 
 
-def stage_qa_task_in_tempdir(task_dir: Path, task_id: str, tmp_root: str) -> Path:
+def stage_qa_task_in_tempdir(
+    task_dir: Path,
+    task_id: str,
+    tmp_root: str,
+    *,
+    allowed_vars: frozenset[str] = empty_allowed_vars,
+    dangerously_allow_unpinned_containers: bool = False,
+) -> Path:
     root_path = Path(tmp_root)
     safe_id = validate_task_id(task_id)
     dst = root_path / safe_id
     if dst.parent != root_path:
         raise ValueError(f"QA staging path escaped temporary directory: {dst}")
-    return stage_qa_task(task_dir, dst)
+    return stage_qa_task(
+        task_dir,
+        dst,
+        allowed_vars=allowed_vars,
+        dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+    )

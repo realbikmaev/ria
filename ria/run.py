@@ -1274,7 +1274,7 @@ def validate_agy_oauth_token_file(candidate: Path) -> Path:
                 context="agy oauth token",
                 dir_fd=parent_fd,
             ) as (reader, file_st):
-                if not is_trusted_config_file_stat(file_st):
+                if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
                     raise ValueError(
                         f"untrusted agy consumer OAuth token file refused: {token_label}"
                     )
@@ -1547,7 +1547,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
         return None, f"invalid trial outcome: {err}"
 
     try:
-        if not is_trusted_config_dir_stat(os.fstat(job_fd)):
+        if not is_trusted_config_dir_stat(os.fstat(job_fd), fd=job_fd):
             return None, "invalid trial outcome: untrusted job directory"
         candidates: list[tuple[str, str]] = []
         with os.scandir(job_fd) as run_scanner:
@@ -1568,7 +1568,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                 run_name, label=run_name, context="trial outcome", dir_fd=job_fd
             )
             try:
-                if not is_trusted_config_dir_stat(os.fstat(run_fd)):
+                if not is_trusted_config_dir_stat(os.fstat(run_fd), fd=run_fd):
                     return (
                         None,
                         f"invalid trial outcome: untrusted run directory: {run_name}",
@@ -1596,7 +1596,9 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                         dir_fd=run_fd,
                     )
                     try:
-                        if not is_trusted_config_dir_stat(os.fstat(trial_fd)):
+                        if not is_trusted_config_dir_stat(
+                            os.fstat(trial_fd), fd=trial_fd
+                        ):
                             return (
                                 None,
                                 f"invalid trial outcome: untrusted trial directory: {run_name}/{trial_name}",
@@ -1657,7 +1659,7 @@ def read_trial_outcome(job_dir: Path) -> tuple[dict[str, object] | None, object]
                     dir_fd=trial_fd,
                 )
                 try:
-                    if not is_trusted_config_dir_stat(os.fstat(ver_fd)):
+                    if not is_trusted_config_dir_stat(os.fstat(ver_fd), fd=ver_fd):
                         return (
                             None,
                             f"invalid trial outcome: untrusted verifier dir in {run_name}/{trial_name}",
@@ -1776,10 +1778,18 @@ def stage_task_for_run(
     task_id: str,
     *,
     qa: bool,
+    allowed_vars: frozenset[str] | None = None,
+    dangerously_allow_unpinned_containers: bool = False,
 ) -> Path:
     if qa:
         tmp_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ria-qa-"))
-        return stage_qa_task_in_tempdir(resolved_task, task_id, tmp_root)
+        return stage_qa_task_in_tempdir(
+            resolved_task,
+            task_id,
+            tmp_root,
+            allowed_vars=allowed_vars if allowed_vars is not None else frozenset(),
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
     tmp_root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ria-run-"))
     os.chmod(tmp_root, private_dir_mode)
     staged = Path(tmp_root) / task_id
@@ -2105,7 +2115,14 @@ def run_task(
         job_dir = ensure_private_job_dir(job_dir)
 
     with ExitStack() as stack:
-        target = stage_task_for_run(stack, resolved_task, task_id, qa=qa)
+        target = stage_task_for_run(
+            stack,
+            resolved_task,
+            task_id,
+            qa=qa,
+            allowed_vars=frozenset(cfg.env.keys()),
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+        )
         harbor_cwd = None if dry_run else enter_isolated_harbor_cwd(stack)
         task_toml = load_task_toml(target)
         referenced_shared = collect_task_referenced_env_vars(target, task_toml)
@@ -2184,8 +2201,15 @@ def discover_tests_dir(root: Path) -> Path:
             if stat.S_ISLNK(sub_st.st_mode):
                 raise ValueError(f"symlink refused in test directory: {sub_dir}")
             if stat.S_ISDIR(sub_st.st_mode):
-                if not is_trusted_config_dir_stat(sub_st):
-                    raise ValueError(f"untrusted test directory: {sub_dir}")
+                try:
+                    sub_fd = os.open(sub_dir, safe_dir_open_flags)
+                except OSError as err:
+                    raise ValueError(f"untrusted test directory: {sub_dir}") from err
+                try:
+                    if not is_trusted_config_dir_stat(os.fstat(sub_fd), fd=sub_fd):
+                        raise ValueError(f"untrusted test directory: {sub_dir}")
+                finally:
+                    os.close(sub_fd)
                 has_valid_subdir = True
         if has_valid_subdir:
             candidates.append(test_dir)
@@ -2229,7 +2253,7 @@ def collect_test_scripts(
             except FileNotFoundError:
                 continue
             try:
-                if not is_trusted_config_dir_stat(os.fstat(sub_fd)):
+                if not is_trusted_config_dir_stat(os.fstat(sub_fd), fd=sub_fd):
                     raise ValueError(
                         f"untrusted test directory: {canonical_tests / kind}"
                     )
@@ -2262,7 +2286,7 @@ def collect_test_scripts(
                         context=f"test script {name}",
                         dir_fd=sub_fd,
                     ) as (reader, file_st):
-                        if not is_trusted_config_file_stat(file_st):
+                        if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
                             raise ValueError(f"untrusted test script: {script_label}")
                         content = read_bounded_text(
                             reader,

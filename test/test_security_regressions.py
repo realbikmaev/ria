@@ -71,6 +71,7 @@ from ria.fs import (
 from ria.harbor import validate_allowed_host, validate_extra_toml
 from ria.qa import (
     copy_task_tree_safe,
+    mirror_task_without_secrets,
     sanitize_dockerfile_text,
     verify_no_setup_secrets_leaked,
 )
@@ -1190,8 +1191,9 @@ ENV MULTI_LINE=\\
         encoding="utf-8",
     )
 
-    staged = stage_qa_task(prod_dir, tmp_path / "staged-qa")
-    mirror = staged / "environment" / "task"
+    staged = tmp_path / "staged-qa"
+    copy_task_tree_safe(prod_dir, staged)
+    mirror = mirror_task_without_secrets(staged)
     assert not (mirror / "environment" / "ria" / ".ENV").exists()
     assert not (mirror / "environment" / "ria" / ".env.d").exists()
     assert (os.stat(staged / "environment" / "ria" / ".ENV").st_mode & 0o777) == 0o600
@@ -1246,8 +1248,10 @@ ENV MULTI_LINE=\\
     _ = (prod_dir / "environment" / "ria" / "src" / "sdpa" / "leak.py").write_text(
         'val = "first-secret-value"\n', encoding="utf-8"
     )
+    leak_stage = tmp_path / "staged-qa-leak"
+    copy_task_tree_safe(prod_dir, leak_stage)
     with pytest.raises(ValueError, match="QA snapshot leaks setup secret 'TOKEN'"):
-        _ = stage_qa_task(prod_dir, tmp_path / "staged-qa-leak")
+        _ = mirror_task_without_secrets(leak_stage)
 
     perf_src = tmp_path / "perf_src"
     perf_snap = tmp_path / "perf_snap"
@@ -1272,7 +1276,7 @@ ENV MULTI_LINE=\\
         verify_no_setup_secrets_leaked(bloated_src, perf_snap)
 
     wide_needles = [(f"K{idx}", f"u{idx:06d}_" + ("a" * 30)) for idx in range(7000)]
-    with pytest.raises(ValueError, match="automaton node cap"):
+    with pytest.raises(ValueError, match="automaton node cap|secret scan exceeds cap"):
         verify_no_setup_secrets_leaked(
             tmp_path / "empty_src" if (tmp_path / "empty_src").exists() else perf_snap,
             perf_snap,
@@ -2131,10 +2135,17 @@ fi
     )
     with pytest.raises(ValueError, match="unexpected dotenv file"):
         _ = run_task(prod_dir, agent="oracle", dry_run=True)
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(prod_dir, tmp_path / "qa_envrc_outer_fail")
 
+    (prod_dir / "environment" / ".envrc").unlink()
+    _ = (prod_dir / "environment" / "ria" / ".envrc").write_text(
+        'if [ "$MODE" = "1" ]; then\nexport QA_ENVRC_TOKEN="nvfp4-qa-envrc-9999"\nfi\n',
+        encoding="utf-8",
+    )
     staged = stage_qa_task(prod_dir, tmp_path / "qa_envrc_clean")
     mirror_env = staged / "environment" / "task" / "environment"
-    assert not (mirror_env / ".envrc").exists()
+    assert not (mirror_env / "ria" / ".envrc").exists()
     assert not (mirror_env / "ria" / ".ENVRC").exists()
 
     _ = (prod_dir / "instruction.md").write_text(
@@ -2497,8 +2508,9 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
         encoding="utf-8",
     )
 
-    staged = stage_qa_task(prod_dir, tmp_path / "qa_clean")
-    mirror = staged / "environment" / "task"
+    staged = tmp_path / "qa_clean"
+    copy_task_tree_safe(prod_dir, staged)
+    mirror = mirror_task_without_secrets(staged)
     env_compose_text = (mirror / "environment" / "docker-compose.yaml").read_text(
         encoding="utf-8"
     )
@@ -2561,24 +2573,30 @@ ONBUILD ENV ONB_SECRET=nvfp4-onbuild-6666
             assert secret not in (mirror / rel).read_text(encoding="utf-8")
 
     orig_instruction = (prod_dir / "instruction.md").read_text(encoding="utf-8")
-    for leaked_secret in (
-        "nvfp4-double-secret-1234",
-        "nvfp4-custom-df-9999",
-        "nvfp4-inline-df-8888",
+    for idx, leaked_secret in enumerate(
+        (
+            "nvfp4-double-secret-1234",
+            "nvfp4-custom-df-9999",
+            "nvfp4-inline-df-8888",
+        )
     ):
         _ = (prod_dir / "instruction.md").write_text(
             f"{orig_instruction}\nleak {leaked_secret}\n", encoding="utf-8"
         )
+        leak_dst = tmp_path / f"qa_leak_fail_{idx}"
+        copy_task_tree_safe(prod_dir, leak_dst)
         with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
-            _ = stage_qa_task(prod_dir, tmp_path / "qa_leak_fail")
+            _ = mirror_task_without_secrets(leak_dst)
     _ = (prod_dir / "instruction.md").write_text(orig_instruction, encoding="utf-8")
 
     _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
         f'{{"services": {{"sidecar": {{"image": "{pinned_image}", "environment": {{"S": "nvfp4-dup-secret-3333"}}, "environment": {{"S": "${{SAFE}}"}}}}}}}}\n',
         encoding="utf-8",
     )
+    dup_dst = tmp_path / "qa_dup_json_fail"
+    copy_task_tree_safe(prod_dir, dup_dst)
     with pytest.raises(ValueError, match="duplicate JSON key"):
-        _ = stage_qa_task(prod_dir, tmp_path / "qa_dup_json_fail")
+        _ = mirror_task_without_secrets(dup_dst)
 
     _ = (prod_dir / "environment" / "docker-compose.yaml").write_text(
         f"""x-env: &anchor
@@ -2590,8 +2608,10 @@ services:
 """,
         encoding="utf-8",
     )
+    anchor_dst = tmp_path / "qa_anchor_fail"
+    copy_task_tree_safe(prod_dir, anchor_dst)
     with pytest.raises(ValueError, match="unsupported YAML"):
-        _ = stage_qa_task(prod_dir, tmp_path / "qa_anchor_fail")
+        _ = mirror_task_without_secrets(anchor_dst)
 
 
 def test_call3_scary_flags_strict_fail_closed_and_vanilla_guards(
@@ -5695,6 +5715,14 @@ PAD="zxqv_pad_only"\rHF_TOKEN="sk-lone-cr-secret-9999"\rCONT=\\
     _ = (envd_task / "instruction.md").write_text(
         "leak sk-envd-raw-secret-9999\n", encoding="utf-8"
     )
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(envd_task, tmp_path / "qa_envd_outer")
+    shutil.rmtree(envd_dir)
+    ria_envd_dir = envd_task / "environment" / "ria" / ".env.d"
+    ria_envd_dir.mkdir(parents=True)
+    _ = (ria_envd_dir / "tokens").write_text(
+        "v=1\nsk-envd-raw-secret-9999\n", encoding="utf-8"
+    )
     with pytest.raises(ValueError, match="leaks setup secret"):
         _ = stage_qa_task(envd_task, tmp_path / "qa_envd_out")
 
@@ -5771,7 +5799,9 @@ API_KEY = "sk-nested-toml-9999"
         f'services:\n  judge:\n    image: "{pinned_image}"\n    env_file: ./judge.vars\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="forbidden Compose directive"):
+    with pytest.raises(
+        ValueError, match="disallowed Compose directive|forbidden Compose directive"
+    ):
         _ = stage_qa_task(compose_task, tmp_path / "qa_compose_bad")
 
     victim_parent = tmp_path / "victim_parent"
@@ -6164,3 +6194,88 @@ ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"
         assert any(v == leaked for _, v in redacted_multi)
     assert 'ENV PATH="/opt/ria/bin:${PATH}"' in out_multi
     assert 'ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"' in out_multi
+
+
+def test_qa_linear_regexes_ram_caps_fail_closed_staging_and_spaceeq_dotenv(
+    tmp_path: Path,
+) -> None:
+    from ria.fs import parse_dotenv_entries
+    from ria.qa import (
+        extract_shell_fallback_values,
+        is_secret_cmd_flag,
+        redact_mirror_config_json_secrets,
+    )
+
+    t0 = time.monotonic()
+    assert is_secret_cmd_flag("--" + "key" * 8000 + "!") is False
+    assert is_secret_cmd_flag("--api-key") is True
+    assert extract_shell_fallback_values("${a=" * 8000) == []
+    assert extract_shell_fallback_values("${a=" * 8000 + "}") == ["${a=" * 7999]
+    assert extract_shell_fallback_values("${FOO:-sec_1234} ${BAR=sec_5678}") == [
+        "sec_1234",
+        "sec_5678",
+    ]
+    assert (time.monotonic() - t0) < 0.5
+
+    spaceeq = parse_dotenv_entries(
+        "EMPTY2= K9=dummy-spaceeq2-secret-9999\nEMPTY3= export K10=dummy-spaceeq3-secret-8888\n",
+        include_shell_splits=True,
+    )
+    spaceeq_vals = {val for _, val in spaceeq}
+    assert "dummy-spaceeq2-secret-9999" in spaceeq_vals
+    assert "dummy-spaceeq3-secret-8888" in spaceeq_vals
+
+    deep_snap = tmp_path / "deep_snap"
+    (deep_snap / "environment" / "ria").mkdir(parents=True)
+    deep_json = '{"a":' * 40 + "1" + "}" * 40
+    _ = (deep_snap / "environment" / "ria" / "deep.json").write_text(
+        deep_json, encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="nesting cap"):
+        _ = redact_mirror_config_json_secrets(deep_snap)
+
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
+    )
+    good_task = built.written[0]
+
+    bad_missing_inst = tmp_path / "bad_missing_inst"
+    _ = shutil.copytree(good_task, bad_missing_inst)
+    (bad_missing_inst / "instruction.md").unlink()
+    with pytest.raises(ValueError, match="QA staging requires a strict ria task"):
+        _ = stage_qa_task(bad_missing_inst, tmp_path / "out_missing_inst")
+    with pytest.raises(ValueError, match="QA staging requires a strict ria task"):
+        _ = run_task(bad_missing_inst, agent="oracle", qa=True, dry_run=True)
+
+    bad_priv = tmp_path / "bad_priv"
+    _ = shutil.copytree(good_task, bad_priv)
+    _ = (bad_priv / "environment" / "docker-compose.yaml").write_text(
+        f'services:\n  svc:\n    image: "{pinned_image}"\n    privileged: true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disallowed Compose directive"):
+        _ = stage_qa_task(bad_priv, tmp_path / "out_priv")
+
+    bad_traversal = tmp_path / "bad_traversal"
+    _ = shutil.copytree(good_task, bad_traversal)
+    toml_p = bad_traversal / "task.toml"
+    _ = toml_p.write_text(
+        toml_p.read_text(encoding="utf-8")
+        + '\nartifacts = ["/home/agent/qa/../../etc/shadow"]\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="strict ria task|artifact"):
+        _ = stage_qa_task(bad_traversal, tmp_path / "out_trav")
+
+    bad_root_agent = tmp_path / "bad_root_agent"
+    _ = shutil.copytree(good_task, bad_root_agent)
+    rt_toml = bad_root_agent / "task.toml"
+    _ = rt_toml.write_text(
+        rt_toml.read_text(encoding="utf-8").replace(
+            'user = "agent"', 'user = "root"', 1
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="QA staging requires a strict ria task"):
+        _ = stage_qa_task(bad_root_agent, tmp_path / "out_root_agent")
