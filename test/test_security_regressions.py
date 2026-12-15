@@ -3766,175 +3766,52 @@ env = { GEMINI_API_KEY = "dummy-key" }
     assert isinstance(exc_sym, str) and "symlink refused" in exc_sym
 
 
-def test_vanilla_mcp_servers_closed_allowlist_and_agent_gate(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_mcp_servers_banned_in_strict_and_vanilla(tmp_path: Path) -> None:
     project = init_project("sdpa", into=tmp_path)
-    _ = (project / "ria.toml").write_text(
-        """[env]
-MCP_TOKEN = "dummy-mcp-token-1234"
-
-[agent.codex_p]
-agent = "codex"
-model = "openai/gpt-6.2-sol"
-env = { PRESET_ONLY_SECRET = "dummy-preset-secret-5678" }
-
-[agent.claude_p]
-agent = "claude-code"
-model = "anthropic/claude-opus-5-5"
-env = { ANTHROPIC_API_KEY = "dummy-claude-1234" }
-
-[agent.agy_p]
-agent = "antigravity-cli"
-model = "google/gemini-4-neon"
-env = { GEMINI_API_KEY = "dummy-agy-1234" }
-kwargs = { skip_install = true }
-
-[agent.term_p]
-agent = "terminus-2"
-model = "openai/gpt-6.2-sol"
-env = { OPENAI_API_KEY = "dummy-term-1234" }
-
-[agent.rlm_p]
-agent = "dspy-rlm"
-model = "openai/gpt-6.2-sol"
-env = { OPENAI_API_KEY = "dummy-rlm-1234" }
-""",
-        encoding="utf-8",
-    )
     built = build_tasks(
         str(project / "sdpa" / "task.py"), into=project / "tasks", lint=False
     )
     base_task = built.written[0]
     base_toml = (base_task / "task.toml").read_text(encoding="utf-8")
 
-    def make_mcp_task(
-        name: str, extra_toml: str, *, compose: str | None = None
-    ) -> Path:
-        task_dir = tmp_path / name
-        _ = shutil.copytree(base_task, task_dir)
-        _ = (task_dir / "task.toml").write_text(
-            base_toml + "\n" + extra_toml, encoding="utf-8"
-        )
-        if compose is not None:
-            _ = (task_dir / "environment" / "docker-compose.yaml").write_text(
-                compose, encoding="utf-8"
-            )
-            _ = (task_dir / "tests" / "Dockerfile").write_text(
-                (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-        return task_dir
-
-    valid_compose = f"""services:
-  mcp-svc:
-    image: "{pinned_image}"
-  metadata:
-    image: "{pinned_image}"
-"""
-    valid_mcp_toml = """[[environment.mcp_servers]]
+    banned_cases: list[tuple[str, str]] = [
+        (
+            "env_stdio",
+            base_toml
+            + """
+[[environment.mcp_servers]]
 name = "local-stdio"
 transport = "stdio"
 command = "python3"
-args = ["-m", "mcp_tool", "--quiet"]
-
-[[environment.mcp_servers]]
-name = "public_sse"
-url = "https://api.example.com/sse"
-[environment.mcp_servers.headers]
-Authorization = "Bearer ${MCP_TOKEN}"
-X-Mode = "static-value"
-
-[[environment.mcp_servers]]
-name = "loopback-http"
-transport = "streamable-http"
-url = "http://127.0.0.1:8080/mcp"
-
-[[environment.mcp_servers]]
-name = "ipv6-local"
-transport = "http"
-url = "http://[::1]:8081/mcp"
-
-[[environment.mcp_servers]]
-name = "localhost-http"
-transport = "http"
-url = "http://localhost:8082/mcp"
-
-[[environment.mcp_servers]]
-name = "sidecar-mcp"
-transport = "streamable-http"
-url = "http://mcp-svc:8083/mcp"
-"""
-    valid_task = make_mcp_task("valid_mcp", valid_mcp_toml, compose=valid_compose)
-
-    with pytest.raises(ValueError, match="mcp_servers is forbidden in strict mode"):
-        _ = run_task(valid_task, agent="oracle", dry_run=True, root=project)
-
-    _ = capsys.readouterr()
-    for allowed_agent in ("oracle", "nop", "codex_p", "claude_p", "agy_p"):
-        res = run_task(
-            valid_task,
-            agent=allowed_agent,
-            dry_run=True,
-            root=project,
-            dangerously_allow_vanilla_tasks=True,
-        )
-        assert res.returncode == 0
-    captured = capsys.readouterr()
-    assert "[environment].mcp_servers is forbidden in strict mode" in captured.err
-
-    for blocked_agent in ("term_p", "rlm_p"):
-        with pytest.raises(ValueError, match="not allowed on tasks with"):
-            _ = run_task(
-                valid_task,
-                agent=blocked_agent,
-                dry_run=True,
-                root=project,
-                dangerously_allow_vanilla_tasks=True,
-            )
-
-    empty_mcp_task = tmp_path / "empty_mcp"
-    _ = shutil.copytree(base_task, empty_mcp_task)
-    empty_toml = base_toml.replace(
-        "[environment]\n", "[environment]\nmcp_servers = []\n", 1
-    )
-    _ = (empty_mcp_task / "task.toml").write_text(empty_toml, encoding="utf-8")
-    assert (
-        run_task(
-            empty_mcp_task,
-            agent="term_p",
-            dry_run=True,
-            root=project,
-            dangerously_allow_vanilla_tasks=True,
-        ).returncode
-        == 0
-    )
-
-    empty_vmcp_toml = base_toml.replace(
-        "[verifier.environment]\n",
-        "[verifier.environment]\nmcp_servers = []\n",
-        1,
-    )
-    empty_vmcp_task = tmp_path / "empty_vmcp"
-    _ = shutil.copytree(base_task, empty_vmcp_task)
-    _ = (empty_vmcp_task / "task.toml").write_text(empty_vmcp_toml, encoding="utf-8")
-    assert (
-        run_task(
-            empty_vmcp_task,
-            agent="oracle",
-            dry_run=True,
-            root=project,
-            dangerously_allow_vanilla_tasks=True,
-        ).returncode
-        == 0
-    )
-
-    forbidden_placements: list[tuple[str, str]] = [
-        (
-            "root_mcp",
-            "mcp_servers = []\n" + base_toml,
+args = ["-m", "mcp_tool"]
+""",
         ),
+        (
+            "env_http",
+            base_toml
+            + """
+[[environment.mcp_servers]]
+name = "public-sse"
+transport = "streamable-http"
+url = "https://api.example.com/mcp"
+""",
+        ),
+        (
+            "env_malformed",
+            base_toml.replace(
+                "[environment]\n", "[environment]\nmcp_servers = {}\n", 1
+            ),
+        ),
+        (
+            "ver_env_nonempty",
+            base_toml
+            + """
+[[verifier.environment.mcp_servers]]
+name = "v"
+url = "https://api.example.com/mcp"
+""",
+        ),
+        ("root_mcp", "mcp_servers = []\n" + base_toml),
         (
             "agent_mcp",
             base_toml.replace("[agent]\n", "[agent]\nmcp_servers = []\n", 1),
@@ -3943,330 +3820,46 @@ url = "http://mcp-svc:8083/mcp"
             "verifier_mcp",
             base_toml.replace("[verifier]\n", "[verifier]\nmcp_servers = []\n", 1),
         ),
-        (
-            "solution_mcp",
-            base_toml + "\n[solution]\nmcp_servers = []\n",
-        ),
-        (
-            "ver_env_mcp",
-            base_toml
-            + """
-[[verifier.environment.mcp_servers]]
-name = "v"
-url = "https://api.example.com/mcp"
-""",
-        ),
-        (
-            "step_root_mcp",
-            base_toml + "\n[[steps]]\nmcp_servers = []\n",
-        ),
+        ("solution_mcp", base_toml + "\n[solution]\nmcp_servers = []\n"),
+        ("step_root_mcp", base_toml + "\n[[steps]]\nmcp_servers = []\n"),
         (
             "step_env_mcp",
             base_toml + "\n[[steps]]\n[steps.environment]\nmcp_servers = []\n",
         ),
     ]
-    for case_name, full_toml in forbidden_placements:
-        bad_dir = tmp_path / f"forbid_{case_name}"
+    for case_name, bad_toml in banned_cases:
+        bad_dir = tmp_path / f"ban_mcp_{case_name}"
         _ = shutil.copytree(base_task, bad_dir)
-        _ = (bad_dir / "task.toml").write_text(full_toml, encoding="utf-8")
-        with pytest.raises(ValueError, match="mcp_servers"):
-            _ = run_task(
-                bad_dir,
+        _ = (bad_dir / "task.toml").write_text(bad_toml, encoding="utf-8")
+        for allow_vanilla in (False, True):
+            with pytest.raises(ValueError, match="mcp_servers"):
+                _ = run_task(
+                    bad_dir,
+                    agent="oracle",
+                    dry_run=True,
+                    root=project,
+                    dangerously_allow_vanilla_tasks=allow_vanilla,
+                )
+
+    for idx, section in enumerate(("[environment]\n", "[verifier.environment]\n")):
+        empty_dir = tmp_path / f"empty_mcp_{idx}"
+        _ = shutil.copytree(base_task, empty_dir)
+        _ = (empty_dir / "task.toml").write_text(
+            base_toml.replace(section, section + "mcp_servers = []\n", 1),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="unsupported key"):
+            _ = run_task(empty_dir, agent="oracle", dry_run=True, root=project)
+        assert (
+            run_task(
+                empty_dir,
                 agent="oracle",
                 dry_run=True,
                 root=project,
                 dangerously_allow_vanilla_tasks=True,
-            )
-
-    too_many_entries = "\n".join(
-        f"""[[environment.mcp_servers]]
-name = "s{idx}"
-url = "https://api.example.com/mcp"
-"""
-        for idx in range(33)
-    )
-    bad_mcp_snippets: list[tuple[str, str]] = [
-        ("cap_33", too_many_entries),
-        (
-            "dup_name",
-            """[[environment.mcp_servers]]
-name = "dup"
-url = "https://api.example.com/a"
-
-[[environment.mcp_servers]]
-name = "dup"
-url = "https://api.example.com/b"
-""",
-        ),
-        (
-            "bad_name_dollar",
-            """[[environment.mcp_servers]]
-name = "bad$name"
-url = "https://api.example.com/mcp"
-""",
-        ),
-        (
-            "bad_name_dash",
-            """[[environment.mcp_servers]]
-name = "-bad"
-url = "https://api.example.com/mcp"
-""",
-        ),
-        (
-            "bad_transport",
-            """[[environment.mcp_servers]]
-name = "ws"
-transport = "websocket"
-url = "https://api.example.com/mcp"
-""",
-        ),
-        (
-            "bad_transport_case",
-            """[[environment.mcp_servers]]
-name = "caps"
-transport = "SSE"
-url = "https://api.example.com/mcp"
-""",
-        ),
-        (
-            "stdio_unknown_key",
-            """[[environment.mcp_servers]]
-name = "s1"
-transport = "stdio"
-command = "python3"
-oauth = {}
-""",
-        ),
-        (
-            "stdio_with_url",
-            """[[environment.mcp_servers]]
-name = "s1"
-transport = "stdio"
-command = "python3"
-url = "https://api.example.com/mcp"
-""",
-        ),
-        (
-            "stdio_dollar_cmd",
-            """[[environment.mcp_servers]]
-name = "s1"
-transport = "stdio"
-command = "$SHELL"
-""",
-        ),
-        (
-            "stdio_dollar_arg",
-            """[[environment.mcp_servers]]
-name = "s1"
-transport = "stdio"
-command = "python3"
-args = ["${MCP_TOKEN}"]
-""",
-        ),
-        (
-            "http_unknown_key",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-env = { A = "1" }
-""",
-        ),
-        (
-            "http_with_command",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-command = "python3"
-""",
-        ),
-        (
-            "http_bad_scheme",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "file:///etc/passwd"
-""",
-        ),
-        (
-            "http_userinfo",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://user:pass@api.example.com/mcp"
-""",
-        ),
-        (
-            "http_gost_port_local",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://127.0.0.1:12345/mcp"
-""",
-        ),
-        (
-            "http_gost_port_ipv6",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://[::1]:12345/mcp"
-""",
-        ),
-        (
-            "http_gost_port_sidecar",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://mcp-svc:12345/mcp"
-""",
-        ),
-        (
-            "http_empty_port",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://localhost:/mcp"
-""",
-        ),
-        (
-            "http_wildcard",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://*.example.com/mcp"
-""",
-        ),
-        (
-            "http_bracketed_ipv4",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://[127.0.0.1]:8080/mcp"
-""",
-        ),
-        (
-            "http_metadata_ip",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://169.254.169.254/latest/meta-data"
-""",
-        ),
-        (
-            "http_metadata_host",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://metadata.google.internal/computeMetadata/v1"
-""",
-        ),
-        (
-            "http_host_docker_internal",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://host.docker.internal:8080/mcp"
-""",
-        ),
-        (
-            "http_rfc1918",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://10.0.0.1:8080/mcp"
-""",
-        ),
-        (
-            "http_tailscale",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://100.64.0.1:8080/mcp"
-""",
-        ),
-        (
-            "http_undeclared_service",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://ghost-svc:8080/mcp"
-""",
-        ),
-        (
-            "http_metadata_service_name",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "http://metadata:8080/mcp"
-""",
-        ),
-        (
-            "header_bad_key_dollar",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-"X-$BAD" = "ok"
-""",
-        ),
-        (
-            "header_bad_key_space",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-"Bad Key" = "ok"
-""",
-        ),
-        (
-            "header_crlf_val",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-X-Test = "ok\\r\\nInject: 1"
-""",
-        ),
-        (
-            "header_double_dollar_allowed",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-Authorization = "Bearer $${MCP_TOKEN}"
-""",
-        ),
-        (
-            "header_default_op",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-Authorization = "Bearer ${MCP_TOKEN:-fallback}"
-""",
-        ),
-        (
-            "header_bare_dollar",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-Authorization = "Bearer $MCP_TOKEN"
-""",
-        ),
-        (
-            "header_unapproved_unset",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-Authorization = "Bearer ${UNSET_UNAPPROVED_VAR}"
-""",
-        ),
-        (
-            "header_preset_only_secret",
-            """[[environment.mcp_servers]]
-name = "h1"
-url = "https://api.example.com/mcp"
-[environment.mcp_servers.headers]
-Authorization = "Bearer ${PRESET_ONLY_SECRET}"
-""",
-        ),
-    ]
-    for case_name, snippet in bad_mcp_snippets:
-        bad_task = make_mcp_task(f"bad_mcp_{case_name}", snippet, compose=valid_compose)
-        with pytest.raises(ValueError):
-            _ = run_task(
-                bad_task,
-                agent="codex_p",
-                dry_run=True,
-                root=project,
-                dangerously_allow_vanilla_tasks=True,
-            )
+            ).returncode
+            == 0
+        )
 
 
 def test_strict_task_toml_closed_key_allowlist(

@@ -66,9 +66,6 @@ allowed_env_backends = frozenset({"docker", "modal"})
 kwarg_key_re = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 compose_dirs = ("environment", "tests")
 builtin_agents = frozenset({"oracle", "nop"})
-mcp_allowed_agents = frozenset(
-    {"oracle", "nop", "claude-code", "codex", "antigravity-cli"}
-)
 blocked_agent_names = frozenset({"acp"})
 blocked_agent_kwarg_names = frozenset(
     {
@@ -831,8 +828,6 @@ def validate_task_toml_and_dockerfiles(
         stage_dirs=stage_dirs,
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         env_backend=env_backend,
-        task_dir=task_dir,
-        allowed_vars=allowed_vars,
     )
     strict_violations = collect_strict_task_violations(task_dir, task_toml)
     if strict_violations:
@@ -1294,16 +1289,6 @@ def validate_agent_preset_against_task(
     dangerously_allow_vanilla_tasks: bool = False,
 ) -> None:
     env_table = task_toml.get("environment")
-    raw_mcp = (
-        cast(Mapping[str, object], env_table).get("mcp_servers")
-        if isinstance(env_table, Mapping)
-        else None
-    )
-    if raw_mcp is not None and raw_mcp != [] and preset.agent not in mcp_allowed_agents:
-        allowed_text = ", ".join(sorted(mcp_allowed_agents))
-        raise ValueError(
-            f"agent {preset.agent!r} is not allowed on tasks with [environment].mcp_servers; allowed in-container agents: {allowed_text}"
-        )
     env_net = (
         cast(Mapping[str, object], env_table).get("network_mode")
         if isinstance(env_table, Mapping)

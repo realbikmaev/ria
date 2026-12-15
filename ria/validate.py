@@ -1,10 +1,8 @@
 import math
 import os
-import re
 import shlex
 import stat
 import sys
-import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -19,10 +17,7 @@ from ria.codegen import (
 from ria.compose import compose_filenames, parse_compose_manifest
 from ria.container import (
     dockerfile_unpinned_refs_text,
-    harbor_gost_port,
     is_digest_pinned_ref,
-    max_port,
-    min_port,
     validate_env_key,
 )
 from ria.fs import (
@@ -33,12 +28,10 @@ from ria.fs import (
     validate_task_id,
 )
 from ria.harbor import (
-    blocked_allowlist_hosts,
     has_control_chars,
     is_blocked_host_env_key,
     sidecar_artifact_root,
     validate_agent_user,
-    validate_allowed_host,
     validate_allowed_hosts,
     validate_sidecar_name,
     validate_stage_user,
@@ -83,16 +76,6 @@ strict_verifier_environment_keys = (
 )
 strict_artifact_keys = frozenset({"source", "service"})
 setup_cmd_tokens_len = 8
-max_mcp_servers = 32
-mcp_server_name_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
-mcp_header_key_re = re.compile(r"[!#%&'*+.^_`|~0-9A-Za-z-]+")
-mcp_header_var_re = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-mcp_stdio_transports = frozenset({"stdio"})
-mcp_http_transports = frozenset({"sse", "streamable-http", "http"})
-mcp_allowed_transports = mcp_stdio_transports | mcp_http_transports
-mcp_stdio_keys = frozenset({"name", "transport", "command", "args"})
-mcp_http_keys = frozenset({"name", "transport", "url", "headers"})
-mcp_local_hosts = frozenset({"127.0.0.1", "::1", "localhost"})
 empty_str_set: frozenset[str] = frozenset()
 
 
@@ -1080,236 +1063,12 @@ def reject_mcp_servers_key(node: object, *, label: str) -> None:
             pass
 
 
-def validate_mcp_header_value(
-    value: str,
-    *,
-    allowed_vars: frozenset[str],
-    label: str,
-) -> None:
-    if has_control_chars(value):
-        raise ValueError(f"{label} header value cannot contain control characters")
-    idx = 0
-    length = len(value)
-    while idx < length:
-        if value[idx] != "$":
-            idx += 1
-            continue
-        matched = mcp_header_var_re.match(value, idx)
-        if matched is None:
-            raise ValueError(
-                f"{label} header value uses unsupported interpolation syntax; only plain ${{NAME}} is allowed"
-            )
-        var_name = matched.group(1)
-        if is_blocked_host_env_key(var_name) or var_name not in allowed_vars:
-            raise ValueError(
-                f"{label} header value interpolates unapproved env var {var_name!r}; declare it under [env] in ria.toml"
-            )
-        idx = matched.end()
-
-
-def validate_mcp_http_url(
-    raw_url: str,
-    *,
-    env_services: frozenset[str],
-    label: str,
-) -> None:
-    if (
-        not raw_url
-        or raw_url != raw_url.strip()
-        or has_control_chars(raw_url)
-        or any(ch.isspace() for ch in raw_url)
-        or "$" in raw_url
-        or "\\" in raw_url
-    ):
-        raise ValueError(
-            f"{label}.url must be a clean http(s) URL without whitespace or '$'"
-        )
-    parsed = urllib.parse.urlsplit(raw_url)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(
-            f"{label}.url must use http or https with an explicit host: {raw_url!r}"
-        )
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or "@" in parsed.netloc
-    ):
-        raise ValueError(f"{label}.url cannot include credentials: {raw_url!r}")
-    if parsed.netloc.endswith(":"):
-        raise ValueError(f"{label}.url cannot have an empty port: {raw_url!r}")
-    try:
-        port = parsed.port
-    except ValueError as err:
-        raise ValueError(f"{label}.url has invalid port: {err}") from err
-    if port is not None and (
-        port < min_port or port > max_port or port == harbor_gost_port
-    ):
-        raise ValueError(f"{label}.url uses forbidden port {port}")
-    host = parsed.hostname
-    if not host or "*" in host:
-        raise ValueError(f"{label}.url has invalid host: {raw_url!r}")
-    if ("[" in parsed.netloc or "]" in parsed.netloc) and ":" not in host:
-        raise ValueError(f"{label}.url has malformed bracketed host: {raw_url!r}")
-    host_lower = host.lower()
-    if host_lower in mcp_local_hosts:
-        return
-    if host_lower in env_services and host_lower not in blocked_allowlist_hosts:
-        return
-    _ = validate_allowed_host(host)
-
-
-def validate_vanilla_mcp_servers(
-    raw_mcp: object,
-    *,
-    env_services: frozenset[str],
-    allowed_vars: frozenset[str],
-) -> None:
-    match raw_mcp:
-        case None:
-            return
-        case list():
-            entries = cast(list[object], raw_mcp)
-        case _:
-            raise ValueError(
-                "task.toml environment.mcp_servers must be a list of tables"
-            )
-    if len(entries) > max_mcp_servers:
-        raise ValueError(
-            f"task.toml environment.mcp_servers exceeds cap of {max_mcp_servers} entries"
-        )
-    seen_names: set[str] = set()
-    for idx, entry in enumerate(entries):
-        entry_label = f"task.toml environment.mcp_servers[{idx}]"
-        match entry:
-            case Mapping():
-                entry_map = cast(Mapping[object, object], entry)
-            case _:
-                raise ValueError(f"{entry_label} must be a table")
-        raw_name = entry_map.get("name")
-        if (
-            not isinstance(raw_name, str)
-            or not raw_name
-            or raw_name != raw_name.strip()
-            or has_control_chars(raw_name)
-            or "$" in raw_name
-            or mcp_server_name_re.fullmatch(raw_name) is None
-        ):
-            raise ValueError(
-                f"{entry_label}.name must match [A-Za-z0-9][A-Za-z0-9_-]{{0,63}}, got {raw_name!r}"
-            )
-        if raw_name in seen_names:
-            raise ValueError(f"{entry_label} has duplicate name: {raw_name!r}")
-        seen_names.add(raw_name)
-
-        if "transport" in entry_map:
-            raw_transport = entry_map["transport"]
-            if (
-                not isinstance(raw_transport, str)
-                or raw_transport not in mcp_allowed_transports
-            ):
-                raise ValueError(
-                    f"{entry_label}.transport must be one of {sorted(mcp_allowed_transports)}, got {raw_transport!r}"
-                )
-            transport = raw_transport
-        else:
-            transport = "sse"
-
-        if transport in mcp_stdio_transports:
-            unknown = sorted(
-                str(k)
-                for k in entry_map
-                if not isinstance(k, str) or k not in mcp_stdio_keys
-            )
-            if unknown:
-                joined = ", ".join(repr(k) for k in unknown)
-                raise ValueError(
-                    f"{entry_label} (stdio) uses unsupported key(s): {joined}"
-                )
-            raw_cmd = entry_map.get("command")
-            if (
-                not isinstance(raw_cmd, str)
-                or not raw_cmd.strip()
-                or has_control_chars(raw_cmd)
-                or "$" in raw_cmd
-            ):
-                raise ValueError(
-                    f"{entry_label}.command must be a non-empty string without control chars or '$'"
-                )
-            if "args" in entry_map:
-                raw_args = entry_map["args"]
-                match raw_args:
-                    case list():
-                        arg_list = cast(list[object], raw_args)
-                    case _:
-                        raise ValueError(
-                            f"{entry_label}.args must be a list of strings"
-                        )
-                for arg in arg_list:
-                    if not isinstance(arg, str) or has_control_chars(arg) or "$" in arg:
-                        raise ValueError(
-                            f"{entry_label}.args items must be strings without control chars or '$'"
-                        )
-            continue
-
-        unknown = sorted(
-            str(k)
-            for k in entry_map
-            if not isinstance(k, str) or k not in mcp_http_keys
-        )
-        if unknown:
-            joined = ", ".join(repr(k) for k in unknown)
-            raise ValueError(
-                f"{entry_label} ({transport}) uses unsupported key(s): {joined}"
-            )
-        match entry_map.get("url"):
-            case str() as raw_url:
-                validate_mcp_http_url(
-                    raw_url,
-                    env_services=env_services,
-                    label=entry_label,
-                )
-            case _:
-                raise ValueError(f"{entry_label}.url must be a string")
-        if "headers" in entry_map:
-            raw_headers = entry_map["headers"]
-            match raw_headers:
-                case Mapping():
-                    headers_map = cast(Mapping[object, object], raw_headers)
-                case _:
-                    raise ValueError(
-                        f"{entry_label}.headers must be a table of strings"
-                    )
-            for hkey, hval in headers_map.items():
-                if (
-                    not isinstance(hkey, str)
-                    or not hkey
-                    or "$" in hkey
-                    or mcp_header_key_re.fullmatch(hkey) is None
-                ):
-                    raise ValueError(
-                        f"{entry_label}.headers has invalid header name: {hkey!r}"
-                    )
-                match hval:
-                    case str():
-                        validate_mcp_header_value(
-                            hval,
-                            allowed_vars=allowed_vars,
-                            label=f"{entry_label}.headers[{hkey!r}]",
-                        )
-                    case _:
-                        raise ValueError(
-                            f"{entry_label}.headers[{hkey!r}] must be a string"
-                        )
-
-
 def validate_stage_hard_invariants(
     container_map: Mapping[str, object],
     *,
     prefix: str,
     dangerously_allow_unpinned_containers: bool,
     env_backend: str = "docker",
-    env_services: frozenset[str] = empty_str_set,
-    allowed_vars: frozenset[str] = empty_str_set,
 ) -> None:
     if not prefix and "mcp_servers" in container_map:
         raise ValueError("task.toml root cannot define mcp_servers")
@@ -1329,6 +1088,9 @@ def validate_stage_hard_invariants(
     env_table = container_map.get("environment")
     if isinstance(env_table, Mapping):
         env_map = cast(Mapping[str, object], env_table)
+        raw_mcp = env_map.get("mcp_servers")
+        if raw_mcp is not None and raw_mcp != []:
+            raise ValueError(f"task.toml {prefix}environment.mcp_servers is forbidden")
         validate_allowed_hosts_field(env_map, label=f"{prefix}environment")
         validate_stage_env_keys(env_map, label=f"{prefix}environment")
         validate_docker_image_pin(
@@ -1336,12 +1098,6 @@ def validate_stage_hard_invariants(
             label=f"{prefix}environment",
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         )
-        if not prefix:
-            validate_vanilla_mcp_servers(
-                env_map.get("mcp_servers"),
-                env_services=env_services,
-                allowed_vars=allowed_vars,
-            )
     verifier_table = container_map.get("verifier")
     if isinstance(verifier_table, Mapping):
         v_map = cast(Mapping[str, object], verifier_table)
@@ -1373,31 +1129,13 @@ def validate_task_hard_invariants(
     stage_dirs: Sequence[tuple[str, Path]],
     dangerously_allow_unpinned_containers: bool,
     env_backend: str = "docker",
-    task_dir: Path | None = None,
-    allowed_vars: frozenset[str] = empty_str_set,
 ) -> None:
     """Validate security invariants that remain hard-forbidden even in vanilla mode."""
-    env_services: frozenset[str] = frozenset()
-    env_table = task_toml.get("environment")
-    if (
-        task_dir is not None
-        and isinstance(env_table, Mapping)
-        and cast(Mapping[str, object], env_table).get("mcp_servers") is not None
-    ):
-        target_fd = open_dir_checked(
-            task_dir, label=str(task_dir), context="task bundle"
-        )
-        try:
-            env_services = frozenset(read_declared_env_compose_services(target_fd))
-        finally:
-            os.close(target_fd)
     validate_stage_hard_invariants(
         task_toml,
         prefix="",
         dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
         env_backend=env_backend,
-        env_services=env_services,
-        allowed_vars=allowed_vars,
     )
     raw_steps = task_toml.get("steps")
     if raw_steps is not None:
