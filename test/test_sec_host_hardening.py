@@ -1,3 +1,5 @@
+import hashlib
+import io
 import os
 import subprocess
 from collections.abc import Mapping
@@ -7,23 +9,32 @@ import pytest
 
 from ria import init_project
 from ria.build.emit import run_harbor_lint
+from ria.build.render_docker import ensure_dockerfile_text_pinned
 from ria.core.exec_bin import (
     build_minimal_tool_env,
     sanitize_path_env,
     validate_trusted_executable_path,
 )
+from ria.parse.dockerfile_check import dockerfile_unpinned_refs_text
+from ria.policy.bundle import render_agent_setup_command
+from ria.policy.invariants import validate_task_hard_invariants
 from ria.run.config import (
+    agent_preset,
     load_config,
     load_dotenv_map,
 )
 from ria.run.harbor_cmd import (
+    append_agent_attestation_to_dockerfile,
     require_harbor_cli,
     select_harbor_host_env,
 )
 from test.sec_helpers import (
     fake_which,
+    pinned_digest,
+    pinned_image,
     write_minimal_task,
 )
+from tool import bump_agents, bump_http, bump_lock
 
 
 def test_daybreak_sec003_trusted_harbor_bin_and_scrubbed_lint_env(
@@ -174,3 +185,236 @@ def test_daybreak_sec002_private_dotenv_and_secret_ria_toml(tmp_path: Path) -> N
         _ = load_config(proj)
     os.chmod(cfg_path, 0o600)
     assert load_config(proj).env == {"OPENAI_API_KEY": "sk-live-secret-value"}
+
+
+def test_daybreak_62cbc2d0_custom_buildkit_syntax_frontend_rejected(
+    tmp_path: Path,
+) -> None:
+    pinned_frontend = f"evil.invalid/custom-frontend@sha256:{pinned_digest}"
+    samples = (
+        f"# syntax={pinned_frontend}\nFROM {pinned_image}\n",
+        f"// syntax={pinned_frontend}\nFROM {pinned_image}\n",
+        f'{{"syntax": "{pinned_frontend}"}}\n',
+    )
+    for df_text in samples:
+        assert dockerfile_unpinned_refs_text(df_text), df_text
+        with pytest.raises(ValueError, match="forbidden Dockerfile syntax directive"):
+            ensure_dockerfile_text_pinned(
+                df_text,
+                label="Dockerfile",
+                dangerously_allow_unpinned_containers=True,
+            )
+
+    task_dir = tmp_path / "task_custom_syntax"
+    env_dir = task_dir / "environment"
+    env_dir.mkdir(parents=True)
+    _ = (env_dir / "Dockerfile").write_text(
+        f"# syntax={pinned_frontend}\nFROM {pinned_image}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="forbidden Dockerfile syntax directive"):
+        validate_task_hard_invariants(
+            {"agent": {"workdir": "/home/agent"}},
+            stage_dirs=[("environment", env_dir)],
+            dangerously_allow_unpinned_containers=True,
+        )
+
+    task_toml: dict[str, object] = {
+        "agent": {"user": "agent"},
+        "metadata": {
+            "task_id": "t1",
+            "ria": {
+                "agents": ["codex"],
+            },
+        },
+        "environment": {
+            "healthcheck": {
+                "command": render_agent_setup_command(
+                    ria_bin="/opt/ria/bin/ria",
+                    task_spec="tasks.t1:task",
+                    task_id="t1",
+                ),
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="custom BuildKit syntax directives"):
+        append_agent_attestation_to_dockerfile(
+            task_dir,
+            task_toml=task_toml,
+            preset=agent_preset(agent="codex"),
+        )
+
+
+def test_daybreak_62cbc2d0_bump_agents_checksum_must_be_api_authenticated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex_targets = dict(bump_lock.codex_targets)
+    x64_name = codex_targets["x86_64"]
+    arm_name = codex_targets["aarch64"]
+    tag = "rust-v0.180.0"
+    base_url = f"https://github.com/openai/codex/releases/download/{tag}"
+    checksum_body = f"{'a' * 64}  {x64_name}\n{'b' * 64}  {arm_name}\n"
+    checksum_sha = hashlib.sha256(checksum_body.encode("utf-8")).hexdigest()
+
+    unauth_payload: dict[str, object] = {
+        "tag_name": tag,
+        "assets": [
+            {
+                "name": "checksums.txt",
+                "browser_download_url": f"{base_url}/checksums.txt",
+            },
+            {
+                "name": x64_name,
+                "browser_download_url": f"{base_url}/{x64_name}",
+            },
+            {
+                "name": arm_name,
+                "browser_download_url": f"{base_url}/{arm_name}",
+            },
+        ],
+    }
+
+    def fail_if_cdn_called(*args: object, **kwargs: object) -> str:
+        _ = (args, kwargs)
+        raise AssertionError("unauthenticated CDN checksum fetch must not run")
+
+    def return_unauth_payload(
+        *args: object,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        _ = (args, kwargs)
+        return unauth_payload
+
+    monkeypatch.setattr(
+        bump_agents,
+        "fetch_json_object",
+        return_unauth_payload,
+    )
+    monkeypatch.setattr(
+        bump_agents,
+        "fetch_text",
+        fail_if_cdn_called,
+    )
+    with pytest.raises(
+        ValueError, match="no upstream digest or authenticated checksum"
+    ):
+        _ = bump_agents.fetch_github_agent_release(
+            "https://api.github.com/repos/openai/codex/releases/latest",
+            expected_assets=dict(bump_lock.codex_targets),
+            tag_prefix="rust-v",
+            label="codex",
+            allow_tofu=False,
+        )
+
+    auth_payload: dict[str, object] = {
+        "tag_name": tag,
+        "assets": [
+            {
+                "name": "checksums.txt",
+                "browser_download_url": f"{base_url}/checksums.txt",
+                "digest": f"sha256:{checksum_sha}",
+            },
+            {
+                "name": x64_name,
+                "browser_download_url": f"{base_url}/{x64_name}",
+            },
+            {
+                "name": arm_name,
+                "browser_download_url": f"{base_url}/{arm_name}",
+            },
+        ],
+    }
+    seen_expected: list[str | None] = []
+
+    def fake_auth_fetch_text(
+        url: str,
+        *,
+        allowed_prefixes: tuple[str, ...],
+        allow_redirect_hosts: bool,
+        bearer_prefix: str | None,
+        expected_sha256: str | None = None,
+    ) -> str:
+        _ = (url, allowed_prefixes, allow_redirect_hosts, bearer_prefix)
+        seen_expected.append(expected_sha256)
+        assert expected_sha256 == checksum_sha
+        return checksum_body
+
+    def return_auth_payload(
+        *args: object,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        _ = (args, kwargs)
+        return auth_payload
+
+    monkeypatch.setattr(
+        bump_agents,
+        "fetch_json_object",
+        return_auth_payload,
+    )
+    monkeypatch.setattr(
+        bump_agents,
+        "fetch_text",
+        fake_auth_fetch_text,
+    )
+    rel = bump_agents.fetch_github_agent_release(
+        "https://api.github.com/repos/openai/codex/releases/latest",
+        expected_assets=dict(bump_lock.codex_targets),
+        tag_prefix="rust-v",
+        label="codex",
+        allow_tofu=False,
+    )
+    assert seen_expected == [checksum_sha]
+    assert rel.digests == {"x86_64": "a" * 64, "aarch64": "b" * 64}
+
+    class fake_resp(io.BytesIO):
+        def __init__(self, body: bytes) -> None:
+            super().__init__(body)
+            self.status: int = 200
+            self.headers: dict[str, str] = {}
+
+    class fake_opener:
+        def __init__(self, body: bytes) -> None:
+            self.body: bytes = body
+
+        def open(
+            self,
+            *args: object,
+            **kwargs: object,
+        ) -> fake_resp:
+            _ = (args, kwargs)
+            return fake_resp(self.body)
+
+    def make_forged_opener(**kwargs: object) -> fake_opener:
+        _ = kwargs
+        return fake_opener(b"forged-checksum-body")
+
+    def make_valid_opener(**kwargs: object) -> fake_opener:
+        _ = kwargs
+        return fake_opener(checksum_body.encode("utf-8"))
+
+    monkeypatch.setattr(
+        bump_http,
+        "build_strict_opener",
+        make_forged_opener,
+    )
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _ = bump_http.fetch_text(
+            f"{base_url}/checksums.txt",
+            allowed_prefixes=(f"{base_url}/",),
+            allow_redirect_hosts=True,
+            expected_sha256=checksum_sha,
+        )
+    monkeypatch.setattr(
+        bump_http,
+        "build_strict_opener",
+        make_valid_opener,
+    )
+    assert (
+        bump_http.fetch_text(
+            f"{base_url}/checksums.txt",
+            allowed_prefixes=(f"{base_url}/",),
+            allow_redirect_hosts=True,
+            expected_sha256=checksum_sha,
+        )
+        == checksum_body
+    )

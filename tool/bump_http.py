@@ -129,6 +129,7 @@ def fetch_text(
     allowed_prefixes: tuple[str, ...] = allowed_initial_url_prefixes,
     allow_redirect_hosts: bool = False,
     bearer_prefix: str | None = None,
+    expected_sha256: str | None = None,
 ) -> str:
     req = build_request(
         url,
@@ -175,7 +176,15 @@ def fetch_text(
             declared=declared,
             url=url,
         )
-    return b"".join(chunks).decode("utf-8")
+    raw_bytes = b"".join(chunks)
+    if expected_sha256 is not None:
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        expected_clean = expected_sha256.lower()
+        if actual_sha != expected_clean:
+            raise ValueError(
+                f"digest mismatch for {url}: expected {expected_clean}, got {actual_sha}"
+            )
+    return raw_bytes.decode("utf-8")
 
 
 def fetch_sha256(

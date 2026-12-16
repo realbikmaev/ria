@@ -188,7 +188,7 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
             },
         ],
     }
-    ver, digests, urls, cs_url = bump_agents.parse_github_release(
+    ver, digests, urls, cs_url, cs_digest = bump_agents.parse_github_release(
         gh_payload,
         expected_assets=dict(bump_lock.codex_targets),
         tag_prefix="rust-v",
@@ -198,6 +198,7 @@ def test_bump_agents_parsers_rewriter_and_check_mode(
     assert digests == {"x86_64": "1" * 64}
     assert set(urls) == {"x86_64", "aarch64"}
     assert cs_url is None
+    assert cs_digest is None
 
     agent_py = Path(__file__).resolve().parents[1] / "ria" / "parse" / "agent_lock.py"
     original = agent_py.read_text(encoding="utf-8")

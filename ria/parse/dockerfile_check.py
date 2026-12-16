@@ -376,6 +376,17 @@ def ensure_no_remote_add_sources(sources: Sequence[str], *, label: str) -> None:
     )
 
 
+def ensure_no_disallowed_directives(text: str, *, label: str) -> None:
+    directives = parse_dockerfile(text).unpinned_directives
+    if not directives:
+        return
+    safe_label = sanitize_terminal_text(label)
+    refs = ", ".join(repr(sanitize_terminal_text(item)) for item in directives)
+    raise ValueError(
+        f"{safe_label} uses forbidden Dockerfile syntax directive or embedded CR: {refs}"
+    )
+
+
 def dockerfile_unpinned_refs(path: Path) -> tuple[str, ...]:
     """Return unpinned external image refs from a regular Dockerfile."""
     return dockerfile_unpinned_refs_text(read_regular_text(path, context="Dockerfile"))

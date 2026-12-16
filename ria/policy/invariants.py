@@ -17,6 +17,7 @@ from ria.core.trust import (
 from ria.parse.dockerfile_check import (
     dockerfile_remote_add_sources_text,
     dockerfile_unpinned_refs_text,
+    ensure_no_disallowed_directives,
     ensure_no_remote_add_sources,
     ensure_refs_pinned,
 )
@@ -437,6 +438,10 @@ def validate_task_hard_invariants(
                     label=rel_label,
                     context="Dockerfile",
                     dir_fd=stage_fd,
+                )
+                ensure_no_disallowed_directives(
+                    df_text,
+                    label=rel_label,
                 )
                 if is_agent_env_dir:
                     validate_agent_dockerfile_env_keys(

@@ -13,7 +13,6 @@ from ria.parse.dockerfile_heredoc import (
     extract_heredoc_delimiters,
     find_heredoc_closing_line,
 )
-from ria.parse.dockerfile_ref import is_digest_pinned_ref
 
 valid_escape_chars = frozenset({"\\", "`"})
 
@@ -82,14 +81,8 @@ def match_directive_line(line: str, *, prefix: str) -> tuple[str, str] | None:
     return matched.group(1).lower(), matched.group(2).strip()
 
 
-def is_valid_syntax_tokens(tokens: list[str]) -> bool:
-    return len(tokens) == 1 and is_digest_pinned_ref(tokens[0])
-
-
 def check_syntax_directive_value(val: str, unpinned_directives: list[str]) -> None:
-    syntax_tokens = val.split()
-    if not is_valid_syntax_tokens(syntax_tokens):
-        unpinned_directives.append(val or empty_syntax_directive_sentinel)
+    unpinned_directives.append(val or empty_syntax_directive_sentinel)
 
 
 def has_multiple_items(items: Sequence[object]) -> bool:

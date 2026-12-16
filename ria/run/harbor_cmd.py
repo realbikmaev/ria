@@ -342,6 +342,10 @@ def append_agent_attestation_to_dockerfile(
         )
         stripped_df = df_text.rstrip()
         parsed_df = parse_dockerfile(stripped_df)
+        if parsed_df.unpinned_directives:
+            raise ValueError(
+                "environment/Dockerfile cannot use custom BuildKit syntax directives or embedded carriage returns"
+            )
         if has_incomplete_dockerfile(parsed_df):
             raise ValueError(
                 "environment/Dockerfile cannot end with an active line continuation or unclosed heredoc"

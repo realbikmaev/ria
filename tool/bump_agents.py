@@ -79,6 +79,7 @@ def fill_missing_digests_from_checksums(
     *,
     expected_assets: Mapping[str, str],
     checksums_url: str,
+    checksums_digest: str,
     download_prefix: str,
     label: str,
 ) -> None:
@@ -90,6 +91,7 @@ def fill_missing_digests_from_checksums(
             allowed_prefixes=(download_prefix,),
             allow_redirect_hosts=True,
             bearer_prefix=None,
+            expected_sha256=checksums_digest,
         )
     )
     for key, filename in expected_assets.items():
@@ -102,6 +104,24 @@ def fill_missing_digests_from_checksums(
             digests[key] = validate_sha256(
                 checksum_map[filename], label=f"{label} {filename}"
             )
+
+
+def has_authenticated_checksums(
+    checksums_url: str | None,
+    checksums_digest: str | None,
+) -> bool:
+    return checksums_url is not None and checksums_digest is not None
+
+
+def should_select_checksum_asset(
+    *,
+    current_url: str | None,
+    current_digest: str | None,
+    candidate_digest: str | None,
+) -> bool:
+    return current_digest is None and (
+        candidate_digest is not None or current_url is None
+    )
 
 
 def is_unsafe_asset_name(name: str) -> bool:
@@ -151,7 +171,7 @@ def parse_github_release(
     tag_prefix: str,
     label: str,
     repo_slug: str | None = None,
-) -> tuple[str, dict[str, str], dict[str, str], str | None]:
+) -> tuple[str, dict[str, str], dict[str, str], str | None, str | None]:
     resolved_slug = repo_slug or github_repo_slugs.get(label)
     if resolved_slug is None:
         raise ValueError(f"unknown GitHub repo slug for {label!r}")
@@ -181,6 +201,7 @@ def parse_github_release(
     digests: dict[str, str] = {}
     download_urls: dict[str, str] = {}
     checksums_url: str | None = None
+    checksums_digest: str | None = None
     for item in assets_list:
         if not isinstance(item, Mapping):
             continue
@@ -192,13 +213,28 @@ def parse_github_release(
                 continue
         lower_name = name.lower()
         if is_checksum_asset_name(lower_name):
-            checksums_url = validate_release_asset_url(
+            checked_csum_url = validate_release_asset_url(
                 url,
                 repo_slug=resolved_slug,
                 tag=tag,
                 name=name,
                 label=label,
             )
+            raw_csum_digest = asset.get("digest")
+            match raw_csum_digest:
+                case str() if raw_csum_digest.strip():
+                    candidate_digest: str | None = validate_sha256(
+                        raw_csum_digest, label=f"{label} {name}"
+                    )
+                case _:
+                    candidate_digest = None
+            if should_select_checksum_asset(
+                current_url=checksums_url,
+                current_digest=checksums_digest,
+                candidate_digest=candidate_digest,
+            ):
+                checksums_url = checked_csum_url
+                checksums_digest = candidate_digest
         key = by_filename.get(name)
         if key is None:
             continue
@@ -215,7 +251,7 @@ def parse_github_release(
                 digests[key] = validate_sha256(raw_digest, label=f"{label} {name}")
             case _:
                 pass
-    return version, digests, download_urls, checksums_url
+    return version, digests, download_urls, checksums_url, checksums_digest
 
 
 def fetch_github_agent_release(
@@ -238,18 +274,23 @@ def fetch_github_agent_release(
         allow_redirect_hosts=False,
         bearer_prefix=api_prefix,
     )
-    version, digests, download_urls, checksums_url = parse_github_release(
-        payload,
-        expected_assets=expected_assets,
-        tag_prefix=tag_prefix,
-        label=label,
-        repo_slug=resolved_slug,
+    version, digests, download_urls, checksums_url, checksums_digest = (
+        parse_github_release(
+            payload,
+            expected_assets=expected_assets,
+            tag_prefix=tag_prefix,
+            label=label,
+            repo_slug=resolved_slug,
+        )
     )
-    if checksums_url is not None:
+    if has_authenticated_checksums(checksums_url, checksums_digest):
+        assert checksums_url is not None
+        assert checksums_digest is not None
         fill_missing_digests_from_checksums(
             digests,
             expected_assets=expected_assets,
             checksums_url=checksums_url,
+            checksums_digest=checksums_digest,
             download_prefix=download_prefix,
             label=label,
         )
@@ -261,7 +302,7 @@ def fetch_github_agent_release(
             raise ValueError(f"{label} release {version} missing asset {filename!r}")
         if not allow_tofu:
             raise ValueError(
-                f"{label} release {version} asset {filename!r} has no upstream digest or checksum file; pass --allow-tofu to hash downloaded binary directly"
+                f"{label} release {version} asset {filename!r} has no upstream digest or authenticated checksum file; pass --allow-tofu to hash downloaded binary directly"
             )
         print(
             f"WARNING: --allow-tofu enabled; hashing {label} {version} {filename} directly",
