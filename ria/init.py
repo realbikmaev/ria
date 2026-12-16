@@ -4,7 +4,12 @@ import re
 import stat
 from pathlib import Path
 
-from ria.fs import (
+from ria.core.file_io import (
+    open_regular_file_checked,
+    read_bounded_text,
+    write_regular_text_pinned,
+)
+from ria.core.trust import (
     exec_mode,
     file_mode,
     is_trusted_dir_stat,
@@ -12,9 +17,6 @@ from ria.fs import (
     max_metadata_file_bytes,
     open_dir_checked,
     open_dir_no_symlinks,
-    open_regular_file_checked,
-    read_bounded_text,
-    write_regular_text_pinned,
 )
 
 name_re = re.compile(r"[a-z][a-z0-9_-]*")

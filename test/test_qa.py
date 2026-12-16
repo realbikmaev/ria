@@ -7,9 +7,9 @@ from typing import cast
 import pytest
 
 from ria import build_tasks, init_project, run_task, stage_qa_task
-from ria.codegen import run_harbor_lint
+from ria.build.emit import run_harbor_lint
 from ria.init import default_base_image
-from ria.qa import copy_task_tree_safe
+from ria.qa.tree_copy import copy_task_tree_safe
 
 
 def test_stage_qa_task_rejects_traversal_symlinks_hardlinks_and_secret_leaks(
@@ -212,7 +212,9 @@ class sdpa(task):
     assert (mirror / "solution" / "solve.sh").is_file()
     assert (mirror / "environment" / "ria" / "nvfp4.json").is_file()
     assert (mirror / "environment" / "ria" / "src" / "sdpa" / "task.py").is_file()
-    assert (mirror / "environment" / "ria" / "runtime" / "ria" / "runtime.py").is_file()
+    assert (
+        mirror / "environment" / "ria" / "runtime" / "ria" / "runtime" / "grade.py"
+    ).is_file()
     assert not (mirror / "environment" / "ria" / ".env").exists()
 
     dockerfile = (staged / "environment" / "Dockerfile").read_text(encoding="utf-8")

@@ -9,7 +9,7 @@ import pytest
 
 from ria import build_tasks, init_project, run_task, run_tests
 from ria.init import default_base_image
-from ria.run import test_suite_result
+from ria.run.config import test_suite_result
 
 pytestmark = pytest.mark.docker
 trial_log_tail_chars = 2000

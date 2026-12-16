@@ -4,12 +4,17 @@ from typing import Annotated, Never
 
 from cyclopts import App, Parameter
 
-from ria.codegen import build_tasks
-from ria.fs import sanitize_terminal_text
+from ria.build.emit import build_tasks
+from ria.core.terminal import sanitize_terminal_text
 from ria.init import init_project
-from ria.run import default_test_jobs, run_task, run_tests
-from ria.runtime import run_grade, run_setup
-from ria.task import phase
+from ria.model.task import phase
+from ria.run.execute import run_task
+from ria.run.suite import (
+    default_test_jobs,
+    run_tests,
+)
+from ria.runtime.grade import run_grade
+from ria.runtime.setup import run_setup
 
 ria = App(name="ria")
 

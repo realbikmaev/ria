@@ -1,17 +1,17 @@
 _default:
     @just --list
 
-tidy:
-    ruff format ria test tools
-    ruff check --fix ria test tools
-    uv run python -m ria.slop
-    ty check --error-on-warning ria test tools
-    basedpyright ria test tools
-    if [ -d ~/slopless ]; then uv run --with ~/slopless slopless; fi
+lint:
+    ruff format ria test tool
+    ruff check --fix ria test tool
+    uv run slopless
+    uv run python tool/lint.py
+    ty check --error-on-warning ria test tool
+    basedpyright ria test tool
     uv run pytest -q
 
 bump-agents *args:
-    uv run python tools/bump_agents.py {{args}}
+    uv run python tool/bump_agents.py {{args}}
 
 e2e:
     uv run pytest -m docker -v
