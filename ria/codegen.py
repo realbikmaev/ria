@@ -29,7 +29,9 @@ from ria.agent import (
 )
 from ria.container import (
     container,
+    dockerfile_remote_add_sources_text,
     dockerfile_unpinned_refs_text,
+    ensure_no_remote_add_sources,
     ensure_refs_pinned,
     image,
     parse_dockerfile,
@@ -651,6 +653,10 @@ def ensure_dockerfile_text_pinned(
     label: str,
     dangerously_allow_unpinned_containers: bool = False,
 ) -> None:
+    ensure_no_remote_add_sources(
+        dockerfile_remote_add_sources_text(text),
+        label=label,
+    )
     ensure_refs_pinned(
         dockerfile_unpinned_refs_text(text),
         label=label,

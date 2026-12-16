@@ -7498,6 +7498,55 @@ class raw_demo(task):
         )
 
 
+def test_build_blocks_raw_dockerfile_remote_add_even_when_unpinned_allowed(
+    tmp_path: Path,
+) -> None:
+    pkg = tmp_path / "raw_add_pkg"
+    ctx = pkg / "ctx"
+    ctx.mkdir(parents=True)
+    _ = (pkg / "__init__.py").write_text("", encoding="utf-8")
+    _ = (ctx / "Dockerfile").write_text(
+        f"""FROM {pinned_image}
+ADD http://169.254.169.254/latest/meta-data/ /tmp/meta
+""",
+        encoding="utf-8",
+    )
+    task_file = pkg / "task.py"
+    _ = task_file.write_text(
+        """from pathlib import Path
+from ria import container, harbor, image, stage, task
+
+
+class raw_add_task(task):
+    def instruction(self) -> str:
+        return "implement Blackwell SDPA"
+
+    def build(self) -> harbor:
+        box = container(
+            image=image.from_dockerfile(Path(__file__).parent / "ctx" / "Dockerfile"),
+        )
+        return harbor(
+            agent=stage(container=box, user="agent", workdir="/home/agent"),
+            verifier=stage(container=box, user="root"),
+            submissions=["kernel.py"],
+        )
+
+    def grade(self, submission: Path) -> float:
+        _ = submission
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="remote ADD"):
+        _ = build_tasks(
+            str(task_file),
+            into=tmp_path / "out",
+            lint=False,
+            dangerously_allow_raw_dockerfile=True,
+            dangerously_allow_unpinned_containers=True,
+        )
+
+
 def test_baked_cli_attestation_metadata_skip_install_and_path_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

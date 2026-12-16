@@ -124,11 +124,22 @@ class agent_release:
 @dataclass(frozen=True, slots=True)
 class pinned_agent_file:
     parent_fd: int
+    file_fd: int
     leaf: str
     st_dev: int
     st_ino: int
+    st_size: int
+    st_mtime_ns: int
+    st_ctime_ns: int
     mode: int
     text: str
+
+
+def close_pinned_agent_file(pinned: pinned_agent_file) -> None:
+    try:
+        os.close(pinned.file_fd)
+    finally:
+        os.close(pinned.parent_fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,13 +151,26 @@ class bump_options:
     allow_repin: bool
 
 
-def matches_pinned_stat(cur_st: os.stat_result, active: pinned_agent_file) -> bool:
+def matches_pinned_stat(
+    cur_st: os.stat_result,
+    fd_st: os.stat_result,
+    active: pinned_agent_file,
+) -> bool:
     return (
         stat.S_ISREG(cur_st.st_mode)
         and cur_st.st_dev == active.st_dev
         and cur_st.st_ino == active.st_ino
         and cur_st.st_nlink == 1
         and cur_st.st_uid == os.geteuid()
+        and cur_st.st_size == active.st_size
+        and cur_st.st_mtime_ns == active.st_mtime_ns
+        and cur_st.st_ctime_ns == active.st_ctime_ns
+        and fd_st.st_dev == active.st_dev
+        and fd_st.st_ino == active.st_ino
+        and fd_st.st_nlink == 1
+        and fd_st.st_size == active.st_size
+        and fd_st.st_mtime_ns == active.st_mtime_ns
+        and fd_st.st_ctime_ns == active.st_ctime_ns
     )
 
 
@@ -220,13 +244,15 @@ def open_pinned_agent_file(
                     f"agent lockfile exceeded byte cap ({max_bytes}): {path}"
                 )
             chunks.append(chunk)
-        os.close(file_fd)
-        file_fd = -1
         return pinned_agent_file(
             parent_fd=parent_fd,
+            file_fd=file_fd,
             leaf=leaf,
             st_dev=st.st_dev,
             st_ino=st.st_ino,
+            st_size=st.st_size,
+            st_mtime_ns=st.st_mtime_ns,
+            st_ctime_ns=st.st_ctime_ns,
             mode=stat.S_IMODE(st.st_mode),
             text=b"".join(chunks).decode("utf-8"),
         )
@@ -272,7 +298,12 @@ def atomic_write_text(
             dir_fd=active.parent_fd,
             follow_symlinks=False,
         )
-        if not matches_pinned_stat(cur_st, active):
+        fd_st = os.fstat(active.file_fd)
+        if not matches_pinned_stat(
+            cur_st,
+            fd_st,
+            active,
+        ):
             raise ValueError(
                 f"agent lockfile changed concurrently before atomic replace: {path}"
             )
@@ -293,7 +324,7 @@ def atomic_write_text(
             except FileNotFoundError:
                 pass
         if owned_pinned:
-            os.close(active.parent_fd)
+            close_pinned_agent_file(active)
 
 
 def matches_expected_versions(
@@ -1831,7 +1862,7 @@ def run_bump(opts: bump_options) -> int:
         try:
             return apply_pinned_agent_bump(pinned, opts)
         finally:
-            os.close(pinned.parent_fd)
+            close_pinned_agent_file(pinned)
     except (
         OSError,
         ValueError,

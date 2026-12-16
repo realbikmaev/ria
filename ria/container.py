@@ -996,6 +996,16 @@ def parse_dockerfile(text: str) -> parsed_dockerfile:
     )
 
 
+def ensure_no_remote_add_sources(sources: Sequence[str], *, label: str) -> None:
+    if not sources:
+        return
+    safe_label = sanitize_terminal_text(label)
+    refs = ", ".join(repr(sanitize_terminal_text(src)) for src in sources)
+    raise ValueError(
+        f"{safe_label} uses forbidden remote ADD source(s): {refs}; fetch assets explicitly inside a pinned build instead"
+    )
+
+
 def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
     """Return unpinned external image refs from directives, `FROM`, `COPY/ADD --from=`, and `RUN --mount=from=`."""
     parsed = parse_dockerfile(text)
@@ -1069,22 +1079,6 @@ def dockerfile_unpinned_refs_text(text: str) -> tuple[str, ...]:
     return tuple(unpinned)
 
 
-def validate_env_key(key: str, *, label: str = "env var") -> str:
-    if not env_key_re.fullmatch(key):
-        raise ValueError(f"invalid {label} name: {key!r}")
-    return key
-
-
-def ensure_no_remote_add_sources(sources: Sequence[str], *, label: str) -> None:
-    if not sources:
-        return
-    safe_label = sanitize_terminal_text(label)
-    refs = ", ".join(repr(sanitize_terminal_text(src)) for src in sources)
-    raise ValueError(
-        f"{safe_label} uses forbidden remote ADD source(s): {refs}; fetch assets explicitly inside a pinned build instead"
-    )
-
-
 def dockerfile_remote_add_sources_text(text: str) -> tuple[str, ...]:
     parsed = parse_dockerfile(text)
     found: list[str] = []
@@ -1109,6 +1103,12 @@ def dockerfile_remote_add_sources_text(text: str) -> tuple[str, ...]:
             )
             found.extend(extract_add_remote_sources(remaining_body))
     return tuple(found)
+
+
+def validate_env_key(key: str, *, label: str = "env var") -> str:
+    if not env_key_re.fullmatch(key):
+        raise ValueError(f"invalid {label} name: {key!r}")
+    return key
 
 
 def is_digest_pinned_ref(ref: str) -> bool:

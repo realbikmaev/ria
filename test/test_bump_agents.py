@@ -778,7 +778,19 @@ def test_bump_agents_http_framing_redirects_urls_and_toctou_custody(
                 pinned=pinned,
             )
     finally:
-        os.close(pinned.parent_fd)
+        bump_agents.close_pinned_agent_file(pinned)
+
+    pinned_inplace = bump_agents.open_pinned_agent_file(lock_file)
+    try:
+        _ = lock_file.write_text("mutated in place\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="changed concurrently"):
+            bump_agents.atomic_write_text(
+                lock_file,
+                "v = 2\n",
+                pinned=pinned_inplace,
+            )
+    finally:
+        bump_agents.close_pinned_agent_file(pinned_inplace)
 
     pinned_ok = bump_agents.open_pinned_agent_file(lock_file)
     try:
@@ -788,5 +800,5 @@ def test_bump_agents_http_framing_redirects_urls_and_toctou_custody(
             pinned=pinned_ok,
         )
     finally:
-        os.close(pinned_ok.parent_fd)
+        bump_agents.close_pinned_agent_file(pinned_ok)
     assert lock_file.read_text(encoding="utf-8") == "v = 3\n"
