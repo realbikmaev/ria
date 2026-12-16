@@ -830,6 +830,29 @@ def is_ignored_task_source_dir(rel: PurePosixPath) -> bool:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class task_source_tree_filter:
+    excluded_solve_rel: PurePosixPath | None = None
+
+    def should_skip_dir(self, rel: PurePosixPath) -> bool:
+        return is_ignored_task_source_dir(rel)
+
+    def should_skip_file(self, name: str, rel: PurePosixPath) -> bool:
+        if is_ignored_task_source_file(name):
+            return True
+        return self.excluded_solve_rel is not None and rel == self.excluded_solve_rel
+
+
+@dataclass(frozen=True, slots=True)
+class env_secret_tree_filter:
+    def should_skip_dir(self, rel: PurePosixPath) -> bool:
+        return is_env_secret_dir(rel)
+
+    def should_skip_file(self, name: str, rel: PurePosixPath) -> bool:
+        _ = rel
+        return is_env_secret_filename(name)
+
+
 def copy_task_source(
     source: task_source,
     *,
@@ -837,9 +860,6 @@ def copy_task_source(
     ria_src_fd: int | None = None,
     excluded_solve_rel: PurePosixPath | None = None,
 ) -> None:
-    def is_excluded_solve(rel: PurePosixPath) -> bool:
-        return excluded_solve_rel is not None and rel == excluded_solve_rel
-
     owned_dst_fd = -1
     try:
         if ria_src_fd is None:
@@ -866,11 +886,9 @@ def copy_task_source(
                         pkg_dst_fd,
                         limits=source_copy_limits,
                         context="task source",
-                        skip_file=is_ignored_task_source_file,
-                        skip_rel_file=is_excluded_solve
-                        if excluded_solve_rel is not None
-                        else None,
-                        skip_dir=is_ignored_task_source_dir,
+                        tree_filter=task_source_tree_filter(
+                            excluded_solve_rel=excluded_solve_rel
+                        ),
                         preserve_exec=True,
                     )
                 finally:
@@ -1183,8 +1201,7 @@ def stage_image_steps(
                                         dst_child_fd,
                                         limits=source_copy_limits,
                                         context="image.copy",
-                                        skip_file=is_env_secret_filename,
-                                        skip_dir=is_env_secret_dir,
+                                        tree_filter=env_secret_tree_filter(),
                                         preserve_exec=True,
                                     )
                                 finally:

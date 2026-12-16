@@ -23,6 +23,176 @@ toml_char_escapes: dict[str, str] = {
 }
 
 
+def format_yaml_scalar(value: object) -> str:
+    match value:
+        case None:
+            return "null"
+        case bool():
+            return "true" if value else "false"
+        case int() | float():
+            return str(value)
+        case str():
+            return json.dumps(value)
+        case _:
+            raise TypeError(f"unsupported YAML scalar type: {type(value).__name__}")
+
+
+def is_yaml_bare_key(text: str) -> bool:
+    return bool(
+        yaml_bare_key_re.fullmatch(text) and text.lower() not in yaml_reserved_keys
+    )
+
+
+def format_yaml_key(key: object) -> str:
+    text = str(key)
+    if is_yaml_bare_key(text):
+        return text
+    return json.dumps(text)
+
+
+def emit_yaml_entry(
+    lines: list[str],
+    prefix: str,
+    key: object,
+    item: object,
+    child_indent: int,
+    *,
+    preserve_null: bool = False,
+) -> None:
+    rendered_key = format_yaml_key(key)
+    match item:
+        case Mapping():
+            sub_map = cast(Mapping[object, object], item)
+            has_entries = (
+                bool(sub_map)
+                if preserve_null
+                else any(v is not None for v in sub_map.values())
+            )
+            if not has_entries:
+                lines.append(f"{prefix}{rendered_key}: {{}}")
+            else:
+                lines.append(f"{prefix}{rendered_key}:")
+                emit_yaml(
+                    lines,
+                    cast(object, sub_map),
+                    child_indent,
+                    preserve_null=preserve_null,
+                )
+        case list() | tuple():
+            seq = cast(Sequence[object], item)
+            if not seq:
+                lines.append(f"{prefix}{rendered_key}: []")
+            else:
+                lines.append(f"{prefix}{rendered_key}:")
+                emit_yaml(
+                    lines,
+                    seq,
+                    child_indent,
+                    preserve_null=preserve_null,
+                )
+        case _:
+            lines.append(f"{prefix}{rendered_key}: {format_yaml_scalar(item)}")
+
+
+def non_null_mapping_entries(
+    mapping: Mapping[object, object],
+) -> list[tuple[object, object]]:
+    return [(k, v) for k, v in mapping.items() if v is not None]
+
+
+def emit_yaml_sequence_mapping(
+    lines: list[str],
+    mapping: Mapping[object, object],
+    indent: int,
+    *,
+    preserve_null: bool = False,
+) -> None:
+    pad = " " * indent
+    entries = (
+        list(mapping.items()) if preserve_null else non_null_mapping_entries(mapping)
+    )
+    if not entries:
+        lines.append(f"{pad}- {{}}")
+        return
+    child_indent = indent + yaml_indent_step * 2
+    first_k, first_v = entries[0]
+    emit_yaml_entry(
+        lines,
+        f"{pad}- ",
+        first_k,
+        first_v,
+        child_indent,
+        preserve_null=preserve_null,
+    )
+    for k, v in entries[1:]:
+        emit_yaml_entry(
+            lines,
+            f"{pad}  ",
+            k,
+            v,
+            child_indent,
+            preserve_null=preserve_null,
+        )
+
+
+def should_emit_yaml_item(item: object, *, preserve_null: bool) -> bool:
+    return preserve_null or item is not None
+
+
+def emit_yaml(
+    lines: list[str],
+    value: object,
+    indent: int,
+    *,
+    preserve_null: bool = False,
+) -> None:
+    pad = " " * indent
+    match value:
+        case Mapping():
+            mapping = cast(Mapping[object, object], value)
+            for key, item in mapping.items():
+                if should_emit_yaml_item(item, preserve_null=preserve_null):
+                    emit_yaml_entry(
+                        lines,
+                        pad,
+                        key,
+                        item,
+                        indent + yaml_indent_step,
+                        preserve_null=preserve_null,
+                    )
+        case list() | tuple():
+            seq = cast(Sequence[object], value)
+            for item in seq:
+                match item:
+                    case Mapping():
+                        emit_yaml_sequence_mapping(
+                            lines,
+                            cast(Mapping[object, object], item),
+                            indent,
+                            preserve_null=preserve_null,
+                        )
+                    case list() | tuple():
+                        seq_item = cast(Sequence[object], item)
+                        if not seq_item:
+                            lines.append(f"{pad}- []")
+                        else:
+                            lines.append(f"{pad}-")
+                            emit_yaml(
+                                lines,
+                                seq_item,
+                                indent + yaml_indent_step,
+                                preserve_null=preserve_null,
+                            )
+                    case _:
+                        lines.append(f"{pad}- {format_yaml_scalar(item)}")
+        case _:
+            lines.append(f"{pad}{format_yaml_scalar(value)}")
+
+
+def is_toml_control_code(code: int) -> bool:
+    return code < toml_ascii_space or code == toml_ascii_del
+
+
 def format_toml_string(value: str) -> str:
     out: list[str] = ['"']
     for ch in value:
@@ -33,7 +203,7 @@ def format_toml_string(value: str) -> str:
         code = ord(ch)
         if toml_surrogate_low <= code <= toml_surrogate_high:
             raise ValueError("TOML string cannot contain UTF-16 surrogate code point")
-        if code < toml_ascii_space or code == toml_ascii_del:
+        if is_toml_control_code(code):
             out.append(f"\\u{code:04x}")
             continue
         out.append(ch)
@@ -73,6 +243,18 @@ def format_toml_value(value: object) -> str:
             return f"{{ {entries} }}"
         case _:
             raise TypeError(f"unsupported TOML value type: {type(value).__name__}")
+
+
+def should_emit_toml_header(
+    emit_header: bool,
+    prefix: tuple[str, ...],
+    scalars: Sequence[object],
+    tables: Sequence[object],
+    arrays_of_tables: Sequence[object],
+) -> bool:
+    return bool(
+        emit_header and prefix and (scalars or (not tables and not arrays_of_tables))
+    )
 
 
 def is_table_array(value: object) -> bool:
@@ -117,7 +299,13 @@ def emit_toml_table(
     emit_header: bool = True,
 ) -> None:
     scalars, tables, arrays_of_tables = partition_toml_entries(data)
-    if emit_header and prefix and (scalars or (not tables and not arrays_of_tables)):
+    if should_emit_toml_header(
+        emit_header,
+        prefix,
+        scalars,
+        tables,
+        arrays_of_tables,
+    ):
         if lines:
             lines.append("")
         header = ".".join(format_toml_key(part) for part in prefix)
@@ -131,167 +319,38 @@ def emit_toml_table(
             if lines:
                 lines.append("")
             lines.append(f"[[{header}]]")
-            emit_toml_table(lines, item, array_prefix, emit_header=False)
-    for key, sub in tables:
-        emit_toml_table(lines, sub, (*prefix, key))
-
-
-def dump_toml(data: Mapping[str, object]) -> str:
-    """Serialize a nested mapping to deterministic TOML text."""
-    lines: list[str] = []
-    emit_toml_table(lines, data, ())
-    return "\n".join(lines) + "\n"
-
-
-def format_yaml_scalar(value: object) -> str:
-    match value:
-        case None:
-            return "null"
-        case bool():
-            return "true" if value else "false"
-        case int() | float():
-            return str(value)
-        case str():
-            return json.dumps(value)
-        case _:
-            raise TypeError(f"unsupported YAML scalar type: {type(value).__name__}")
-
-
-def format_yaml_key(key: object) -> str:
-    text = str(key)
-    if yaml_bare_key_re.fullmatch(text) and text.lower() not in yaml_reserved_keys:
-        return text
-    return json.dumps(text)
-
-
-def emit_yaml_entry(
-    lines: list[str],
-    prefix: str,
-    key: object,
-    item: object,
-    child_indent: int,
-    *,
-    preserve_null: bool = False,
-) -> None:
-    rendered_key = format_yaml_key(key)
-    match item:
-        case Mapping():
-            sub_map = cast(Mapping[object, object], item)
-            has_entries = (
-                bool(sub_map)
-                if preserve_null
-                else any(v is not None for v in sub_map.values())
+            emit_toml_table(
+                lines,
+                item,
+                array_prefix,
+                emit_header=False,
             )
-            if not has_entries:
-                lines.append(f"{prefix}{rendered_key}: {{}}")
-            else:
-                lines.append(f"{prefix}{rendered_key}:")
-                emit_yaml(
-                    lines,
-                    cast(object, sub_map),
-                    child_indent,
-                    preserve_null=preserve_null,
-                )
-        case list() | tuple():
-            seq = cast(Sequence[object], item)
-            if not seq:
-                lines.append(f"{prefix}{rendered_key}: []")
-            else:
-                lines.append(f"{prefix}{rendered_key}:")
-                emit_yaml(lines, seq, child_indent, preserve_null=preserve_null)
-        case _:
-            lines.append(f"{prefix}{rendered_key}: {format_yaml_scalar(item)}")
-
-
-def emit_yaml_sequence_mapping(
-    lines: list[str],
-    mapping: Mapping[object, object],
-    indent: int,
-    *,
-    preserve_null: bool = False,
-) -> None:
-    pad = " " * indent
-    entries = (
-        list(mapping.items())
-        if preserve_null
-        else [(k, v) for k, v in mapping.items() if v is not None]
-    )
-    if not entries:
-        lines.append(f"{pad}- {{}}")
-        return
-    child_indent = indent + yaml_indent_step * 2
-    first_k, first_v = entries[0]
-    emit_yaml_entry(
-        lines,
-        f"{pad}- ",
-        first_k,
-        first_v,
-        child_indent,
-        preserve_null=preserve_null,
-    )
-    for k, v in entries[1:]:
-        emit_yaml_entry(
+    for key, sub in tables:
+        emit_toml_table(
             lines,
-            f"{pad}  ",
-            k,
-            v,
-            child_indent,
-            preserve_null=preserve_null,
+            sub,
+            (*prefix, key),
         )
-
-
-def emit_yaml(
-    lines: list[str],
-    value: object,
-    indent: int,
-    *,
-    preserve_null: bool = False,
-) -> None:
-    pad = " " * indent
-    match value:
-        case Mapping():
-            mapping = cast(Mapping[object, object], value)
-            for key, item in mapping.items():
-                if preserve_null or item is not None:
-                    emit_yaml_entry(
-                        lines,
-                        pad,
-                        key,
-                        item,
-                        indent + yaml_indent_step,
-                        preserve_null=preserve_null,
-                    )
-        case list() | tuple():
-            seq = cast(Sequence[object], value)
-            for item in seq:
-                match item:
-                    case Mapping():
-                        emit_yaml_sequence_mapping(
-                            lines,
-                            cast(Mapping[object, object], item),
-                            indent,
-                            preserve_null=preserve_null,
-                        )
-                    case list() | tuple():
-                        seq_item = cast(Sequence[object], item)
-                        if not seq_item:
-                            lines.append(f"{pad}- []")
-                        else:
-                            lines.append(f"{pad}-")
-                            emit_yaml(
-                                lines,
-                                seq_item,
-                                indent + yaml_indent_step,
-                                preserve_null=preserve_null,
-                            )
-                    case _:
-                        lines.append(f"{pad}- {format_yaml_scalar(item)}")
-        case _:
-            lines.append(f"{pad}{format_yaml_scalar(value)}")
 
 
 def dump_yaml(data: Mapping[str, object], *, preserve_null: bool = False) -> str:
     """Serialize a nested mapping to clean YAML (used for docker-compose.yaml)."""
     lines: list[str] = []
-    emit_yaml(lines, data, 0, preserve_null=preserve_null)
+    emit_yaml(
+        lines,
+        data,
+        0,
+        preserve_null=preserve_null,
+    )
+    return "\n".join(lines) + "\n"
+
+
+def dump_toml(data: Mapping[str, object]) -> str:
+    """Serialize a nested mapping to deterministic TOML text."""
+    lines: list[str] = []
+    emit_toml_table(
+        lines,
+        data,
+        (),
+    )
     return "\n".join(lines) + "\n"

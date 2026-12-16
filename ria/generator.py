@@ -29,17 +29,14 @@ class pruner[T: task_template](Protocol):
     def __call__(self, tasks: list[T]) -> Sequence[T]: ...
 
 
-def clean_error(err: ValidationError) -> str:
-    reasons: list[str] = []
-    for item in err.errors():
-        msg = item["msg"]
-        for prefix in pydantic_error_prefixes:
-            if msg.startswith(prefix):
-                msg = msg.removeprefix(prefix)
-                break
-        if msg not in reasons:
-            reasons.append(msg)
-    return "; ".join(reasons)
+def reject_duplicate_task_ids[T: task_template](
+    items: Sequence[T], *, context: str
+) -> None:
+    seen: set[str] = set()
+    for item in items:
+        if item.id in seen:
+            raise ValueError(f"duplicate task id {item.id!r} {context}")
+        seen.add(item.id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,20 +60,71 @@ class generator[T]:
         return "\n".join(lines)
 
 
-def validate_knobs(
-    cls: type[task_template],
-    axis_fields: Sequence[tuple[str, type[axis]]],
-    knobs: Mapping[str, object],
-) -> None:
-    axis_names = {name for name, _ in axis_fields}
-    unknown = sorted(set(knobs) - cls.field_names())
-    if unknown:
-        raise ValueError(f"unknown knob(s) for {cls.__name__}: {', '.join(unknown)}")
-    overlap = sorted(set(knobs) & axis_names)
-    if overlap:
-        raise ValueError(
-            f"cannot pass axis field(s) as knobs for {cls.__name__}: {', '.join(overlap)}"
+def apply_optional_pruner[T: task_template](
+    cls: type[T],
+    valid: Sequence[T],
+    *,
+    prune: bool,
+) -> list[T]:
+    prune_fn = (
+        cast(
+            pruner[T] | None,
+            getattr(
+                cls,
+                "prune",
+                None,
+            ),
         )
+        if prune
+        else None
+    )
+    tasks = list(prune_fn(list(valid))) if prune_fn is not None else list(valid)
+    reject_duplicate_task_ids(tasks, context=f"after {cls.__name__}.prune()")
+    return tasks
+
+
+def clean_error(err: ValidationError) -> str:
+    reasons: list[str] = []
+    for item in err.errors():
+        msg = item["msg"]
+        for prefix in pydantic_error_prefixes:
+            if msg.startswith(prefix):
+                msg = msg.removeprefix(prefix)
+                break
+        if msg not in reasons:
+            reasons.append(msg)
+    return "; ".join(reasons)
+
+
+def expand_and_validate_grid[T: task_template](
+    cls: type[T],
+    axis_fields: Sequence[tuple[str, type[axis]]],
+    domains: Sequence[Sequence[axis]],
+    knobs: Mapping[str, object],
+) -> tuple[int, list[T], dict[str, int]]:
+    names = [name for name, _ in axis_fields]
+    valid: list[T] = []
+    counts: Counter[str] = Counter()
+    total = 0
+    for values in product(*domains):
+        total += 1
+        payload: dict[str, object] = {
+            **knobs,
+            **dict(
+                zip(
+                    names,
+                    values,
+                    strict=True,
+                )
+            ),
+        }
+        try:
+            valid.append(cls.model_validate(payload))
+        except ValidationError as err:
+            counts[clean_error(err)] += 1
+    reject_duplicate_task_ids(valid, context=f"in {cls.__name__}")
+    sorted_invalid = dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
+    return total, valid, sorted_invalid
 
 
 def collect_axis_domains(
@@ -94,45 +142,20 @@ def collect_axis_domains(
     return domains
 
 
-def reject_duplicate_task_ids[T: task_template](
-    items: Sequence[T], *, context: str
-) -> None:
-    seen: set[str] = set()
-    for item in items:
-        if item.id in seen:
-            raise ValueError(f"duplicate task id {item.id!r} {context}")
-        seen.add(item.id)
-
-
-def expand_and_validate_grid[T: task_template](
-    cls: type[T],
+def validate_knobs(
+    cls: type[task_template],
     axis_fields: Sequence[tuple[str, type[axis]]],
-    domains: Sequence[Sequence[axis]],
     knobs: Mapping[str, object],
-) -> tuple[int, list[T], dict[str, int]]:
-    names = [name for name, _ in axis_fields]
-    valid: list[T] = []
-    counts: Counter[str] = Counter()
-    total = 0
-    for values in product(*domains):
-        total += 1
-        payload: dict[str, object] = {**knobs, **dict(zip(names, values, strict=True))}
-        try:
-            valid.append(cls.model_validate(payload))
-        except ValidationError as err:
-            counts[clean_error(err)] += 1
-    reject_duplicate_task_ids(valid, context=f"in {cls.__name__}")
-    sorted_invalid = dict(sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])))
-    return total, valid, sorted_invalid
-
-
-def apply_optional_pruner[T: task_template](
-    cls: type[T], valid: Sequence[T], *, prune: bool
-) -> list[T]:
-    prune_fn = cast(pruner[T] | None, getattr(cls, "prune", None)) if prune else None
-    tasks = list(prune_fn(list(valid))) if prune_fn is not None else list(valid)
-    reject_duplicate_task_ids(tasks, context=f"after {cls.__name__}.prune()")
-    return tasks
+) -> None:
+    axis_names = {name for name, _ in axis_fields}
+    unknown = sorted(set(knobs) - cls.field_names())
+    if unknown:
+        raise ValueError(f"unknown knob(s) for {cls.__name__}: {', '.join(unknown)}")
+    overlap = sorted(set(knobs) & axis_names)
+    if overlap:
+        raise ValueError(
+            f"cannot pass axis field(s) as knobs for {cls.__name__}: {', '.join(overlap)}"
+        )
 
 
 def generate_tasks[T: task_template](
@@ -142,12 +165,23 @@ def generate_tasks[T: task_template](
     **knobs: object,
 ) -> generator[T]:
     axis_fields = cls.axis_fields()
-    validate_knobs(cls, axis_fields, knobs)
+    validate_knobs(
+        cls,
+        axis_fields,
+        knobs,
+    )
     domains = collect_axis_domains(cls, axis_fields)
     total, valid, sorted_invalid = expand_and_validate_grid(
-        cls, axis_fields, domains, knobs
+        cls,
+        axis_fields,
+        domains,
+        knobs,
     )
-    tasks = apply_optional_pruner(cls, valid, prune=prune)
+    tasks = apply_optional_pruner(
+        cls,
+        valid,
+        prune=prune,
+    )
     return generator(
         template=cls.__name__,
         total=total,

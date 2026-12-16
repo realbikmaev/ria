@@ -6319,7 +6319,6 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
 
     from ria.agy_oauth import (
         build_antigravity_oauth_cls,
-        cached_oauth_cls,
         no_python_sentinel,
         read_attr,
         render_pinned_token_action_command,
@@ -6519,7 +6518,7 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
         sys.modules, "harbor.agents.installed.antigravity_cli", fake_agy
     )
     monkeypatch.setitem(sys.modules, "harbor.agents.installed.base", fake_base_mod)
-    cached_oauth_cls.clear()
+    build_antigravity_oauth_cls.cache_clear()
 
     host_tok = tmp_path / "host_oauth_tok"
     _ = host_tok.write_text('{"token":{}}\n', encoding="utf-8")
@@ -6565,7 +6564,7 @@ def test_agy_oauth_identity_custody_cleanup_order_and_empty_metadata_ria(
     )
     assert cleanup_idx < collect_idx
 
-    cached_oauth_cls.clear()
+    build_antigravity_oauth_cls.cache_clear()
 
     project = init_project("sdpa", into=tmp_path)
     empty_ria_task = write_minimal_task(

@@ -4,9 +4,9 @@ import pwd
 import shutil
 import socket
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
-from typing import cast
+from typing import cast, final
 
 import pytest
 
@@ -159,26 +159,36 @@ def test_copy_tree_checked_dirfd_resists_mid_walk_parent_symlink_swap(
     _ = (sub / "a.txt").write_text("safe-a", encoding="utf-8")
     _ = (sub / "b.txt").write_text("safe-b", encoding="utf-8")
 
-    swapped = False
+    @final
+    class swap_parent_dir_filter:
+        __slots__ = ("swapped",)
 
-    def swap_parent_dir_mid_walk(name: str) -> bool:
-        nonlocal swapped
-        if name == "a.txt" and not swapped:
-            swapped = True
-            moved = tmp_path / "moved_sub"
-            _ = shutil.move(str(sub), str(moved))
-            os.symlink(outside, sub)
-        return False
+        def __init__(self) -> None:
+            self.swapped: bool = False
 
+        def should_skip_dir(self, rel: PurePosixPath) -> bool:
+            _ = rel
+            return False
+
+        def should_skip_file(self, name: str, rel: PurePosixPath) -> bool:
+            _ = rel
+            if name == "a.txt" and not self.swapped:
+                self.swapped = True
+                moved = tmp_path / "moved_sub"
+                _ = shutil.move(str(sub), str(moved))
+                os.symlink(outside, sub)
+            return False
+
+    swap_filter = swap_parent_dir_filter()
     dst = tmp_path / "dst"
     copy_tree_checked(
         src,
         dst,
         limits=tree_limits(max_depth=4, max_files=16, max_dirs=8, max_bytes=4096),
         context="task tree",
-        skip_file=swap_parent_dir_mid_walk,
+        tree_filter=swap_filter,
     )
-    assert swapped is True
+    assert swap_filter.swapped is True
     assert (dst / "sub" / "a.txt").read_text(encoding="utf-8") == "safe-a"
     assert (dst / "sub" / "b.txt").read_text(encoding="utf-8") == "safe-b"
 

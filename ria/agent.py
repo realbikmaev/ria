@@ -129,67 +129,39 @@ agent_lock: dict[agent_name, agent_spec] = {
 detect_arch_libc_sh = 'arch="$(uname -m)"; if [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 || true) | grep -qi musl; then libc=musl; else libc=glibc; fi'
 
 
-def format_baked_agent_spec(name: agent_name) -> str:
-    spec = agent_lock[name]
-    if spec.version is None:
-        return spec.name
-    return f"{spec.name}@{spec.version}"
+def is_missing_agent_version(spec: agent_spec, sep: str) -> bool:
+    return spec.version is not None and not sep
 
 
-def parse_baked_agent_specs(entries: Sequence[str]) -> dict[str, str | None]:
-    baked: dict[str, str | None] = {}
-    valid_names = {item.value for item in agent_name}
-    for entry in entries:
-        cleaned = entry.strip()
-        if not cleaned:
-            raise ValueError("empty entry in metadata.ria.agents")
-        name, sep, version = cleaned.partition("@")
-        if not name or (sep and not version) or name not in valid_names:
-            raise ValueError(f"invalid metadata.ria.agents entry: {entry!r}")
-        if name in baked:
-            raise ValueError(f"duplicate agent in metadata.ria.agents: {name!r}")
-        spec = agent_lock[agent_name(name)]
-        if spec.version is None and sep:
-            raise ValueError(
-                f"agent {name!r} in metadata.ria.agents cannot declare a version: {entry!r}"
-            )
-        if spec.version is not None and not sep:
-            raise ValueError(
-                f"agent {name!r} in metadata.ria.agents must pin a version: {entry!r}"
-            )
-        baked[name] = version if sep else None
-    return baked
+def has_forbidden_agent_version(spec: agent_spec, sep: str) -> bool:
+    return spec.version is None and bool(sep)
 
 
-def strip_digest_ref_tag(ref: str) -> str:
-    if "@sha256:" not in ref:
-        return ref
-    name, digest = ref.split("@", 1)
-    slash_idx = name.rfind("/")
-    colon_idx = name.rfind(":")
-    if colon_idx > slash_idx:
-        name = name[:colon_idx]
-    return f"{name}@{digest}"
+def is_invalid_baked_agent_entry(
+    name: str,
+    sep: str,
+    version: str,
+    valid_names: set[str],
+) -> bool:
+    return not name or (bool(sep) and not version) or name not in valid_names
 
 
-def has_native_agent_binaries(agents: Sequence[agent_name]) -> bool:
-    return any(agent_lock[name].binary is not None for name in agents)
-
-
-def render_claude_code_fetch_run() -> str:
+def render_antigravity_fetch_run() -> str:
     cases = " ".join(
-        f'{arch}:{libc}) plat="{plat}"; sha="{sha}" ;;'
-        for (arch, libc), (plat, sha) in claude_code_sha256.items()
+        f'{arch}:{libc}) target="{target}"; sha="{sha}"; bin_sha="{antigravity_binary_sha256[(arch, libc)]}" ;;'
+        for (arch, libc), (target, sha) in antigravity_sha256.items()
     )
-    url = f"https://downloads.claude.ai/claude-code-releases/{claude_code_version}/${{plat}}/claude"
+    url = f"https://github.com/google-antigravity/antigravity-cli/releases/download/{antigravity_version}/agy_cli_linux_${{target}}.tar.gz"
     steps = [
         "set -eu",
         detect_arch_libc_sh,
         f'case "${{arch}}:${{libc}}" in {cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac',
-        f'curl -fsSL "{url}" -o /tmp/claude',
-        "printf '%s  %s\\n' \"$sha\" /tmp/claude | sha256sum -c -",
-        f"install -m 0755 /tmp/claude {agent_stage_bin_dir}/claude",
-        "rm -f /tmp/claude",
+        f'curl -fsSL "{url}" -o /tmp/agy.tar.gz',
+        "printf '%s  %s\\n' \"$sha\" /tmp/agy.tar.gz | sha256sum -c -",
+        "tar -xzf /tmp/agy.tar.gz -C /tmp antigravity",
+        "printf '%s  %s\\n' \"$bin_sha\" /tmp/antigravity | sha256sum -c -",
+        f"install -m 0755 /tmp/antigravity {agent_stage_bin_dir}/agy",
+        "rm -f /tmp/agy.tar.gz /tmp/antigravity",
     ]
     return "RUN " + "; ".join(steps)
 
@@ -215,96 +187,33 @@ def render_codex_fetch_run() -> str:
     return "RUN " + "; ".join(steps)
 
 
-def render_antigravity_fetch_run() -> str:
+def render_claude_code_fetch_run() -> str:
     cases = " ".join(
-        f'{arch}:{libc}) target="{target}"; sha="{sha}"; bin_sha="{antigravity_binary_sha256[(arch, libc)]}" ;;'
-        for (arch, libc), (target, sha) in antigravity_sha256.items()
+        f'{arch}:{libc}) plat="{plat}"; sha="{sha}" ;;'
+        for (arch, libc), (plat, sha) in claude_code_sha256.items()
     )
-    url = f"https://github.com/google-antigravity/antigravity-cli/releases/download/{antigravity_version}/agy_cli_linux_${{target}}.tar.gz"
+    url = f"https://downloads.claude.ai/claude-code-releases/{claude_code_version}/${{plat}}/claude"
     steps = [
         "set -eu",
         detect_arch_libc_sh,
         f'case "${{arch}}:${{libc}}" in {cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac',
-        f'curl -fsSL "{url}" -o /tmp/agy.tar.gz',
-        "printf '%s  %s\\n' \"$sha\" /tmp/agy.tar.gz | sha256sum -c -",
-        "tar -xzf /tmp/agy.tar.gz -C /tmp antigravity",
-        "printf '%s  %s\\n' \"$bin_sha\" /tmp/antigravity | sha256sum -c -",
-        f"install -m 0755 /tmp/antigravity {agent_stage_bin_dir}/agy",
-        "rm -f /tmp/agy.tar.gz /tmp/antigravity",
+        f'curl -fsSL "{url}" -o /tmp/claude',
+        "printf '%s  %s\\n' \"$sha\" /tmp/claude | sha256sum -c -",
+        f"install -m 0755 /tmp/claude {agent_stage_bin_dir}/claude",
+        "rm -f /tmp/claude",
     ]
     return "RUN " + "; ".join(steps)
 
 
-def render_agent_fetch_stage(base_ref: str, agents: Sequence[agent_name]) -> list[str]:
-    if not has_native_agent_binaries(agents):
-        return []
-    tagless = strip_digest_ref_tag(base_ref)
-    setup_fetch = "; ".join(
-        [
-            "set -eu",
-            f"mkdir -p {agent_stage_bin_dir}",
-            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates; else echo 'unsupported package manager' >&2; exit 1; fi",
-        ]
-    )
-    lines = [
-        f"FROM {tagless} AS {agent_stage_name}",
-        f"RUN {setup_fetch}",
-    ]
-    for name in agents:
-        match name:
-            case agent_name.claude_code:
-                lines.append(render_claude_code_fetch_run())
-            case agent_name.codex:
-                lines.append(render_codex_fetch_run())
-            case agent_name.antigravity_cli:
-                lines.append(render_antigravity_fetch_run())
-            case agent_name.terminus_2:
-                pass
-    return lines
-
-
-def render_agent_runtime_layers(agents: Sequence[agent_name]) -> list[str]:
-    if not agents:
-        return []
-    pkgs: list[str] = list(base_agent_apt_packages)
-    for name in agents:
-        for pkg in agent_lock[name].runtime_apt:
-            if pkg not in pkgs:
-                pkgs.append(pkg)
-    quoted_pkgs = " ".join(shlex.quote(pkg) for pkg in pkgs)
-    lines = [
-        f"RUN if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends -- {quoted_pkgs} && rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache -- {quoted_pkgs}; else echo 'unsupported package manager' >&2; exit 1; fi"
-    ]
-    for name in agents:
-        binary = agent_lock[name].binary
-        if binary is not None:
-            lines.append(
-                f"COPY --from={agent_stage_name} {agent_stage_bin_dir}/{binary} {runtime_bin_dir}/{binary}"
-            )
-    if "antigravity-cli" in agents:
-        lines.append('ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"')
-    return lines
-
-
-def render_agent_post_user_layers(
-    agents: Sequence[agent_name], user: str | int
-) -> list[str]:
-    if "antigravity-cli" not in agents:
-        return []
-    user_token = str(user).partition(":")[0]
-    quoted = shlex.quote(user_token)
-    steps = [
-        "set -eu",
-        f'ria_pw="$(getent passwd {quoted})"',
-        'ria_uid="$(printf \'%s\' "$ria_pw" | cut -d: -f3)"',
-        'ria_gid="$(printf \'%s\' "$ria_pw" | cut -d: -f4)"',
-        'ria_home="$(printf \'%s\' "$ria_pw" | cut -d: -f6)"',
-        'test -n "$ria_uid" && test -n "$ria_gid" && test -n "$ria_home" && test "$ria_home" != "/" && test "$ria_home" != "/nonexistent" && test -d "$ria_home"',
-        'mkdir -p "$ria_home/.local/bin"',
-        f'ln -sf {runtime_bin_dir}/agy "$ria_home/.local/bin/agy"',
-        'chown -h "$ria_uid:$ria_gid" "$ria_home/.local" "$ria_home/.local/bin" "$ria_home/.local/bin/agy"',
-    ]
-    return ["RUN " + "; ".join(steps)]
+def strip_digest_ref_tag(ref: str) -> str:
+    if "@sha256:" not in ref:
+        return ref
+    name, digest = ref.split("@", 1)
+    slash_idx = name.rfind("/")
+    colon_idx = name.rfind(":")
+    if colon_idx > slash_idx:
+        name = name[:colon_idx]
+    return f"{name}@{digest}"
 
 
 def render_agent_binary_attestation_script(
@@ -427,6 +336,108 @@ test "$seen_bin" -eq 1
 test "$(command -v {bin_name})" = {shlex.quote(bin_path)}"""
 
 
+def parse_baked_agent_specs(entries: Sequence[str]) -> dict[str, str | None]:
+    baked: dict[str, str | None] = {}
+    valid_names = {item.value for item in agent_name}
+    for entry in entries:
+        cleaned = entry.strip()
+        if not cleaned:
+            raise ValueError("empty entry in metadata.ria.agents")
+        name, sep, version = cleaned.partition("@")
+        if is_invalid_baked_agent_entry(
+            name,
+            sep,
+            version,
+            valid_names,
+        ):
+            raise ValueError(f"invalid metadata.ria.agents entry: {entry!r}")
+        if name in baked:
+            raise ValueError(f"duplicate agent in metadata.ria.agents: {name!r}")
+        spec = agent_lock[agent_name(name)]
+        if has_forbidden_agent_version(spec, sep):
+            raise ValueError(
+                f"agent {name!r} in metadata.ria.agents cannot declare a version: {entry!r}"
+            )
+        if is_missing_agent_version(spec, sep):
+            raise ValueError(
+                f"agent {name!r} in metadata.ria.agents must pin a version: {entry!r}"
+            )
+        baked[name] = version if sep else None
+    return baked
+
+
+def render_agent_runtime_layers(agents: Sequence[agent_name]) -> list[str]:
+    if not agents:
+        return []
+    pkgs: list[str] = list(base_agent_apt_packages)
+    for name in agents:
+        for pkg in agent_lock[name].runtime_apt:
+            if pkg not in pkgs:
+                pkgs.append(pkg)
+    quoted_pkgs = " ".join(shlex.quote(pkg) for pkg in pkgs)
+    lines = [
+        f"RUN if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends -- {quoted_pkgs} && rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache -- {quoted_pkgs}; else echo 'unsupported package manager' >&2; exit 1; fi"
+    ]
+    for name in agents:
+        binary = agent_lock[name].binary
+        if binary is not None:
+            lines.append(
+                f"COPY --from={agent_stage_name} {agent_stage_bin_dir}/{binary} {runtime_bin_dir}/{binary}"
+            )
+    if "antigravity-cli" in agents:
+        lines.append('ENV AGY_CLI_DISABLE_AUTO_UPDATE="true"')
+    return lines
+
+
+def render_agent_post_user_layers(
+    agents: Sequence[agent_name], user: str | int
+) -> list[str]:
+    if "antigravity-cli" not in agents:
+        return []
+    user_token = str(user).partition(":")[0]
+    quoted = shlex.quote(user_token)
+    steps = [
+        "set -eu",
+        f'ria_pw="$(getent passwd {quoted})"',
+        'ria_uid="$(printf \'%s\' "$ria_pw" | cut -d: -f3)"',
+        'ria_gid="$(printf \'%s\' "$ria_pw" | cut -d: -f4)"',
+        'ria_home="$(printf \'%s\' "$ria_pw" | cut -d: -f6)"',
+        'test -n "$ria_uid" && test -n "$ria_gid" && test -n "$ria_home" && test "$ria_home" != "/" && test "$ria_home" != "/nonexistent" && test -d "$ria_home"',
+        'mkdir -p "$ria_home/.local/bin"',
+        f'ln -sf {runtime_bin_dir}/agy "$ria_home/.local/bin/agy"',
+        'chown -h "$ria_uid:$ria_gid" "$ria_home/.local" "$ria_home/.local/bin" "$ria_home/.local/bin/agy"',
+    ]
+    return ["RUN " + "; ".join(steps)]
+
+
+def render_agent_fetch_stage(base_ref: str, agents: Sequence[agent_name]) -> list[str]:
+    if not has_native_agent_binaries(agents):
+        return []
+    tagless = strip_digest_ref_tag(base_ref)
+    setup_fetch = "; ".join(
+        [
+            "set -eu",
+            f"mkdir -p {agent_stage_bin_dir}",
+            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates; else echo 'unsupported package manager' >&2; exit 1; fi",
+        ]
+    )
+    lines = [
+        f"FROM {tagless} AS {agent_stage_name}",
+        f"RUN {setup_fetch}",
+    ]
+    for name in agents:
+        match name:
+            case agent_name.claude_code:
+                lines.append(render_claude_code_fetch_run())
+            case agent_name.codex:
+                lines.append(render_codex_fetch_run())
+            case agent_name.antigravity_cli:
+                lines.append(render_antigravity_fetch_run())
+            case agent_name.terminus_2:
+                pass
+    return lines
+
+
 def render_agent_attestation_dockerfile_layers(
     name: agent_name,
     *,
@@ -434,9 +445,22 @@ def render_agent_attestation_dockerfile_layers(
     hc_ria_bin: str,
 ) -> list[str]:
     script = render_agent_binary_attestation_script(
-        name, agent_user=agent_user, hc_ria_bin=hc_ria_bin
+        name,
+        agent_user=agent_user,
+        hc_ria_bin=hc_ria_bin,
     )
     return [
         "USER root",
         f"RUN {json.dumps(['/bin/sh', '-ec', script])}",
     ]
+
+
+def has_native_agent_binaries(agents: Sequence[agent_name]) -> bool:
+    return any(agent_lock[name].binary is not None for name in agents)
+
+
+def format_baked_agent_spec(name: agent_name) -> str:
+    spec = agent_lock[name]
+    if spec.version is None:
+        return spec.name
+    return f"{spec.name}@{spec.version}"

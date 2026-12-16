@@ -50,6 +50,7 @@ from ria.fs import (
     read_regular_text,
     remove_tree_at_fd,
     task_id_from_toml,
+    tree_copy_filter,
     tree_limits,
     validate_task_id,
     write_regular_text_pinned,
@@ -109,18 +110,36 @@ class ac_node:
     hit_key: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class qa_tree_filter:
+    skip_env_files: bool = False
+    skip_qa_mirror_dirs: bool = False
+
+    def should_skip_dir(self, rel: PurePosixPath) -> bool:
+        return self.skip_qa_mirror_dirs and is_skipped_qa_mirror_dir(rel)
+
+    def should_skip_file(self, name: str, rel: PurePosixPath) -> bool:
+        _ = rel
+        return self.skip_env_files and is_env_secret_filename(name)
+
+
 def copy_task_tree_from_fd(
     src_fd: int,
     dst: Path,
     *,
     skip_env_files: bool = False,
-    skip_dir: Callable[[PurePosixPath], bool] | None = None,
+    tree_filter: tree_copy_filter | None = None,
     max_depth: int = max_task_tree_depth,
     max_files: int = max_task_tree_files,
     max_dirs: int = max_task_tree_dirs,
     max_bytes: int = max_task_tree_bytes,
 ) -> None:
     """Copy a task directory from an already-pinned directory fd without following symlinks."""
+    active_filter = (
+        tree_filter
+        if tree_filter is not None
+        else (qa_tree_filter(skip_env_files=True) if skip_env_files else None)
+    )
     copy_dir_fd_checked(
         src_fd,
         dst,
@@ -131,8 +150,7 @@ def copy_task_tree_from_fd(
             max_bytes=max_bytes,
         ),
         context="task tree",
-        skip_file=is_env_secret_filename if skip_env_files else None,
-        skip_dir=skip_dir,
+        tree_filter=active_filter,
         preserve_exec=True,
     )
 
@@ -142,7 +160,7 @@ def copy_task_tree_safe(
     dst: Path,
     *,
     skip_env_files: bool = False,
-    skip_dir: Callable[[PurePosixPath], bool] | None = None,
+    tree_filter: tree_copy_filter | None = None,
     max_depth: int = max_task_tree_depth,
     max_files: int = max_task_tree_files,
     max_dirs: int = max_task_tree_dirs,
@@ -152,6 +170,11 @@ def copy_task_tree_safe(
     src_st = os.lstat(src)
     if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
         raise ValueError(f"task source must be a regular directory: {src}")
+    active_filter = (
+        tree_filter
+        if tree_filter is not None
+        else (qa_tree_filter(skip_env_files=True) if skip_env_files else None)
+    )
     copy_tree_checked(
         src,
         dst,
@@ -162,8 +185,7 @@ def copy_task_tree_safe(
             max_bytes=max_bytes,
         ),
         context="task tree",
-        skip_file=is_env_secret_filename if skip_env_files else None,
-        skip_dir=skip_dir,
+        tree_filter=active_filter,
         preserve_exec=True,
     )
 
@@ -2067,8 +2089,10 @@ def mirror_task_without_secrets(resolved_dst: Path) -> Path:
     copy_task_tree_safe(
         resolved_dst,
         snapshot_dir,
-        skip_env_files=True,
-        skip_dir=is_skipped_qa_mirror_dir,
+        tree_filter=qa_tree_filter(
+            skip_env_files=True,
+            skip_qa_mirror_dirs=True,
+        ),
     )
     toml_secrets = redact_mirror_task_toml_secrets(snapshot_dir)
     config_secrets = redact_mirror_config_json_secrets(snapshot_dir)
@@ -2362,8 +2386,7 @@ def stage_qa_task(
                         max_bytes=max_task_tree_bytes,
                     ),
                     context="task tree",
-                    skip_file=None,
-                    skip_dir=None,
+                    tree_filter=None,
                     preserve_exec=True,
                 )
 

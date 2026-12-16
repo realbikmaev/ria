@@ -3,6 +3,7 @@ import os
 import posixpath
 import shlex
 from collections.abc import Awaitable, Callable
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import cast
 
@@ -36,10 +37,84 @@ agy_unset_env_names: tuple[str, ...] = (
     "NODE_TLS_REJECT_UNAUTHORIZED",
 )
 
-cached_oauth_cls: dict[str, type] = {}
 root_safe_path_prefix = "PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH"
 oauth_token_filename = "antigravity-oauth-token"
 no_python_sentinel = "__RIA_NO_PYTHON__"
+identity_field_count = 3
+min_agent_uid = 1000
+nobody_uid = 65534
+ascii_space = 32
+ascii_del = 127
+sha256_hex_len = 64
+valid_agy_arches = frozenset({"x86_64", "aarch64"})
+valid_agy_libcs = frozenset({"glibc", "musl"})
+valid_google_providers = frozenset({None, "google", "gemini"})
+oauth_export_names = frozenset({"AntigravityOAuthCli", "antigravity_oauth_cli"})
+
+
+def render_pre_upload_agy_attest_command(
+    expected_sha256: dict[tuple[str, str], str], *, remote_home: str
+) -> str:
+    cases = " ".join(
+        f'{arch}:{libc}) sha="{sha}" ;;'
+        for (arch, libc), sha in expected_sha256.items()
+    )
+    quoted_home = shlex.quote(remote_home.rstrip("/"))
+    return "; ".join(
+        [
+            root_safe_path_prefix,
+            "set -eu",
+            "test -f /usr/local/bin/agy && test ! -L /usr/local/bin/agy",
+            "st=\"$(stat -c '%u %g %a %h' /usr/local/bin/agy)\"",
+            "set -- $st",
+            'test "$1" -eq 0 && test "$2" -eq 0 && test "$3" = "755" && test "$4" -eq 1',
+            f'test -L {quoted_home}/.local/bin/agy && test "$(readlink {quoted_home}/.local/bin/agy)" = "/usr/local/bin/agy"',
+            'arch="$(uname -m)"; if [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 || true) | grep -qi musl; then libc=musl; else libc=glibc; fi',
+            f'case "${{arch}}:${{libc}}" in {cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac',
+            "printf '%s  %s\\n' \"$sha\" /usr/local/bin/agy | sha256sum -c -",
+        ]
+    )
+
+
+def is_valid_agy_sha_entry(
+    sep: str,
+    colon: str,
+    arch: str,
+    libc: str,
+    sha: str,
+) -> bool:
+    return (
+        bool(sep)
+        and bool(colon)
+        and arch in valid_agy_arches
+        and libc in valid_agy_libcs
+        and len(sha) == sha256_hex_len
+        and all(ch in "0123456789abcdef" for ch in sha)
+    )
+
+
+def parse_expected_agy_binary_sha256(raw: str) -> dict[tuple[str, str], str]:
+    parsed: dict[tuple[str, str], str] = {}
+    for item in raw.split(","):
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        target_key, sep, sha = cleaned.partition("=")
+        arch, colon, libc = target_key.partition(":")
+        if not is_valid_agy_sha_entry(
+            sep,
+            colon,
+            arch,
+            libc,
+            sha,
+        ):
+            raise ValueError(f"invalid RIA_AGY_BINARY_SHA256 entry: {cleaned!r}")
+        parsed[(arch, libc)] = sha
+    return parsed
+
+
+def read_attr(obj: object, name: str) -> object:
+    return cast(object, getattr(obj, name))
 
 
 def is_no_python_result(result: object) -> bool:
@@ -48,64 +123,12 @@ def is_no_python_result(result: object) -> bool:
     return rc == 127 or out == no_python_sentinel
 
 
-def validate_remote_agent_identity(
-    return_code: int, stdout: str
-) -> tuple[int, int, str]:
-    if return_code != 0:
-        raise ValueError("failed to resolve container agent identity for agy OAuth")
-    raw = stdout.rstrip("\r\n")
-    if "\n" in raw or "\r" in raw:
-        raise ValueError("failed to resolve container agent identity for agy OAuth")
-    parts = raw.split("\t")
-    if len(parts) != 3:
-        raise ValueError("failed to resolve container agent identity for agy OAuth")
-    uid_s, gid_s, remote_home = parts
-    if not (
-        uid_s.isascii() and uid_s.isdigit() and gid_s.isascii() and gid_s.isdigit()
-    ):
-        raise ValueError("failed to resolve container agent identity for agy OAuth")
-    uid = int(uid_s)
-    gid = int(gid_s)
-    if uid == 0 or gid == 0 or uid < 1000 or uid == 65534:
-        raise ValueError(
-            f"refusing unsafe container agent identity uid={uid} gid={gid} for agy OAuth"
-        )
-    if (
-        not remote_home.startswith("/")
-        or remote_home == "/"
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in remote_home)
-        or posixpath.normpath(remote_home) != remote_home
-        or ".." in PurePosixPath(remote_home).parts
-    ):
-        raise ValueError("refusing unsafe container HOME path for agy OAuth")
-    return uid, gid, remote_home
-
-
-def remote_oauth_dir_ancestors(remote_home: str) -> tuple[str, ...]:
-    segments = [seg for seg in remote_home.split("/") if seg] + [
-        ".gemini",
-        "antigravity-cli",
-    ]
-    ancestors: list[str] = []
-    current = ""
-    for seg in segments:
-        current = f"{current}/{seg}"
-        ancestors.append(current)
-    return tuple(ancestors)
-
-
-def render_verify_parent_dirs_shell(remote_home: str, *, uid: int) -> str:
-    checks: list[str] = []
-    for path in remote_oauth_dir_ancestors(remote_home):
-        quoted = shlex.quote(path)
-        checks.append(
-            f'test -d {quoted} && test ! -L {quoted} && u="$(stat -c \'%u\' {quoted})" && [ "$u" -eq 0 -o "$u" -eq {uid} ]'
-        )
-    return " && ".join(checks)
-
-
 def render_pinned_token_action_command(
-    remote_home: str, *, uid: int, gid: int, action: str
+    remote_home: str,
+    *,
+    uid: int,
+    gid: int,
+    action: str,
 ) -> str:
     if action == "prepare":
         body = """import os, stat, sys
@@ -204,74 +227,122 @@ finally:
     )
 
 
-def read_attr(obj: object, name: str) -> object:
-    return cast(object, getattr(obj, name))
+def is_zero_return_code(result: object) -> bool:
+    return cast(int, read_attr(result, "return_code")) == 0
 
 
-def call_attr(obj: object, name: str, *args: object, **kwargs: object) -> object:
-    fn = cast(Callable[..., object], getattr(obj, name))
-    return fn(*args, **kwargs)
+def split_remote_home_segments(remote_home: str) -> list[str]:
+    return [seg for seg in remote_home.split("/") if seg]
 
 
-async def acall_attr(obj: object, name: str, *args: object, **kwargs: object) -> object:
+def remote_oauth_dir_ancestors(remote_home: str) -> tuple[str, ...]:
+    segments = [
+        *split_remote_home_segments(remote_home),
+        ".gemini",
+        "antigravity-cli",
+    ]
+    ancestors: list[str] = []
+    current = ""
+    for seg in segments:
+        current = f"{current}/{seg}"
+        ancestors.append(current)
+    return tuple(ancestors)
+
+
+def render_verify_parent_dirs_shell(remote_home: str, *, uid: int) -> str:
+    checks: list[str] = []
+    for path in remote_oauth_dir_ancestors(remote_home):
+        quoted = shlex.quote(path)
+        checks.append(
+            f'test -d {quoted} && test ! -L {quoted} && u="$(stat -c \'%u\' {quoted})" && [ "$u" -eq 0 -o "$u" -eq {uid} ]'
+        )
+    return " && ".join(checks)
+
+
+def is_unsafe_remote_home(remote_home: str) -> bool:
+    return (
+        not remote_home.startswith("/")
+        or remote_home == "/"
+        or any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in remote_home)
+        or posixpath.normpath(remote_home) != remote_home
+        or ".." in PurePosixPath(remote_home).parts
+    )
+
+
+def is_unsafe_agent_ids(uid: int, gid: int) -> bool:
+    return uid == 0 or gid == 0 or uid < min_agent_uid or uid == nobody_uid
+
+
+def is_ascii_id_pair(uid_s: str, gid_s: str) -> bool:
+    return uid_s.isascii() and uid_s.isdigit() and gid_s.isascii() and gid_s.isdigit()
+
+
+def has_valid_identity_fields(parts: list[str]) -> bool:
+    return len(parts) == identity_field_count
+
+
+def has_line_break(raw: str) -> bool:
+    return "\n" in raw or "\r" in raw
+
+
+def validate_remote_agent_identity(
+    return_code: int, stdout: str
+) -> tuple[int, int, str]:
+    if return_code != 0:
+        raise ValueError("failed to resolve container agent identity for agy OAuth")
+    raw = stdout.rstrip("\r\n")
+    if has_line_break(raw):
+        raise ValueError("failed to resolve container agent identity for agy OAuth")
+    parts = raw.split("\t")
+    if not has_valid_identity_fields(parts):
+        raise ValueError("failed to resolve container agent identity for agy OAuth")
+    uid_s, gid_s, remote_home = parts
+    if not is_ascii_id_pair(uid_s, gid_s):
+        raise ValueError("failed to resolve container agent identity for agy OAuth")
+    uid = int(uid_s)
+    gid = int(gid_s)
+    if is_unsafe_agent_ids(uid, gid):
+        raise ValueError(
+            f"refusing unsafe container agent identity uid={uid} gid={gid} for agy OAuth"
+        )
+    if is_unsafe_remote_home(remote_home):
+        raise ValueError("refusing unsafe container HOME path for agy OAuth")
+    return uid, gid, remote_home
+
+
+async def acall_attr(
+    obj: object,
+    name: str,
+    *args: object,
+    **kwargs: object,
+) -> object:
     fn = cast(Callable[..., Awaitable[object]], getattr(obj, name))
     return await fn(*args, **kwargs)
+
+
+def is_rejected_oauth_provider(agent: object, provider: str | None) -> bool:
+    return (
+        not bool(read_attr(agent, "skip_model_parsing"))
+        and provider not in valid_google_providers
+    )
+
+
+def call_attr(
+    obj: object,
+    name: str,
+    *args: object,
+    **kwargs: object,
+) -> object:
+    fn = cast(Callable[..., object], getattr(obj, name))
+    return fn(*args, **kwargs)
 
 
 def render_clean_agy_env_prefix() -> str:
     return " ".join(("env", *(f"-u {name}" for name in agy_unset_env_names)))
 
 
-def parse_expected_agy_binary_sha256(raw: str) -> dict[tuple[str, str], str]:
-    parsed: dict[tuple[str, str], str] = {}
-    for item in raw.split(","):
-        cleaned = item.strip()
-        if not cleaned:
-            continue
-        target_key, sep, sha = cleaned.partition("=")
-        arch, colon, libc = target_key.partition(":")
-        if (
-            not sep
-            or not colon
-            or arch not in {"x86_64", "aarch64"}
-            or libc not in {"glibc", "musl"}
-            or len(sha) != 64
-            or any(ch not in "0123456789abcdef" for ch in sha)
-        ):
-            raise ValueError(f"invalid RIA_AGY_BINARY_SHA256 entry: {cleaned!r}")
-        parsed[(arch, libc)] = sha
-    return parsed
-
-
-def render_pre_upload_agy_attest_command(
-    expected_sha256: dict[tuple[str, str], str], *, remote_home: str
-) -> str:
-    cases = " ".join(
-        f'{arch}:{libc}) sha="{sha}" ;;'
-        for (arch, libc), sha in expected_sha256.items()
-    )
-    quoted_home = shlex.quote(remote_home.rstrip("/"))
-    return "; ".join(
-        [
-            root_safe_path_prefix,
-            "set -eu",
-            "test -f /usr/local/bin/agy && test ! -L /usr/local/bin/agy",
-            "st=\"$(stat -c '%u %g %a %h' /usr/local/bin/agy)\"",
-            "set -- $st",
-            'test "$1" -eq 0 && test "$2" -eq 0 && test "$3" = "755" && test "$4" -eq 1',
-            f'test -L {quoted_home}/.local/bin/agy && test "$(readlink {quoted_home}/.local/bin/agy)" = "/usr/local/bin/agy"',
-            'arch="$(uname -m)"; if [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ] || (ldd --version 2>&1 || true) | grep -qi musl; then libc=musl; else libc=glibc; fi',
-            f'case "${{arch}}:${{libc}}" in {cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac',
-            "printf '%s  %s\\n' \"$sha\" /usr/local/bin/agy | sha256sum -c -",
-        ]
-    )
-
-
+@lru_cache(maxsize=1)
 def build_antigravity_oauth_cls() -> type:
-    existing = cached_oauth_cls.get("cls")
-    if existing is not None:
-        return existing
-
     auth_mod = importlib.import_module("harbor.agents.agent_auth_resolution")
     agy_mod = importlib.import_module("harbor.agents.installed.antigravity_cli")
     base_mod = importlib.import_module("harbor.agents.installed.base")
@@ -326,13 +397,13 @@ def build_antigravity_oauth_cls() -> type:
             raise ValueError("Model name is required")
         provider, model = cast(
             tuple[str | None, str | None],
-            call_attr(self, "_parse_model_name", model_name),
+            call_attr(
+                self,
+                "_parse_model_name",
+                model_name,
+            ),
         )
-        if not bool(read_attr(self, "skip_model_parsing")) and provider not in (
-            None,
-            "google",
-            "gemini",
-        ):
+        if is_rejected_oauth_provider(self, provider):
             raise ValueError(
                 f"Antigravity OAuth requires a Google/Gemini model, got {provider!r}"
             )
@@ -364,14 +435,17 @@ def build_antigravity_oauth_cls() -> type:
             environment,
             command=f"{root_safe_path_prefix}; umask 077 && mkdir -p {quoted_dir} && chmod 700 {quoted_dir}",
         )
-        if cast(int, read_attr(mkdir_res, "return_code")) != 0:
+        if not is_zero_return_code(mkdir_res):
             raise RuntimeError("failed to prepare container OAuth directory")
         prep_res = await acall_attr(
             self,
             "exec_as_root",
             environment,
             command=render_pinned_token_action_command(
-                remote_home, uid=uid, gid=gid, action="prepare"
+                remote_home,
+                uid=uid,
+                gid=gid,
+                action="prepare",
             ),
         )
         prep_rc = cast(int, read_attr(prep_res, "return_code"))
@@ -404,20 +478,28 @@ def build_antigravity_oauth_cls() -> type:
                     expected_agy, remote_home=remote_home
                 ),
             )
-            if cast(int, read_attr(attest_res, "return_code")) != 0:
+            if not is_zero_return_code(attest_res):
                 raise RuntimeError(
                     "pre-upload attestation of /usr/local/bin/agy failed; refusing to upload OAuth token"
                 )
         agy_bin = "/usr/local/bin/agy" if expected_agy_raw else "$HOME/.local/bin/agy"
         marker_created = False
         try:
-            _ = await acall_attr(environment, "upload_file", token_path, remote_token)
+            _ = await acall_attr(
+                environment,
+                "upload_file",
+                token_path,
+                remote_token,
+            )
             custody_res = await acall_attr(
                 self,
                 "exec_as_root",
                 environment,
                 command=render_pinned_token_action_command(
-                    remote_home, uid=uid, gid=gid, action="custody"
+                    remote_home,
+                    uid=uid,
+                    gid=gid,
+                    action="custody",
                 ),
             )
             custody_rc = cast(int, read_attr(custody_res, "return_code"))
@@ -445,7 +527,10 @@ def build_antigravity_oauth_cls() -> type:
             )
             if skills_command:
                 _ = await acall_attr(
-                    self, "exec_as_agent", environment, command=skills_command
+                    self,
+                    "exec_as_agent",
+                    environment,
+                    command=skills_command,
                 )
             _ = await acall_attr(
                 self,
@@ -478,11 +563,18 @@ def build_antigravity_oauth_cls() -> type:
                     )
                     if known:
                         register_model = not bool(
-                            call_attr(self, "_model_is_known", model, known)
+                            call_attr(
+                                self,
+                                "_model_is_known",
+                                model,
+                                known,
+                            )
                         )
                 except OSError, RuntimeError, ValueError, TimeoutError:
                     _ = call_attr(
-                        logger, "debug", "agy models listing failed; registering model"
+                        logger,
+                        "debug",
+                        "agy models listing failed; registering model",
                     )
             _ = await acall_attr(
                 self,
@@ -522,15 +614,24 @@ def build_antigravity_oauth_cls() -> type:
             try:
                 run_marker = read_attr(self, "_RUN_MARKER")
                 _ = await acall_attr(
-                    self, "exec_as_agent", environment, command=f"touch {run_marker}"
+                    self,
+                    "exec_as_agent",
+                    environment,
+                    command=f"touch {run_marker}",
                 )
                 marker_created = True
             except OSError, RuntimeError, ValueError, TimeoutError:
                 _ = call_attr(
-                    logger, "debug", "run marker creation failed; collecting unscoped"
+                    logger,
+                    "debug",
+                    "run marker creation failed; collecting unscoped",
                 )
             _ = await acall_attr(
-                self, "exec_as_agent", environment, command=full_cmd, env=env
+                self,
+                "exec_as_agent",
+                environment,
+                command=full_cmd,
+                env=env,
             )
         finally:
             try:
@@ -539,7 +640,10 @@ def build_antigravity_oauth_cls() -> type:
                     "exec_as_root",
                     environment,
                     command=render_pinned_token_action_command(
-                        remote_home, uid=uid, gid=gid, action="cleanup"
+                        remote_home,
+                        uid=uid,
+                        gid=gid,
+                        action="cleanup",
                     ),
                 )
                 if is_no_python_result(cleanup_res):
@@ -550,18 +654,31 @@ def build_antigravity_oauth_cls() -> type:
                         command=f"{root_safe_path_prefix}; rm -f -- {quoted_token}",
                     )
             except OSError, RuntimeError, ValueError, TimeoutError:
-                _ = call_attr(logger, "debug", "oauth token cleanup failed")
+                _ = call_attr(
+                    logger,
+                    "debug",
+                    "oauth token cleanup failed",
+                )
             try:
                 collect_cmd = call_attr(
-                    self, "_build_collect_trajectory_command", scoped=marker_created
+                    self,
+                    "_build_collect_trajectory_command",
+                    scoped=marker_created,
                 )
                 _ = await acall_attr(
-                    self, "exec_as_agent", environment, command=collect_cmd
+                    self,
+                    "exec_as_agent",
+                    environment,
+                    command=collect_cmd,
                 )
             except OSError, RuntimeError, ValueError, TimeoutError:
-                _ = call_attr(logger, "debug", "trajectory collection failed")
+                _ = call_attr(
+                    logger,
+                    "debug",
+                    "trajectory collection failed",
+                )
 
-    oauth_cls = type(
+    return type(
         "AntigravityOAuthCli",
         (antigravity_base,),
         {
@@ -573,11 +690,9 @@ def build_antigravity_oauth_cls() -> type:
             "run": with_prompt_template(run_oauth_agent),
         },
     )
-    cached_oauth_cls["cls"] = oauth_cls
-    return oauth_cls
 
 
 def __getattr__(name: str) -> object:
-    if name in {"AntigravityOAuthCli", "antigravity_oauth_cli"}:
+    if name in oauth_export_names:
         return build_antigravity_oauth_cls()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
