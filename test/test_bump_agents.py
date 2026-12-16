@@ -21,6 +21,132 @@ from ria.agent import (
 from tools import bump_agents
 
 
+def make_tar_gz_bytes(entries: list[tuple[str, bytes]]) -> bytes:
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        for name, payload in entries:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+def test_fetch_verified_tarball_streams_and_rejects_tar_bombs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gzip
+    import hashlib
+    import tarfile
+
+    asset_url = (
+        "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex.tar.gz"
+    )
+
+    def forbid_getmembers(self: tarfile.TarFile) -> list[tarfile.TarInfo]:
+        _ = self
+        raise AssertionError("getmembers() must not be called on untrusted tarballs")
+
+    monkeypatch.setattr(
+        tarfile.TarFile,
+        "getmembers",
+        forbid_getmembers,
+    )
+
+    def serve_bytes(payload: bytes) -> None:
+        def fake_open(
+            req: urllib.request.Request, *, timeout: float = 30.0
+        ) -> http.client.HTTPResponse:
+            _ = (req, timeout)
+
+            class fake_resp:
+                def __init__(self) -> None:
+                    self.status: int = 200
+                    self.headers: dict[str, str] = {"Content-Length": str(len(payload))}
+                    self.offset: int = 0
+
+                def __enter__(self) -> Self:
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    _ = args
+
+                def read(self, size: int = -1) -> bytes:
+                    if size < 0:
+                        out = payload[self.offset :]
+                        self.offset = len(payload)
+                        return out
+                    out = payload[self.offset : self.offset + size]
+                    self.offset += len(out)
+                    return out
+
+            return cast(http.client.HTTPResponse, cast(object, fake_resp()))
+
+        def fake_build_opener(**kwargs: object) -> urllib.request.OpenerDirector:
+            _ = kwargs
+            return cast(
+                urllib.request.OpenerDirector,
+                cast(
+                    object,
+                    type(
+                        "op",
+                        (),
+                        {"open": staticmethod(fake_open)},
+                    )(),
+                ),
+            )
+
+        monkeypatch.setattr(
+            bump_agents,
+            "build_strict_opener",
+            fake_build_opener,
+        )
+
+    valid_bin = b"#!/bin/sh\necho ok\n"
+    valid_tar = make_tar_gz_bytes([("codex", valid_bin)])
+    serve_bytes(valid_tar)
+    got_sha = bump_agents.fetch_verified_tarball_member_sha256(
+        asset_url,
+        expected_tarball_sha256=hashlib.sha256(valid_tar).hexdigest(),
+        member_name="codex",
+        label="codex x86_64",
+    )
+    assert got_sha == hashlib.sha256(valid_bin).hexdigest()
+
+    bomb_entries = [("codex", valid_bin)] + [(f"junk-{idx}", b"") for idx in range(500)]
+    bomb_tar = make_tar_gz_bytes(bomb_entries)
+    serve_bytes(bomb_tar)
+    with pytest.raises(ValueError, match="must contain exactly 1 member"):
+        _ = bump_agents.fetch_verified_tarball_member_sha256(
+            asset_url,
+            expected_tarball_sha256=hashlib.sha256(bomb_tar).hexdigest(),
+            member_name="codex",
+            label="codex x86_64",
+        )
+
+    padded_raw = io.BytesIO()
+    with tarfile.open(fileobj=padded_raw, mode="w:") as raw_archive:
+        info = tarfile.TarInfo(name="codex")
+        info.size = len(valid_bin)
+        raw_archive.addfile(info, io.BytesIO(valid_bin))
+    padded_gz = gzip.compress(padded_raw.getvalue() + (b"\x00" * 16_384))
+    serve_bytes(padded_gz)
+    monkeypatch.setattr(
+        bump_agents,
+        "max_tar_metadata_bytes",
+        2048,
+    )
+    with pytest.raises(ValueError, match="decompressed tarball exceeded cap"):
+        _ = bump_agents.fetch_verified_tarball_member_sha256(
+            asset_url,
+            expected_tarball_sha256=hashlib.sha256(padded_gz).hexdigest(),
+            member_name="codex",
+            label="codex x86_64",
+            max_bytes=1024,
+        )
+
+
 def test_bump_agents_security_redirects_rollback_ast_tofu_and_exit_codes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -1,6 +1,7 @@
 import argparse
 import ast
 import errno
+import gzip
 import hashlib
 import http.client
 import io
@@ -19,7 +20,7 @@ import urllib.request
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, ClassVar, cast, override
+from typing import IO, ClassVar, cast, final, override
 from uuid import uuid4
 
 from ria.fs import is_trusted_file_stat, open_dir_no_symlinks, safe_write_flags
@@ -33,6 +34,7 @@ max_binary_total_sec = 300.0
 stream_chunk_bytes = 65_536
 max_json_bytes = 2 * 1024 * 1024
 max_binary_bytes = 512 * 1024 * 1024
+max_tar_metadata_bytes = 1024 * 1024
 user_agent = "ria-bump-agents"
 ascii_space = 32
 ascii_del = 127
@@ -1152,37 +1154,84 @@ def fetch_verified_tarball_member_sha256(
                 f"{label} tarball sha256 mismatch: expected {expected_tarball_sha256}, got {actual_tar_sha}"
             )
         _ = tmp_tar.seek(0)
-        with tarfile.open(fileobj=tmp_tar, mode="r:gz") as archive:
-            members = archive.getmembers()
-            member_count = len(members)
-            if member_count != 1:
-                raise ValueError(
-                    f"{label} tarball must contain exactly 1 member, got {member_count}"
-                )
-            member = members[0]
-            if not is_expected_tarball_member(member, member_name):
-                raise ValueError(
-                    f"{label} tarball member mismatch: expected regular file {member_name!r}, got {member.name!r}"
-                )
-            if member.size > max_bytes:
-                raise ValueError(
-                    f"{label} extracted binary exceeds cap ({member.size} > {max_bytes})"
-                )
-            extracted = archive.extractfile(member)
-            if extracted is None:
-                raise ValueError(
-                    f"{label} failed to read tarball member {member_name!r}"
-                )
-            bin_hasher = hashlib.sha256()
-            extracted_bytes = 0
-            while chunk := extracted.read(stream_chunk_bytes):
-                extracted_bytes += len(chunk)
-                if extracted_bytes > max_bytes:
+        decompressed_limit = max_bytes + max_tar_metadata_bytes
+        with gzip.GzipFile(fileobj=tmp_tar, mode="rb") as gz_stream:
+            limited = bounded_gzip_reader(
+                gz_stream,
+                limit=decompressed_limit,
+                label=label,
+            )
+            with tarfile.open(
+                fileobj=cast(IO[bytes], cast(object, limited)),
+                mode="r|",
+            ) as archive:
+                member = archive.next()
+                if member is None:
                     raise ValueError(
-                        f"{label} extracted binary exceeded {max_bytes} bytes"
+                        f"{label} tarball must contain exactly 1 member, got 0"
                     )
-                bin_hasher.update(chunk)
-            return bin_hasher.hexdigest()
+                if not is_expected_tarball_member(member, member_name):
+                    raise ValueError(
+                        f"{label} tarball member mismatch: expected regular file {member_name!r}, got {member.name!r}"
+                    )
+                if member.size > max_bytes:
+                    raise ValueError(
+                        f"{label} extracted binary exceeds cap ({member.size} > {max_bytes})"
+                    )
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise ValueError(
+                        f"{label} failed to read tarball member {member_name!r}"
+                    )
+                bin_hasher = hashlib.sha256()
+                extracted_bytes = 0
+                while chunk := extracted.read(stream_chunk_bytes):
+                    extracted_bytes += len(chunk)
+                    if extracted_bytes > max_bytes:
+                        raise ValueError(
+                            f"{label} extracted binary exceeded {max_bytes} bytes"
+                        )
+                    bin_hasher.update(chunk)
+                if extracted_bytes != member.size:
+                    raise ValueError(
+                        f"{label} extracted binary size mismatch: expected {member.size}, got {extracted_bytes}"
+                    )
+                extra_member = archive.next()
+                if extra_member is not None:
+                    raise ValueError(
+                        f"{label} tarball must contain exactly 1 member, found extra member {extra_member.name!r}"
+                    )
+                return bin_hasher.hexdigest()
+
+
+@final
+class bounded_gzip_reader:
+    __slots__ = ("label", "limit", "read_bytes", "stream")
+
+    def __init__(
+        self,
+        stream: gzip.GzipFile,
+        *,
+        limit: int,
+        label: str,
+    ) -> None:
+        self.stream: gzip.GzipFile = stream
+        self.limit: int = limit
+        self.label: str = label
+        self.read_bytes: int = 0
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self.limit - self.read_bytes
+        to_read = clamp_decompressed_read_size(size, remaining)
+        chunk = self.stream.read(to_read)
+        total = self.read_bytes + len(chunk)
+        self.read_bytes = total
+        limit = self.limit
+        if total > limit:
+            raise ValueError(
+                f"{self.label} decompressed tarball exceeded cap ({limit} bytes)"
+            )
+        return chunk
 
 
 def is_same_release_digests(rel: agent_release, current_rel: agent_release) -> bool:
@@ -1932,6 +1981,13 @@ def should_strip_bearer_auth(safe_url: str, bearer_prefix: str | None) -> bool:
 def main(argv: list[str] | None = None) -> int:
     opts = parse_bump_args(argv)
     return run_bump(opts)
+
+
+def clamp_decompressed_read_size(size: int, remaining: int) -> int:
+    probe_limit = remaining + 1
+    if size < 0:
+        return probe_limit
+    return min(size, probe_limit)
 
 
 if __name__ == "__main__":
