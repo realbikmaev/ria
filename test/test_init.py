@@ -8,6 +8,21 @@ from ria import build_tasks, init_project
 from ria.ria import ria
 
 
+def test_init_supports_existing_git_repo_and_merges_gitignore(tmp_path: Path) -> None:
+    existing = tmp_path / "sdpa"
+    (existing / ".git").mkdir(parents=True)
+    _ = (existing / ".env").write_text("HF_TOKEN=test\n", encoding="utf-8")
+    _ = (existing / ".gitignore").write_text(".env\n*.md\n", encoding="utf-8")
+
+    root = init_project("sdpa", into=tmp_path)
+    assert root == existing
+    assert (existing / ".env").read_text(encoding="utf-8") == "HF_TOKEN=test\n"
+    gitignore = (existing / ".gitignore").read_text(encoding="utf-8")
+    assert "*.md" in gitignore
+    assert "tasks/" in gitignore
+    assert "job/" in gitignore
+
+
 def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> None:
     root = init_project("sdpa-bench", into=tmp_path)
     assert root == tmp_path / "sdpa-bench"
@@ -75,21 +90,6 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
         "antigravity-cli@1.5.24",
         "terminus-2",
     ]
-
-
-def test_init_supports_existing_git_repo_and_merges_gitignore(tmp_path: Path) -> None:
-    existing = tmp_path / "sdpa"
-    (existing / ".git").mkdir(parents=True)
-    _ = (existing / ".env").write_text("HF_TOKEN=test\n", encoding="utf-8")
-    _ = (existing / ".gitignore").write_text(".env\n*.md\n", encoding="utf-8")
-
-    root = init_project("sdpa", into=tmp_path)
-    assert root == existing
-    assert (existing / ".env").read_text(encoding="utf-8") == "HF_TOKEN=test\n"
-    gitignore = (existing / ".gitignore").read_text(encoding="utf-8")
-    assert "*.md" in gitignore
-    assert "tasks/" in gitignore
-    assert "job/" in gitignore
 
 
 def test_init_refuses_already_initialized_and_bad_names(tmp_path: Path) -> None:

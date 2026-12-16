@@ -117,7 +117,9 @@ class sdpa(task):
         cases = load_heldout_sdpa_reference_cases(
             self.data, self.dtype, self.layout, self.seq
         )
-        if not verify_numerical_accuracy_within_dtype_tolerance(kernel, cases, self.dtype):
+        if not verify_numerical_accuracy_within_dtype_tolerance(
+            kernel, cases, self.dtype
+        ):
             return 0.0
         return benchmark_kernel_against_cublas_baseline(kernel, cases)
 ```

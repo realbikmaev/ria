@@ -7,6 +7,7 @@ tidy:
     uv run python -m ria.slop
     ty check --error-on-warning ria test tools
     basedpyright ria test tools
+    if [ -d ~/slopless ]; then uv run --with ~/slopless slopless; fi
     uv run pytest -q
 
 bump-agents *args:
