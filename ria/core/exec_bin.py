@@ -10,7 +10,7 @@ from ria.core.trust import (
     has_unsafe_write_mode,
     is_errno,
     is_trusted_ancestor_stat,
-    open_dir_no_symlinks,
+    open_dir_checked,
     safe_open_flags,
 )
 
@@ -18,6 +18,7 @@ max_exec_symlink_hops = 16
 exec_bit_mask = 0o111
 ascii_space = 32
 ascii_del = 127
+
 minimal_tool_env_names = frozenset(
     {
         "HOME",
@@ -57,6 +58,43 @@ def is_trusted_exec_file_stat(
     )
 
 
+def open_trusted_exec_leaf(
+    seg: str,
+    *,
+    dir_fd: int,
+    hop_label: Path,
+    euid: int,
+    context: str,
+) -> str:
+    try:
+        fd = os.open(
+            seg,
+            safe_open_flags,
+            dir_fd=dir_fd,
+        )
+    except OSError as err:
+        if is_errno(err, errno.ELOOP):
+            raise ValueError(
+                f"symlink race detected for {context}: {hop_label}"
+            ) from err
+        raise
+    try:
+        st = os.fstat(fd)
+        if not is_trusted_exec_file_stat(
+            st,
+            fd=fd,
+            euid=euid,
+        ):
+            raise ValueError(f"untrusted {context} binary refused: {hop_label}")
+        return str(hop_label)
+    finally:
+        os.close(fd)
+
+
+def is_dir_symlink_leaf(pending: list[str], target_raw: str) -> bool:
+    return not pending and target_raw.endswith("/")
+
+
 def has_path_control_char(value: str) -> bool:
     return any(ord(ch) < ascii_space or ord(ch) == ascii_del for ch in value)
 
@@ -65,12 +103,35 @@ def is_trusted_symlink_stat(st: os.stat_result, *, euid: int) -> bool:
     return stat.S_ISLNK(st.st_mode) and st.st_uid in {0, euid}
 
 
-def is_trusted_exec_parent(parent_fd: int) -> bool:
-    return is_trusted_ancestor_stat(os.fstat(parent_fd), fd=parent_fd)
+def is_trusted_exec_dir(dir_fd: int) -> bool:
+    return is_trusted_ancestor_stat(os.fstat(dir_fd), fd=dir_fd)
 
 
-def is_invalid_exec_leaf(name: str) -> bool:
-    return not name or name in {".", ".."} or "/" in name
+def step_parent_dir(
+    cur_fd: int,
+    canonical_parts: list[str],
+    *,
+    context: str,
+) -> int:
+    if not canonical_parts:
+        return cur_fd
+    _ = canonical_parts.pop()
+    parent_label = Path("/", *canonical_parts)
+    next_fd = open_dir_checked(
+        "..",
+        label=str(parent_label),
+        context=context,
+        dir_fd=cur_fd,
+    )
+    if not is_trusted_exec_dir(next_fd):
+        os.close(next_fd)
+        raise ValueError(f"untrusted parent directory for {context}: {parent_label}")
+    os.close(cur_fd)
+    return next_fd
+
+
+def split_raw_segments(raw_path: str) -> list[str]:
+    return [part for part in raw_path.split("/") if part not in {"", "."}]
 
 
 def is_empty_or_control_path(raw_bin: str) -> bool:
@@ -84,6 +145,8 @@ def validate_trusted_executable_path(
 ) -> str:
     if is_empty_or_control_path(raw_bin):
         raise ValueError(f"invalid {context} path: {raw_bin!r}")
+    if raw_bin.endswith("/"):
+        raise ValueError(f"{context} path must name a file: {raw_bin!r}")
     candidate = Path(raw_bin)
     if not candidate.is_absolute():
         raise ValueError(f"{context} path must be absolute: {raw_bin!r}")
@@ -91,76 +154,105 @@ def validate_trusted_executable_path(
         raise ValueError(f"{context} path cannot contain '..': {raw_bin!r}")
 
     euid = os.geteuid()
-    current = candidate
-    for _ in range(max_exec_symlink_hops + 1):
-        leaf = current.name
-        if is_invalid_exec_leaf(leaf):
-            raise ValueError(f"invalid {context} path: {current}")
-        parent_fd, canonical_parent = open_dir_no_symlinks(
-            current.parent,
-            context=context,
-            allow_create=False,
-            require_trusted_ancestors=True,
-            require_trusted_target=False,
-        )
-        try:
-            if not is_trusted_exec_parent(parent_fd):
-                raise ValueError(
-                    f"untrusted parent directory for {context}: {canonical_parent}"
+    pending = split_raw_segments(raw_bin)
+    if not pending:
+        raise ValueError(f"invalid {context} path: {raw_bin!r}")
+
+    cur_fd = open_dir_checked(
+        "/",
+        label="/",
+        context=context,
+    )
+    canonical_parts: list[str] = []
+    hops = 0
+    try:
+        while pending:
+            if not is_trusted_exec_dir(cur_fd):
+                cur_label = Path("/", *canonical_parts)
+                raise ValueError(f"untrusted directory for {context}: {cur_label}")
+            seg = pending.pop(0)
+            if seg == "..":
+                cur_fd = step_parent_dir(
+                    cur_fd,
+                    canonical_parts,
+                    context=context,
                 )
-            full_label = canonical_parent / leaf
+                continue
+
+            hop_label = Path(
+                "/",
+                *canonical_parts,
+                seg,
+            )
             try:
                 entry_st = os.stat(
-                    leaf,
-                    dir_fd=parent_fd,
+                    seg,
+                    dir_fd=cur_fd,
                     follow_symlinks=False,
                 )
             except FileNotFoundError as err:
-                raise FileNotFoundError(f"{context} not found: {full_label}") from err
+                raise FileNotFoundError(f"{context} not found: {hop_label}") from err
+
             if stat.S_ISLNK(entry_st.st_mode):
                 if not is_trusted_symlink_stat(entry_st, euid=euid):
-                    raise ValueError(f"untrusted symlink for {context}: {full_label}")
-                target_raw = os.readlink(leaf, dir_fd=parent_fd)
+                    raise ValueError(f"untrusted symlink for {context}: {hop_label}")
+                hops += 1
+                if hops > max_exec_symlink_hops:
+                    raise ValueError(
+                        f"too many symlink hops resolving {context}: {raw_bin!r}"
+                    )
+                target_raw = os.readlink(seg, dir_fd=cur_fd)
                 if has_path_control_char(target_raw):
                     raise ValueError(
-                        f"invalid symlink target for {context}: {full_label}"
+                        f"invalid symlink target for {context}: {hop_label}"
                     )
-                target_path = Path(target_raw)
-                joined = (
-                    target_path
-                    if target_path.is_absolute()
-                    else (canonical_parent / target_path)
-                )
-                current = Path(os.path.normpath(str(joined)))
+                if is_dir_symlink_leaf(pending, target_raw):
+                    raise ValueError(
+                        f"{context} symlink target must name a file: {hop_label}"
+                    )
+                pending = [*split_raw_segments(target_raw), *pending]
+                if not pending:
+                    raise ValueError(f"invalid {context} path: {raw_bin!r}")
+                if target_raw.startswith("/"):
+                    root_fd = open_dir_checked(
+                        "/",
+                        label="/",
+                        context=context,
+                    )
+                    os.close(cur_fd)
+                    cur_fd = root_fd
+                    canonical_parts = []
                 continue
-            try:
-                fd = os.open(
-                    leaf,
-                    safe_open_flags,
-                    dir_fd=parent_fd,
+
+            if pending:
+                next_fd = open_dir_checked(
+                    seg,
+                    label=str(hop_label),
+                    context=context,
+                    dir_fd=cur_fd,
                 )
-            except OSError as err:
-                if is_errno(err, errno.ELOOP):
+                if not is_trusted_exec_dir(next_fd):
+                    os.close(next_fd)
                     raise ValueError(
-                        f"symlink race detected for {context}: {full_label}"
-                    ) from err
-                raise
-            try:
-                st = os.fstat(fd)
-                if not is_trusted_exec_file_stat(
-                    st,
-                    fd=fd,
-                    euid=euid,
-                ):
-                    raise ValueError(
-                        f"untrusted {context} binary refused: {full_label}"
+                        f"untrusted parent directory for {context}: {hop_label}"
                     )
-                return str(full_label)
-            finally:
-                os.close(fd)
-        finally:
-            os.close(parent_fd)
-    raise ValueError(f"too many symlink hops resolving {context}: {raw_bin!r}")
+                os.close(cur_fd)
+                cur_fd = next_fd
+                canonical_parts.append(seg)
+                continue
+
+            if not stat.S_ISREG(entry_st.st_mode):
+                raise ValueError(f"untrusted {context} binary refused: {hop_label}")
+            return open_trusted_exec_leaf(
+                seg,
+                dir_fd=cur_fd,
+                hop_label=hop_label,
+                euid=euid,
+                context=context,
+            )
+    finally:
+        os.close(cur_fd)
+    raise ValueError(f"invalid {context} path: {raw_bin!r}")
 
 
 def is_safe_path_entry(entry: str) -> bool:

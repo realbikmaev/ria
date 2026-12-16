@@ -55,6 +55,35 @@ def test_daybreak_sec003_trusted_harbor_bin_and_scrubbed_lint_env(
     assert Path(resolved).is_absolute()
     assert Path(resolved).name == "harbor"
 
+    trusted_dir_link = tmp_path / "usr_merge_bin"
+    os.symlink(good_dir, trusted_dir_link)
+    assert (
+        validate_trusted_executable_path(
+            str(trusted_dir_link / "harbor"), context="harbor CLI"
+        )
+        == resolved
+    )
+
+    rel_bin_dir = tmp_path / "rel_link_dir"
+    rel_bin_dir.mkdir()
+    os.chmod(rel_bin_dir, 0o755)
+    rel_harbor = rel_bin_dir / "harbor"
+    os.symlink("../trusted_bin/harbor", rel_harbor)
+    assert (
+        validate_trusted_executable_path(str(rel_harbor), context="harbor CLI")
+        == resolved
+    )
+
+    with pytest.raises(ValueError, match="must name a file"):
+        _ = validate_trusted_executable_path(f"{ww_bin}/", context="harbor CLI")
+
+    bad_dir_link = tmp_path / "bad_merge_bin"
+    os.symlink(writable_dir, bad_dir_link)
+    with pytest.raises(ValueError, match="untrusted"):
+        _ = validate_trusted_executable_path(
+            str(bad_dir_link / "harbor"), context="harbor CLI"
+        )
+
     monkeypatch.setenv("PATH", f".:{good_dir}:/usr/bin")
     assert require_harbor_cli() == resolved
 

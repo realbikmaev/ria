@@ -219,6 +219,37 @@ def has_mode_bits(mode: int, mask: int) -> bool:
     return bool(mode & mask)
 
 
+def open_dir_checked(
+    path: str | Path,
+    *,
+    label: str,
+    context: str,
+    dir_fd: int | None = None,
+) -> int:
+    try:
+        return os.open(
+            path,
+            safe_dir_open_flags,
+            dir_fd=dir_fd,
+        )
+    except OSError as err:
+        if is_errno(err, errno.ELOOP):
+            raise ValueError(f"symlink refused in {context}: {label}") from err
+        if is_errno(err, errno.ENOTDIR):
+            try:
+                st = os.stat(
+                    path,
+                    dir_fd=dir_fd,
+                    follow_symlinks=False,
+                )
+            except OSError:
+                st = None
+            if is_symlink_stat(st):
+                raise ValueError(f"symlink refused in {context}: {label}") from err
+            raise ValueError(f"not a directory in {context}: {label}") from err
+        raise
+
+
 def open_dir_no_symlinks(
     path: Path,
     *,
@@ -391,37 +422,6 @@ def open_dir_no_symlinks(
         return cur_fd, Path("/", *canonical_parts)
     except BaseException:
         os.close(cur_fd)
-        raise
-
-
-def open_dir_checked(
-    path: str | Path,
-    *,
-    label: str,
-    context: str,
-    dir_fd: int | None = None,
-) -> int:
-    try:
-        return os.open(
-            path,
-            safe_dir_open_flags,
-            dir_fd=dir_fd,
-        )
-    except OSError as err:
-        if is_errno(err, errno.ELOOP):
-            raise ValueError(f"symlink refused in {context}: {label}") from err
-        if is_errno(err, errno.ENOTDIR):
-            try:
-                st = os.stat(
-                    path,
-                    dir_fd=dir_fd,
-                    follow_symlinks=False,
-                )
-            except OSError:
-                st = None
-            if is_symlink_stat(st):
-                raise ValueError(f"symlink refused in {context}: {label}") from err
-            raise ValueError(f"not a directory in {context}: {label}") from err
         raise
 
 
