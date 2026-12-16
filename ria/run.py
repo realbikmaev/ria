@@ -50,6 +50,7 @@ from ria.container import (
     validate_env_key,
 )
 from ria.fs import (
+    check_json_nesting_depth,
     has_unsafe_write_mode,
     is_env_secret_filename,
     is_trusted_dir_stat,
@@ -3013,6 +3014,7 @@ def validate_agy_oauth_token_file(candidate: Path) -> Path:
     finally:
         os.close(parent_fd)
 
+    check_json_nesting_depth(raw_text, label=str(token_label))
     try:
         payload = cast(object, json.loads(raw_text))
     except json.JSONDecodeError, UnicodeDecodeError:

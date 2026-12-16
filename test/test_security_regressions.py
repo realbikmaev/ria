@@ -41,6 +41,7 @@ from ria.agent import (
     codex_binary_sha256,
     format_baked_agent_spec,
     parse_baked_agent_specs,
+    render_agent_binary_attestation_script,
 )
 from ria.codegen import (
     apply_harbor_overrides,
@@ -214,6 +215,152 @@ def fake_which(_: str) -> str:
 
 def structured_submission_paths(spec: harbor) -> list[str]:
     return [sub.path for sub in spec.submissions if not isinstance(sub, str)]
+
+
+def run_pre_upload_agy_shell_harness(
+    tmp_path: Path,
+    *,
+    bin_stat_meta: str = "0 0 755 1",
+    forged_local_agy: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    import shlex
+
+    from ria.agy_oauth import render_pre_upload_agy_attest_command
+
+    root = tmp_path / "agy_root"
+    fake_bin = root / "usr" / "local" / "bin"
+    fake_home = root / "home" / "agent"
+    local_bin = fake_home / ".local" / "bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    local_bin.mkdir(parents=True, exist_ok=True)
+    target_bin = fake_bin / "agy"
+    _ = target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target_bin.chmod(0o755)
+    if forged_local_agy:
+        _ = (local_bin / "agy").write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+    else:
+        os.symlink(target_bin, local_bin / "agy")
+
+    cmd = render_pre_upload_agy_attest_command(
+        antigravity_binary_sha256,
+        remote_home=str(fake_home),
+    )
+    cmd = cmd.replace("/usr/local/bin/agy", str(target_bin))
+    preamble = f"""stat() {{
+  printf '%s\\n' {shlex.quote(bin_stat_meta)}
+}}
+uname() {{
+  printf 'x86_64\\n'
+}}
+sha256sum() {{
+  cat >/dev/null
+  return 0
+}}
+"""
+    return subprocess.run(
+        ["/bin/sh", "-ec", preamble + cmd],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def should_create_agy_symlink(
+    target_agent: agent_name,
+    forged_home_file: str | None,
+) -> bool:
+    return target_agent is agent_name.antigravity_cli and forged_home_file is None
+
+
+def run_attest_shell_harness(
+    tmp_path: Path,
+    *,
+    target_agent: agent_name,
+    bin_name: str,
+    bin_stat_meta: str = "0 0 755 1",
+    agent_uid: int = 1000,
+    agent_gid: int = 1000,
+    forged_home_file: str | None = None,
+    shadow_bin_in_path: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    import shlex
+
+    root = tmp_path / "fake_root"
+    fake_usr = root / "usr"
+    fake_usr_local = fake_usr / "local"
+    fake_bin = fake_usr_local / "bin"
+    fake_shadow = root / "opt" / "shadow"
+    fake_ria_bin = root / "opt" / "ria" / "bin" / "ria"
+    fake_home = root / "home" / "agent"
+    for directory in (fake_bin, fake_shadow, fake_ria_bin.parent, fake_home):
+        directory.mkdir(parents=True, exist_ok=True)
+    target_bin = fake_bin / bin_name
+    _ = target_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target_bin.chmod(0o755)
+    _ = fake_ria_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_ria_bin.chmod(0o755)
+    if should_create_agy_symlink(target_agent, forged_home_file):
+        local_bin = fake_home / ".local" / "bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        os.symlink(target_bin, local_bin / "agy")
+    if forged_home_file is not None:
+        forged_path = fake_home / forged_home_file
+        forged_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = forged_path.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+        forged_path.chmod(0o755)
+    if shadow_bin_in_path:
+        shadow_path = fake_shadow / bin_name
+        _ = shadow_path.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+        shadow_path.chmod(0o755)
+
+    script = render_agent_binary_attestation_script(
+        target_agent,
+        agent_user="agent",
+        hc_ria_bin=str(fake_ria_bin),
+    )
+    script = script.replace("/usr/local/bin", str(fake_bin))
+    script = script.replace(
+        "check_root_dir /usr/local\n",
+        f"check_root_dir {fake_usr_local}\n",
+    )
+    script = script.replace("check_root_dir /usr\n", f"check_root_dir {fake_usr}\n")
+    preamble = f"""stat() {{
+  if [ "$1" = "-L" ]; then shift; fi
+  fmt="$2"
+  target="$3"
+  if [ "$fmt" = "%u %g %a %h" ]; then
+    if [ "$target" = {shlex.quote(str(target_bin))} ]; then
+      printf '%s\\n' {shlex.quote(bin_stat_meta)}
+    else
+      printf '0 0 755 1\\n'
+    fi
+  elif [ "$fmt" = "%u %a" ]; then
+    printf '0 755\\n'
+  else
+    printf '0\\n'
+  fi
+}}
+getent() {{
+  printf 'agent:x:{agent_uid}:{agent_gid}::{fake_home}:/bin/sh\\n'
+}}
+id() {{
+  printf '{agent_gid}\\n'
+}}
+uname() {{
+  printf 'x86_64\\n'
+}}
+sha256sum() {{
+  cat >/dev/null
+  return 0
+}}
+export PATH={shlex.quote(f"{fake_shadow}:{fake_bin}:/usr/bin:/bin")}
+"""
+    return subprocess.run(
+        ["/bin/sh", "-ec", preamble + script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def commands_for_role(events: list[tuple[str, str]], role_name: str) -> list[str]:
@@ -5263,6 +5410,35 @@ class t(task):
     with pytest.raises(ValueError, match="JSON nesting too deep"):
         _ = load_json_object(deep_json)
 
+    deep_obj_json = tmp_path / "deep_obj.json"
+    _ = deep_obj_json.write_text(
+        '{"a":' * 40_000 + "1" + "}" * 40_000,
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="JSON nesting too deep"):
+        _ = load_json_object(deep_obj_json)
+
+    mod_deep_json = tmp_path / "mod_deep.json"
+    _ = mod_deep_json.write_text(
+        '{"a":' * 70 + "1" + "}" * 70,
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="JSON nesting too deep"):
+        _ = load_json_object(mod_deep_json)
+
+    escaped_brackets_json = tmp_path / "escaped_brackets.json"
+    _ = escaped_brackets_json.write_text(
+        json.dumps(
+            {
+                "escaped": "\\\\" + "[" * 200,
+                "quote": '"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{',
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_escaped = load_json_object(escaped_brackets_json)
+    assert loaded_escaped["escaped"] == "\\\\" + "[" * 200
+
 
 def test_extra_toml_requires_dangerously_allow_extra_toml(
     tmp_path: Path,
@@ -7447,6 +7623,92 @@ model = "openai/gpt-6.2-sol"
     )
     assert antigravity_binary_sha256[("x86_64", "glibc")] in pre_cmd
     assert "/home/agent/.local/bin/agy" in pre_cmd
+
+
+def test_attestation_scripts_enforce_set_e_on_every_check(tmp_path: Path) -> None:
+    clean_agy = run_attest_shell_harness(
+        tmp_path / "clean_agy",
+        target_agent=agent_name.antigravity_cli,
+        bin_name="agy",
+    )
+    assert clean_agy.returncode == 0, clean_agy.stderr
+
+    forged_agy = run_attest_shell_harness(
+        tmp_path / "forged_agy",
+        target_agent=agent_name.antigravity_cli,
+        bin_name="agy",
+        forged_home_file=".local/bin/agy",
+    )
+    assert forged_agy.returncode != 0
+
+    forged_claude = run_attest_shell_harness(
+        tmp_path / "forged_claude",
+        target_agent=agent_name.claude_code,
+        bin_name="claude",
+        forged_home_file=".local/bin/claude",
+    )
+    assert forged_claude.returncode != 0
+
+    forged_nvm = run_attest_shell_harness(
+        tmp_path / "forged_nvm",
+        target_agent=agent_name.codex,
+        bin_name="codex",
+        forged_home_file=".nvm/nvm.sh",
+    )
+    assert forged_nvm.returncode != 0
+
+    world_writable_bin = run_attest_shell_harness(
+        tmp_path / "ww_bin",
+        target_agent=agent_name.antigravity_cli,
+        bin_name="agy",
+        bin_stat_meta="0 0 777 1",
+    )
+    assert world_writable_bin.returncode != 0
+
+    agent_owned_bin = run_attest_shell_harness(
+        tmp_path / "owned_bin",
+        target_agent=agent_name.antigravity_cli,
+        bin_name="agy",
+        bin_stat_meta="1000 0 755 1",
+    )
+    assert agent_owned_bin.returncode != 0
+
+    uid_zero_agent = run_attest_shell_harness(
+        tmp_path / "uid0_agent",
+        target_agent=agent_name.claude_code,
+        bin_name="claude",
+        agent_uid=0,
+    )
+    assert uid_zero_agent.returncode != 0
+
+    path_shadow = run_attest_shell_harness(
+        tmp_path / "path_shadow",
+        target_agent=agent_name.claude_code,
+        bin_name="claude",
+        shadow_bin_in_path=True,
+    )
+    assert path_shadow.returncode != 0
+
+    clean_pre_upload = run_pre_upload_agy_shell_harness(tmp_path / "pre_clean")
+    assert clean_pre_upload.returncode == 0, clean_pre_upload.stderr
+
+    forged_pre_upload = run_pre_upload_agy_shell_harness(
+        tmp_path / "pre_forged",
+        forged_local_agy=True,
+    )
+    assert forged_pre_upload.returncode != 0
+
+    ww_pre_upload = run_pre_upload_agy_shell_harness(
+        tmp_path / "pre_ww",
+        bin_stat_meta="0 0 777 1",
+    )
+    assert ww_pre_upload.returncode != 0
+
+    owned_pre_upload = run_pre_upload_agy_shell_harness(
+        tmp_path / "pre_owned",
+        bin_stat_meta="1000 0 755 1",
+    )
+    assert owned_pre_upload.returncode != 0
 
 
 def test_allowed_hosts_dns_multistep_verifier_env_and_modal_root_agent_user(

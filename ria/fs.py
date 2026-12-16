@@ -25,6 +25,7 @@ exec_bit_mask = 0o111
 write_bit_mask = 0o222
 group_other_mask = 0o077
 max_metadata_file_bytes = 256 * 1024
+max_json_nesting_depth = 64
 min_scan_entry_slack = 256
 safe_open_flags = (
     os.O_RDONLY
@@ -63,6 +64,8 @@ safe_dir_open_flags = (
     )
 )
 task_id_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+json_struct_token_re = re.compile(r'["{}\[\]]')
+json_string_escape_re = re.compile(r'["\\]')
 max_misbehavior_chars = 512
 byte_escape_limit = 0x100
 bmp_escape_limit = 0x10000
@@ -1522,6 +1525,7 @@ def load_json_object(
         context=context,
         dir_fd=dir_fd,
     )
+    check_json_nesting_depth(text, label=str(label or path))
     try:
         parsed = cast(object, json.loads(text))
     except RecursionError as err:
@@ -1736,3 +1740,39 @@ def copy_dir_fd_to_fd_checked(
                 os.close(leftover.fd)
             if leftover.dst_fd != dst_root_fd:
                 os.close(leftover.dst_fd)
+
+
+def check_json_nesting_depth(
+    text: str,
+    *,
+    max_depth: int = max_json_nesting_depth,
+    label: str = "json",
+) -> None:
+    depth = 0
+    idx = 0
+    in_string = False
+    while True:
+        if in_string:
+            matched = json_string_escape_re.search(text, idx)
+            if matched is None:
+                return
+            tok = matched.group(0)
+            if tok == "\\":
+                idx = matched.end() + 1
+            else:
+                in_string = False
+                idx = matched.end()
+            continue
+        matched = json_struct_token_re.search(text, idx)
+        if matched is None:
+            return
+        tok = matched.group(0)
+        idx = matched.end()
+        if tok == '"':
+            in_string = True
+        elif tok in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting too deep (>{max_depth}) in {label}")
+        else:
+            depth = max(0, depth - 1)

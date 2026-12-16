@@ -237,27 +237,33 @@ def render_agent_binary_attestation_script(
                 for (arch, libc), (_, sha) in claude_code_sha256.items()
             )
             sha_switch = f'case "${{arch}}:${{libc}}" in {sha_cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac'
-            hook_check = 'test ! -e "$ria_home/.local/bin/claude" && test ! -L "$ria_home/.local/bin/claude"'
+            hook_check = """test ! -e "$ria_home/.local/bin/claude"
+test ! -L "$ria_home/.local/bin/claude\""""
         case agent_name.codex:
             sha_cases = " ".join(
                 f'{arch}) sha="{sha}" ;;' for arch, sha in codex_binary_sha256.items()
             )
             sha_switch = f'case "$arch" in {sha_cases} *) echo "unsupported arch: $arch" >&2; exit 1 ;; esac'
-            hook_check = 'test ! -e "$ria_home/.local/bin/codex" && test ! -L "$ria_home/.local/bin/codex" && test ! -e "$ria_home/.nvm/nvm.sh" && test ! -L "$ria_home/.nvm/nvm.sh"'
+            hook_check = """test ! -e "$ria_home/.local/bin/codex"
+test ! -L "$ria_home/.local/bin/codex"
+test ! -e "$ria_home/.nvm/nvm.sh"
+test ! -L "$ria_home/.nvm/nvm.sh\""""
         case agent_name.antigravity_cli:
             sha_cases = " ".join(
                 f'{arch}:{libc}) sha="{sha}" ;;'
                 for (arch, libc), sha in antigravity_binary_sha256.items()
             )
             sha_switch = f'case "${{arch}}:${{libc}}" in {sha_cases} *) echo "unsupported target: ${{arch}}:${{libc}}" >&2; exit 1 ;; esac'
-            hook_check = f'test -L "$ria_home/.local/bin/agy" && test "$(readlink "$ria_home/.local/bin/agy")" = "{bin_path}"'
+            hook_check = f"""test -L "$ria_home/.local/bin/agy"
+test "$(readlink "$ria_home/.local/bin/agy")" = "{bin_path}\""""
         case agent_name.terminus_2:
             raise ValueError("terminus-2 has no native binary to attest")
 
     return f"""set -eu
 check_root_dir() {{
   d="$1"
-  test -d "$d" && test ! -L "$d"
+  test -d "$d"
+  test ! -L "$d"
   st="$(stat -c '%u %a' "$d")"
   du="${{st%% *}}"
   dm="${{st#* }}"
@@ -278,10 +284,14 @@ check_root_path_dir() {{
 }}
 check_root_file() {{
   f="$1"
-  test -f "$f" && test ! -L "$f"
+  test -f "$f"
+  test ! -L "$f"
   st="$(stat -c '%u %g %a %h' "$f")"
   set -- $st
-  test "$1" -eq 0 && test "$2" -eq 0 && test "$3" = "755" && test "$4" -eq 1
+  test "$1" -eq 0
+  test "$2" -eq 0
+  test "$3" = "755"
+  test "$4" -eq 1
 }}
 check_root_dir /
 check_root_dir /usr
@@ -303,10 +313,15 @@ test -n "$ria_pw"
 ria_uid="$(printf '%s' "$ria_pw" | cut -d: -f3)"
 ria_gid="$(printf '%s' "$ria_pw" | cut -d: -f4)"
 ria_home="$(printf '%s' "$ria_pw" | cut -d: -f6)"
-test "$ria_uid" -ge 1000 && test "$ria_uid" -ne 65534 && test "$ria_gid" -ne 0
+test "$ria_uid" -ge 1000
+test "$ria_uid" -ne 65534
+test "$ria_gid" -ne 0
 case " $(id -G {quoted_user}) " in *" 0 "*) exit 1 ;; esac
 case "$ria_home" in /*) ;; *) exit 1 ;; esac
-test "$ria_home" != "/" && test "$ria_home" != "/nonexistent" && test -d "$ria_home" && test ! -L "$ria_home"
+test "$ria_home" != "/"
+test "$ria_home" != "/nonexistent"
+test -d "$ria_home"
+test ! -L "$ria_home"
 {hook_check}
 test -n "${{PATH:-}}"
 case ":$PATH:" in *::*) exit 1 ;; esac
@@ -321,7 +336,8 @@ for seg in $PATH; do
     continue
   fi
   if [ "$seen_bin" -eq 0 ]; then
-    test ! -e "$seg/{bin_name}" && test ! -L "$seg/{bin_name}"
+    test ! -e "$seg/{bin_name}"
+    test ! -L "$seg/{bin_name}"
     anc="$seg"
     while [ "$anc" != "/" ] && [ ! -e "$anc" ] && [ ! -L "$anc" ]; do
       anc="${{anc%/*}}"
@@ -402,7 +418,12 @@ def render_agent_post_user_layers(
         'ria_uid="$(printf \'%s\' "$ria_pw" | cut -d: -f3)"',
         'ria_gid="$(printf \'%s\' "$ria_pw" | cut -d: -f4)"',
         'ria_home="$(printf \'%s\' "$ria_pw" | cut -d: -f6)"',
-        'test -n "$ria_uid" && test -n "$ria_gid" && test -n "$ria_home" && test "$ria_home" != "/" && test "$ria_home" != "/nonexistent" && test -d "$ria_home"',
+        'test -n "$ria_uid"',
+        'test -n "$ria_gid"',
+        'test -n "$ria_home"',
+        'test "$ria_home" != "/"',
+        'test "$ria_home" != "/nonexistent"',
+        'test -d "$ria_home"',
         'mkdir -p "$ria_home/.local/bin"',
         f'ln -sf {runtime_bin_dir}/agy "$ria_home/.local/bin/agy"',
         'chown -h "$ria_uid:$ria_gid" "$ria_home/.local" "$ria_home/.local/bin" "$ria_home/.local/bin/agy"',
@@ -418,7 +439,7 @@ def render_agent_fetch_stage(base_ref: str, agents: Sequence[agent_name]) -> lis
         [
             "set -eu",
             f"mkdir -p {agent_stage_bin_dir}",
-            "if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates; else echo 'unsupported package manager' >&2; exit 1; fi",
+            "if command -v apt-get >/dev/null 2>&1; then apt-get update; apt-get install -y --no-install-recommends curl ca-certificates; rm -rf /var/lib/apt/lists/*; elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl ca-certificates; else echo 'unsupported package manager' >&2; exit 1; fi",
         ]
     )
     lines = [
