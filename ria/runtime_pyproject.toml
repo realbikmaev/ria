@@ -4,7 +4,7 @@ version = "0.0.3"
 description = "Typed Python compiler from declarative RL task families to hardened Harbor tasks"
 readme = "README.md"
 authors = [{ name = "Khaidar Bikmaev", email = "khaidar@bikmaev.com" }]
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = ["cyclopts>=4.25.3,<5.0.0", "pydantic>=2.14.4"]
 
 [project.scripts]
@@ -24,9 +24,13 @@ module-root = ""
 addopts = "-m 'not docker'"
 markers = ["docker: end-to-end tests requiring Docker and harbor"]
 
+[tool.ruff]
+target-version = "py314"
+
 [tool.ty.environment]
 python = "./.venv"
 
 [tool.basedpyright]
 venvPath = "."
 venv = ".venv"
+pythonVersion = "3.14"

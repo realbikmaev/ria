@@ -184,7 +184,7 @@ def check_ast_node(
                     path,
                     node.lineno,
                     "future-import",
-                    "obsolete __future__ import on Python >=3.12",
+                    "obsolete __future__ import on Python >=3.14",
                 )
             ]
         case ast.BinOp(op=ast.Add(), left=left, right=right) if is_string_literal(

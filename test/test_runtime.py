@@ -682,7 +682,7 @@ class sdpa_probe(task):
 
     @override
     def build(self) -> harbor:
-        base = image.from_base("python:3.12-slim")
+        base = image.from_base("python:3.14-slim")
         box = container(image=base)
         return harbor(
             agent=stage(
@@ -756,7 +756,7 @@ class sdpa_sidecar_grade(task):
 
     @override
     def build(self) -> harbor:
-        base = image.from_base("python:3.12-slim")
+        base = image.from_base("python:3.14-slim")
         box = container(image=base)
         return harbor(
             agent=stage(
@@ -1030,7 +1030,7 @@ class crash_vsetup(task):
 
     @override
     def build(self) -> harbor:
-        box = container(image=image.from_base("python:3.12-slim"))
+        box = container(image=image.from_base("python:3.14-slim"))
         return harbor(
             agent=stage(container=box, workdir={str(workdir)!r}),
             verifier=stage(container=box, workdir={str(tmp_path / "vwd_crash")!r}),

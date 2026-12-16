@@ -16,6 +16,9 @@ def test_init_scaffolds_flat_project_builds_and_lints_clean(tmp_path: Path) -> N
     assert "tasks/" in gitignore
     assert "job/" in gitignore
     assert (root / "pyproject.toml").is_file()
+    assert 'requires-python = ">=3.14"' in (root / "pyproject.toml").read_text(
+        encoding="utf-8"
+    )
 
     cfg = cast(
         dict[str, dict[str, dict[str, object]]],

@@ -153,7 +153,7 @@ def detect_json_syntax_directive(
 
     try:
         parsed = cast(object, json.loads(joined, object_pairs_hook=capture_pairs))
-    except (json.JSONDecodeError, RecursionError):
+    except json.JSONDecodeError, RecursionError:
         return
     if not isinstance(parsed, dict) or not root_pairs:
         return
@@ -386,7 +386,7 @@ def parse_dockerfile_json_array(body: str) -> list[str] | None:
         return None
     try:
         parsed = cast(object, json.loads(cleaned))
-    except (json.JSONDecodeError, RecursionError):
+    except json.JSONDecodeError, RecursionError:
         return None
     if isinstance(parsed, list) and all(
         isinstance(item, str) for item in cast(list[object], parsed)

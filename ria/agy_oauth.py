@@ -480,7 +480,7 @@ def build_antigravity_oauth_cls() -> type:
                         register_model = not bool(
                             call_attr(self, "_model_is_known", model, known)
                         )
-                except (OSError, RuntimeError, ValueError, TimeoutError):
+                except OSError, RuntimeError, ValueError, TimeoutError:
                     _ = call_attr(
                         logger, "debug", "agy models listing failed; registering model"
                     )
@@ -525,7 +525,7 @@ def build_antigravity_oauth_cls() -> type:
                     self, "exec_as_agent", environment, command=f"touch {run_marker}"
                 )
                 marker_created = True
-            except (OSError, RuntimeError, ValueError, TimeoutError):
+            except OSError, RuntimeError, ValueError, TimeoutError:
                 _ = call_attr(
                     logger, "debug", "run marker creation failed; collecting unscoped"
                 )
@@ -549,7 +549,7 @@ def build_antigravity_oauth_cls() -> type:
                         environment,
                         command=f"{root_safe_path_prefix}; rm -f -- {quoted_token}",
                     )
-            except (OSError, RuntimeError, ValueError, TimeoutError):
+            except OSError, RuntimeError, ValueError, TimeoutError:
                 _ = call_attr(logger, "debug", "oauth token cleanup failed")
             try:
                 collect_cmd = call_attr(
@@ -558,7 +558,7 @@ def build_antigravity_oauth_cls() -> type:
                 _ = await acall_attr(
                     self, "exec_as_agent", environment, command=collect_cmd
                 )
-            except (OSError, RuntimeError, ValueError, TimeoutError):
+            except OSError, RuntimeError, ValueError, TimeoutError:
                 _ = call_attr(logger, "debug", "trajectory collection failed")
 
     oauth_cls = type(

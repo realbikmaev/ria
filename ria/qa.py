@@ -461,7 +461,7 @@ def expand_secret_needles(val: str) -> list[bytes]:
     if stripped_val.startswith(("{", "[")):
         try:
             parsed_json = cast(object, json.loads(stripped_val))
-        except (json.JSONDecodeError, RecursionError):
+        except json.JSONDecodeError, RecursionError:
             parsed_json = None
         if parsed_json is not None:
             collect_json_secret_leaves(parsed_json, add_sub)
@@ -587,7 +587,7 @@ def is_dotenv_copy_line(line: str) -> bool:
     if body.startswith("["):
         try:
             parsed = cast(object, json.loads(body))
-        except (json.JSONDecodeError, RecursionError):
+        except json.JSONDecodeError, RecursionError:
             parsed = None
         if isinstance(parsed, list):
             for item in cast(list[object], parsed):

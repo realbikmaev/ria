@@ -51,7 +51,7 @@ echo "kernel" > /home/agent/kernel.py
         """[project]
 name = "sdpa-agent"
 version = "0.1.0"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = []
 """,
         encoding="utf-8",
@@ -64,7 +64,7 @@ dependencies = []
         """[project]
 name = "sdpa-verifier"
 version = "0.1.0"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 dependencies = []
 """,
         encoding="utf-8",
@@ -612,7 +612,7 @@ def test_build_sidecars_lifecycle_buildable_and_artifacts(tmp_path: Path) -> Non
     _ = helper.write_text("print('ready')\n", encoding="utf-8")
     raw_sc_df = tmp_path / "Dockerfile.sidecar"
     _ = raw_sc_df.write_text(
-        f"FROM python:3.12-slim@sha256:{pinned_digest}\n", encoding="utf-8"
+        f"FROM python:3.14-slim@sha256:{pinned_digest}\n", encoding="utf-8"
     )
 
     task_py = tmp_path / "sidecar_sdpa.py"
@@ -639,7 +639,7 @@ class sidecar_sdpa(task):
 
     @override
     def build(self) -> harbor:
-        base = image.from_base("python:3.12-slim@sha256:{pinned_digest}")
+        base = image.from_base("python:3.14-slim@sha256:{pinned_digest}")
         box = container(image=base)
         buildable_sc = sidecar(
             image=base.run("echo ready").copy({str(helper)!r}, "/opt/serve.py"),

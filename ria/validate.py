@@ -235,7 +235,7 @@ def check_regular_file_at(
                 cur_fd = open_dir_checked(
                     segment, label=label, context="task bundle", dir_fd=cur_fd
                 )
-            except (FileNotFoundError, ValueError, OSError):
+            except FileNotFoundError, ValueError, OSError:
                 return f"missing or invalid directory for {label}"
             opened_fds.append(cur_fd)
         if not dir_contains_exact_name(cur_fd, rel_parts[-1]):
@@ -277,7 +277,7 @@ def check_dir_at(base_fd: int, rel_parts: Sequence[str], *, label: str) -> str |
                 cur_fd = open_dir_checked(
                     segment, label=label, context="task bundle", dir_fd=cur_fd
                 )
-            except (FileNotFoundError, ValueError, OSError):
+            except FileNotFoundError, ValueError, OSError:
                 return f"missing or invalid required directory: {label}"
             opened_fds.append(cur_fd)
         return None
@@ -347,7 +347,7 @@ def read_declared_env_compose_services(target_fd: int) -> set[str]:
         env_fd = open_dir_checked(
             "environment", label="environment", context="task bundle", dir_fd=target_fd
         )
-    except (FileNotFoundError, ValueError, OSError):
+    except FileNotFoundError, ValueError, OSError:
         return set()
     try:
         try:
@@ -377,7 +377,7 @@ def read_declared_env_compose_services(target_fd: int) -> set[str]:
                         continue
             return valid
         return set()
-    except (ValueError, TypeError, OSError):
+    except ValueError, TypeError, OSError:
         return set()
     finally:
         os.close(env_fd)
@@ -688,7 +688,7 @@ def check_strict_bundle_structure(
         env_fd = open_dir_checked(
             "environment", label="environment", context="task bundle", dir_fd=target_fd
         )
-    except (FileNotFoundError, ValueError, OSError):
+    except FileNotFoundError, ValueError, OSError:
         violations.append("missing or invalid required directory: environment/")
         env_fd = -1
     has_env_compose = False
@@ -740,7 +740,7 @@ def check_strict_bundle_structure(
         tests_fd = open_dir_checked(
             "tests", label="tests", context="task bundle", dir_fd=target_fd
         )
-    except (FileNotFoundError, ValueError, OSError):
+    except FileNotFoundError, ValueError, OSError:
         violations.append("missing or invalid required directory: tests/")
         return
     try:

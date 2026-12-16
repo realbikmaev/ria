@@ -103,7 +103,7 @@ def resolve_trusted_dir_path(raw_path: Path, *, euid: int, context: str) -> Path
             os.close(step_fd)
     try:
         resolved = raw_path.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except OSError, RuntimeError:
         return None
     try:
         dir_fd, canonical = open_dir_no_symlinks(
@@ -114,7 +114,7 @@ def resolve_trusted_dir_path(raw_path: Path, *, euid: int, context: str) -> Path
             require_trusted_target=False,
             expected_uid=euid,
         )
-    except (ValueError, OSError):
+    except ValueError, OSError:
         return None
     try:
         st = os.fstat(dir_fd)

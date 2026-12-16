@@ -1740,7 +1740,7 @@ def validate_agy_oauth_token_file(candidate: Path) -> Path:
 
     try:
         payload = cast(object, json.loads(raw_text))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError, UnicodeDecodeError:
         raise ValueError(
             f"invalid agy consumer OAuth token file at {token_label}: expected valid JSON; {missing_hint}"
         ) from None

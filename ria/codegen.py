@@ -704,7 +704,7 @@ def has_ria_project_lockfiles(dir_fd: int, root_dir: Path) -> bool:
             allow_hardlinks=True,
         )
         parsed = tomllib.loads(raw_toml)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     project_obj = parsed.get("project")
     return (

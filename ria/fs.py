@@ -138,7 +138,7 @@ def is_user_private_group(st: os.stat_result) -> bool:
                 set(other_gr.gr_mem) <= {pw.pw_name}
             ):
                 return False
-    except (KeyError, OSError):
+    except KeyError, OSError:
         return False
     return True
 

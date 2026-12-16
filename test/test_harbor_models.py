@@ -312,7 +312,7 @@ def test_submission_path_custody_validation() -> None:
 
 
 def test_sidecar_and_stage_validation() -> None:
-    base = image.from_base(f"python:3.12-slim@sha256:{valid_digest}")
+    base = image.from_base(f"python:3.14-slim@sha256:{valid_digest}")
     box = container(image=base)
 
     with pytest.raises(ValidationError, match="agent CLI builders"):
