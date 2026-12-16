@@ -26,6 +26,9 @@ write_bit_mask = 0o222
 group_other_mask = 0o077
 max_metadata_file_bytes = 256 * 1024
 max_json_nesting_depth = 64
+max_dotenv_scan_depth = 32
+max_dotenv_scan_dirs = 4096
+max_dotenv_scan_entries = 65_536
 min_scan_entry_slack = 256
 safe_open_flags = (
     os.O_RDONLY
@@ -1252,6 +1255,81 @@ def is_trusted_file_stat(
     )
 
 
+def ensure_no_dotenv_entries_in_tree(
+    root: Path,
+    *,
+    context: str,
+    max_depth: int = max_dotenv_scan_depth,
+    max_dirs: int = max_dotenv_scan_dirs,
+    max_entries: int = max_dotenv_scan_entries,
+) -> None:
+    root_fd = open_dir_checked(
+        root,
+        label=str(root),
+        context=context,
+    )
+    stack: list[tuple[int, PurePosixPath, int]] = [(root_fd, PurePosixPath("."), 0)]
+    dirs_seen = 0
+    entries_seen = 0
+    try:
+        while stack:
+            cur_fd, rel_base, depth = stack.pop()
+            subdirs: list[tuple[int, PurePosixPath, int]] = []
+            try:
+                names: list[str] = []
+                with os.scandir(cur_fd) as scanner:
+                    for entry in scanner:
+                        entries_seen += 1
+                        if entries_seen > max_entries:
+                            raise ValueError(
+                                f"{context} exceeds entry cap ({max_entries})"
+                            )
+                        names.append(entry.name)
+                names.sort()
+                for name in names:
+                    rel_path = (
+                        PurePosixPath(name)
+                        if rel_base == PurePosixPath(".")
+                        else rel_base / name
+                    )
+                    rel_text = sanitize_terminal_text(rel_path.as_posix())
+                    if is_env_secret_filename(name):
+                        raise ValueError(
+                            f"unexpected dotenv file or directory in {context}: {rel_text}; remove .env* files and directories from task bundle"
+                        )
+                    entry_st = os.stat(
+                        name,
+                        dir_fd=cur_fd,
+                        follow_symlinks=False,
+                    )
+                    if stat.S_ISLNK(entry_st.st_mode):
+                        raise ValueError(f"symlink refused in {context}: {rel_text}")
+                    if not stat.S_ISDIR(entry_st.st_mode):
+                        continue
+                    next_depth = depth + 1
+                    if next_depth > max_depth:
+                        raise ValueError(f"{context} exceeds max_depth ({max_depth})")
+                    dirs_seen += 1
+                    if dirs_seen > max_dirs:
+                        raise ValueError(f"{context} exceeds max_dirs ({max_dirs})")
+                    child_fd = open_dir_checked(
+                        name,
+                        label=rel_text,
+                        context=context,
+                        dir_fd=cur_fd,
+                    )
+                    subdirs.append((child_fd, rel_path, next_depth))
+                stack.extend(reversed(subdirs))
+                subdirs.clear()
+            finally:
+                for sub_fd, _, _ in subdirs:
+                    os.close(sub_fd)
+                os.close(cur_fd)
+    finally:
+        for leftover_fd, _, _ in stack:
+            os.close(leftover_fd)
+
+
 def copy_regular_file(
     src: str | Path,
     dst: str | Path,
@@ -1339,6 +1417,9 @@ def copy_dir_fd_checked(
         os.close(dst_root_fd)
 
 
+dotenv_word_stop_chars = frozenset({" ", "\t", "\n", ";", "&", "|", "(", ")", "{", "}"})
+
+
 def write_executable(
     path: Path,
     text: str,
@@ -1375,9 +1456,6 @@ def write_executable(
         )
     finally:
         os.close(parent_fd)
-
-
-dotenv_word_stop_chars = frozenset({" ", "\t", "\n", ";", "&", "|", "(", ")", "{", "}"})
 
 
 def sanitize_diagnostic_text(text: str) -> str:

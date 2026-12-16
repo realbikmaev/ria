@@ -708,6 +708,14 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
     monkeypatch.setattr("ria.run.shutil.which", fake_which)
     monkeypatch.setattr("ria.run.subprocess.run", fake_run)
 
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            root=project,
+        )
+    (task_dir / ".env").unlink()
+
     res = run_task(
         task_dir,
         agent="oracle",

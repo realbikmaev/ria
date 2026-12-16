@@ -67,15 +67,20 @@ task_id = "{victim}"
 
     leak_task = tmp_path / "leak-task"
     _ = shutil.copytree(prod_dir, leak_task)
-    _ = (leak_task / "environment" / "ria" / ".env").write_text(
-        'HF_TOKEN="hardcoded-secret-literal"\n',
+    leak_toml = leak_task / "task.toml"
+    _ = leak_toml.write_text(
+        leak_toml.read_text(encoding="utf-8")
+        + '\n[verifier.env]\nDATASET_SETUP_TOKEN = "hardcoded-secret-literal"\n',
         encoding="utf-8",
     )
     _ = (leak_task / "environment" / "ria" / "src" / "sdpa" / "task.py").write_text(
         'token = "hardcoded-secret-literal"\n',
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="QA snapshot leaks setup secret 'HF_TOKEN'"):
+    with pytest.raises(
+        ValueError,
+        match="QA snapshot leaks setup secret 'verifier.env.DATASET_SETUP_TOKEN'",
+    ):
         _ = stage_qa_task(leak_task, tmp_path / "staged-leak")
 
 
@@ -173,14 +178,19 @@ class sdpa(task):
     assert not (prod_dir / "environment" / "ria" / ".env").exists()
     assert (prod_dir / "environment" / "ria" / "qa_notes.txt").is_file()
 
-    _ = (prod_dir / "environment" / "ria" / ".env").write_text(
-        'HF_TOKEN="hf_super_secret_token"\n', encoding="utf-8"
-    )
-    prod_df_path = prod_dir / "environment" / "Dockerfile"
-    _ = prod_df_path.write_text(
-        prod_df_path.read_text(encoding="utf-8") + "COPY ria/.env /ria/.env\n",
-        encoding="utf-8",
-    )
+    nested_dotenv = prod_dir / "environment" / "ria" / ".env"
+    _ = nested_dotenv.write_text('HF_TOKEN="hf_super_secret_token"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(prod_dir, tmp_path / "staged-qa-tampered-file")
+    nested_dotenv.unlink()
+
+    nested_dotenv_dir = prod_dir / "environment" / "ria" / ".env.d"
+    nested_dotenv_dir.mkdir()
+    _ = (nested_dotenv_dir / "token").write_text("secret\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(prod_dir, tmp_path / "staged-qa-tampered-dir")
+    (nested_dotenv_dir / "token").unlink()
+    nested_dotenv_dir.rmdir()
 
     prod_instruction_before = (prod_dir / "instruction.md").read_text(encoding="utf-8")
     prod_toml_before = (prod_dir / "task.toml").read_text(encoding="utf-8")
@@ -204,13 +214,8 @@ class sdpa(task):
     assert (mirror / "environment" / "ria" / "src" / "sdpa" / "task.py").is_file()
     assert (mirror / "environment" / "ria" / "runtime" / "ria" / "runtime.py").is_file()
     assert not (mirror / "environment" / "ria" / ".env").exists()
-    mirror_dockerfile = (mirror / "environment" / "Dockerfile").read_text(
-        encoding="utf-8"
-    )
-    assert "COPY ria/.env /ria/.env" not in mirror_dockerfile
 
     dockerfile = (staged / "environment" / "Dockerfile").read_text(encoding="utf-8")
-    assert "COPY ria/.env /ria/.env" in dockerfile
     assert "COPY task/ /home/agent/task/" in dockerfile
     assert "chmod -R a+rX,a-w /home/agent/task" in dockerfile
     assert "chmod -R a+rX,a-w" in dockerfile

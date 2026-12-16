@@ -1049,6 +1049,44 @@ model = "openai/gpt-6.2-sol"
             )
 
 
+def test_strict_run_and_qa_reject_nested_dotenv_entries_anywhere_in_task(
+    tmp_path: Path,
+) -> None:
+    project = init_project("sdpa", into=tmp_path)
+    built = build_tasks(
+        str(project / "sdpa" / "task.py"),
+        into=project / "tasks",
+        lint=False,
+    )
+    task_dir = built.written[0]
+    nested_env = task_dir / "environment" / "ria" / ".env"
+    _ = nested_env.write_text("SECRET_TOKEN=leaked-1234\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(task_dir, tmp_path / "qa-out")
+
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            dry_run=True,
+            root=project,
+        )
+
+    nested_env.unlink()
+    nested_env_dir = task_dir / "tests" / "sub" / ".env.local"
+    nested_env_dir.mkdir(parents=True)
+    _ = (nested_env_dir / "cred").write_text("SECRET=1\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = run_task(
+            task_dir,
+            agent="oracle",
+            dry_run=True,
+            root=project,
+        )
+
+
 def test_strict_preset_agent_and_kwargs_allowlist(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3089,8 +3127,12 @@ PAD="zxqv_pad_only"\rHF_TOKEN="sk-lone-cr-secret-9999"\rCONT=\\
     _ = (ria_envd_dir / "tokens").write_text(
         "v=1\nsk-envd-raw-secret-9999\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="leaks setup secret"):
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
         _ = stage_qa_task(envd_task, tmp_path / "qa_envd_out")
+    envd_mirror_stage = tmp_path / "qa_envd_mirror"
+    copy_task_tree_safe(envd_task, envd_mirror_stage)
+    with pytest.raises(ValueError, match="leaks setup secret"):
+        _ = mirror_task_without_secrets(envd_mirror_stage)
 
     nested_task = tmp_path / "nested_task"
     _ = shutil.copytree(base_task, nested_task)
@@ -5738,16 +5780,23 @@ fi
         'if [ "$MODE" = "1" ]; then\nexport QA_ENVRC_TOKEN="nvfp4-qa-envrc-9999"\nfi\n',
         encoding="utf-8",
     )
-    staged = stage_qa_task(prod_dir, tmp_path / "qa_envrc_clean")
-    mirror_env = staged / "environment" / "task" / "environment"
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(prod_dir, tmp_path / "qa_envrc_nested_fail")
+
+    envrc_stage = tmp_path / "qa_envrc_clean"
+    copy_task_tree_safe(prod_dir, envrc_stage)
+    mirror_dir = mirror_task_without_secrets(envrc_stage)
+    mirror_env = mirror_dir / "environment"
     assert not (mirror_env / "ria" / ".envrc").exists()
     assert not (mirror_env / "ria" / ".ENVRC").exists()
 
     _ = (prod_dir / "instruction.md").write_text(
         "leaked nvfp4-qa-envrc-9999\n", encoding="utf-8"
     )
+    envrc_leak_stage = tmp_path / "qa_envrc_leak"
+    copy_task_tree_safe(prod_dir, envrc_leak_stage)
     with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
-        _ = stage_qa_task(prod_dir, tmp_path / "qa_envrc_leak")
+        _ = mirror_task_without_secrets(envrc_leak_stage)
 
 
 def test_dotenv_multiline_bom_envrc_and_env_dir_secret_scan(tmp_path: Path) -> None:
@@ -5799,27 +5848,33 @@ export C=x D=dummy-unquoted-multi-6667
     _ = (env_d / "secrets.conf").write_text(
         "CONF_KEY=dummy-envdir-secret-7777\n", encoding="utf-8"
     )
+    with pytest.raises(ValueError, match="unexpected dotenv file"):
+        _ = stage_qa_task(prod_dir, tmp_path / "qa_nested_dotenv_fail")
     instr_path = prod_dir / "instruction.md"
     orig_instr = instr_path.read_text(encoding="utf-8")
-    for leaked in (
-        "dummy-bom-secret-1111",
-        "dummy-pem-body-2221",
-        "dummy-multi-2222",
-        "dummy-line2-secret-2223",
-        "abc$def-3333",
-        "abc`def-3334",
-        "ab'secret-4444",
-        "absecret-4445",
-        "dummy-decl-5551",
-        "dummy-type-5552",
-        "dummy-ro-5553",
-        "dummy-multi-assign-6666",
-        "dummy-unquoted-multi-6667",
-        "dummy-envdir-secret-7777",
+    for idx, leaked in enumerate(
+        (
+            "dummy-bom-secret-1111",
+            "dummy-pem-body-2221",
+            "dummy-multi-2222",
+            "dummy-line2-secret-2223",
+            "abc$def-3333",
+            "abc`def-3334",
+            "ab'secret-4444",
+            "absecret-4445",
+            "dummy-decl-5551",
+            "dummy-type-5552",
+            "dummy-ro-5553",
+            "dummy-multi-assign-6666",
+            "dummy-unquoted-multi-6667",
+            "dummy-envdir-secret-7777",
+        )
     ):
         _ = instr_path.write_text(f"{orig_instr}\n{leaked}\n", encoding="utf-8")
+        leak_stage = tmp_path / f"qa_leak_{idx}"
+        copy_task_tree_safe(prod_dir, leak_stage)
         with pytest.raises(ValueError, match="QA snapshot leaks setup secret"):
-            _ = stage_qa_task(prod_dir, tmp_path / "qa_leak")
+            _ = mirror_task_without_secrets(leak_stage)
 
 
 def test_dockerfile_unpinned_refs_catches_escape_syntax_heredoc_mount_and_onbuild(

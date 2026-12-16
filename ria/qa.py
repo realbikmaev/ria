@@ -41,6 +41,7 @@ from ria.fs import (
     copy_chunk_bytes,
     copy_dir_fd_checked,
     copy_tree_checked,
+    ensure_no_dotenv_entries_in_tree,
     is_env_secret_filename,
     load_task_toml,
     max_metadata_file_bytes,
@@ -2648,6 +2649,7 @@ def validate_qa_staged_source(
     allowed_vars: frozenset[str],
     dangerously_allow_unpinned_containers: bool,
 ) -> None:
+    ensure_no_dotenv_entries_in_tree(tmp_stage, context="QA task bundle")
     stage_dirs = discover_qa_stage_dirs(tmp_stage)
     validate_task_hard_invariants(
         prod_toml,

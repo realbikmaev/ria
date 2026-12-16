@@ -51,6 +51,7 @@ from ria.container import (
 )
 from ria.fs import (
     check_json_nesting_depth,
+    ensure_no_dotenv_entries_in_tree,
     has_unsafe_write_mode,
     is_env_secret_filename,
     is_trusted_dir_stat,
@@ -1064,6 +1065,8 @@ def validate_and_stage_canonical_compose_manifests(
     dangerously_allow_vanilla_tasks: bool = False,
     dangerously_allow_modal_compose: bool = False,
 ) -> None:
+    if not dangerously_allow_vanilla_tasks:
+        ensure_no_dotenv_entries_in_tree(task_dir, context="task bundle")
     warned_modal_compose = False
     for subdir_label, sub_dir in discover_compose_dirs(task_dir):
         dir_fd = open_dir_checked(
