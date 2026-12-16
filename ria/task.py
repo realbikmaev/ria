@@ -78,11 +78,7 @@ class task(BaseModel):
     @override
     def model_post_init(self, context: object, /) -> None:
         _ = context
-        object.__setattr__(
-            self,
-            "__pydantic_private__",
-            {rng_private_slot_key: rng_holder()},
-        )
+        _ = self.rng_state()
 
     def rng_state(self) -> rng_holder:
         private = self.__pydantic_private__

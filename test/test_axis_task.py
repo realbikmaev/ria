@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Self, cast
 
 import pytest
-from pydantic import ValidationError, computed_field, model_validator
+from pydantic import PrivateAttr, ValidationError, computed_field, model_validator
 
 from ria import axis, phase, task
 
@@ -29,6 +29,25 @@ class shape(axis):
 def test_zero_axis_task_id_uses_class_name() -> None:
     assert smoke.axis_fields() == []
     assert smoke().id == "smoke"
+
+
+def test_task_validator_refuses_ngmi_and_forbids_extra() -> None:
+    with pytest.raises(ValidationError, match="nvfp4 and fp8 stop at 8k"):
+        _ = sdpa(
+            op=op.mha,
+            dtype=dtype.nvfp4,
+            shape=shape.s32k,
+        )
+
+    with pytest.raises(ValidationError):
+        _ = sdpa.model_validate(
+            {
+                "op": "mha",
+                "dtype": "bf16",
+                "shape": "8k",
+                "unknown": 1,
+            }
+        )
 
 
 class sdpa(task):
@@ -57,25 +76,6 @@ class sdpa(task):
 
 class smoke(task):
     warmup: int = 1
-
-
-def test_task_validator_refuses_ngmi_and_forbids_extra() -> None:
-    with pytest.raises(ValidationError, match="nvfp4 and fp8 stop at 8k"):
-        _ = sdpa(
-            op=op.mha,
-            dtype=dtype.nvfp4,
-            shape=shape.s32k,
-        )
-
-    with pytest.raises(ValidationError):
-        _ = sdpa.model_validate(
-            {
-                "op": "mha",
-                "dtype": "bf16",
-                "shape": "8k",
-                "unknown": 1,
-            }
-        )
 
 
 def test_task_id_replaces_underscores_with_hyphens() -> None:
@@ -146,6 +146,24 @@ def test_task_axis_fields_and_declaration_order_id() -> None:
     assert t.id == "gqa-nvfp4-8k"
     assert t.atol == 5e-2
     assert "seed" not in sdpa.field_names()
+
+
+def test_subclass_private_attr_preserved() -> None:
+    sub_cls = cast(
+        type[task],
+        type(
+            "private_attr_task",
+            (task,),
+            {"_tag": PrivateAttr(default="kept")},
+        ),
+    )
+    inst = sub_cls()
+    private = inst.__pydantic_private__
+    assert private is not None
+    assert private["_tag"] == "kept"
+    _ = inst.bind_seed(7)
+    assert private["_tag"] == "kept"
+    assert inst.rng_state().seed == 7
 
 
 def test_optional_and_required_hooks() -> None:
