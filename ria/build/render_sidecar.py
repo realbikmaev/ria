@@ -1,4 +1,5 @@
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from ria.build.render_docker import (
     stage_image_steps,
 )
 from ria.core.file_io import write_regular_text_pinned
+from ria.core.terminal import sanitize_terminal_text
 from ria.core.toml_yaml import dump_yaml
 from ria.core.trust import (
     file_mode,
@@ -19,10 +21,42 @@ from ria.model.container import (
     image,
     sidecar,
 )
+from ria.parse.env_policy import sidecar_whole_env_var_re
 
 
 def has_positive_gpus(gpus: int | None) -> bool:
     return gpus is not None and gpus > 0
+
+
+def collect_sidecar_host_env_vars(env: Mapping[str, str]) -> list[str]:
+    refs: list[str] = []
+    for env_key, env_val in env.items():
+        matched = sidecar_whole_env_var_re.fullmatch(env_val)
+        if matched is not None:
+            refs.append(f"{env_key}=${{{matched.group(1)}}}")
+    return refs
+
+
+def ensure_sidecar_host_env_allowed(
+    name: str,
+    env: Mapping[str, str],
+    *,
+    dangerously_allow_sidecar_host_env: bool,
+) -> None:
+    host_refs = collect_sidecar_host_env_vars(env)
+    if not host_refs:
+        return
+    safe_name = sanitize_terminal_text(name)
+    refs_str = ", ".join(repr(sanitize_terminal_text(item)) for item in host_refs)
+    if dangerously_allow_sidecar_host_env:
+        print(
+            f"WARNING: --dangerously-allow-sidecar-host-env enabled for sidecar {safe_name!r}; generated docker-compose.yaml will expand ambient host env var(s) {refs_str} under direct Harbor runs",
+            file=sys.stderr,
+        )
+        return
+    raise ValueError(
+        f"sidecar {safe_name!r} env interpolates host env var(s) {refs_str} into portable docker-compose.yaml; use literal values, escape '$' as '$$', or pass --dangerously-allow-sidecar-host-env"
+    )
 
 
 def is_disallowed_raw_sidecar(
@@ -45,6 +79,7 @@ def build_sidecar_service_entry(
     stage_fd: int | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
+    dangerously_allow_sidecar_host_env: bool = False,
 ) -> dict[str, object]:
     label = f"sidecar {name!r} image"
     service: dict[str, object] = {}
@@ -134,6 +169,11 @@ def build_sidecar_service_entry(
         service["image"] = sc.image.base
 
     if sc.env:
+        ensure_sidecar_host_env_allowed(
+            name,
+            sc.env,
+            dangerously_allow_sidecar_host_env=dangerously_allow_sidecar_host_env,
+        )
         service["environment"] = dict(sc.env)
     if sc.command:
         service["command"] = [token.replace("$", "$$") for token in sc.command]
@@ -173,6 +213,7 @@ def render_compose(
     stage_fd: int | None = None,
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
+    dangerously_allow_sidecar_host_env: bool = False,
 ) -> str:
     services: dict[str, object] = {}
     for name, sc in sidecars.items():
@@ -187,5 +228,6 @@ def render_compose(
             stage_fd=stage_fd,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+            dangerously_allow_sidecar_host_env=dangerously_allow_sidecar_host_env,
         )
     return dump_yaml({"services": services})

@@ -17,14 +17,12 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0,<10.0.0",
-    "slopless",
+    "slopless>=0.1.0",
 ]
 
 [tool.uv.build-backend]
 module-root = ""
-
-[tool.uv.sources]
-slopless = { path = "../slopless", editable = true }
+module-name = "ria"
 
 [tool.pytest.ini_options]
 addopts = "-m 'not docker'"

@@ -10,14 +10,20 @@ import pytest
 from ria import init_project
 from ria.build.emit import run_harbor_lint
 from ria.build.render_docker import ensure_dockerfile_text_pinned
+from ria.build.render_sidecar import render_compose
 from ria.core.exec_bin import (
     build_minimal_tool_env,
     sanitize_path_env,
     validate_trusted_executable_path,
 )
+from ria.model.container import (
+    image,
+    sidecar,
+)
 from ria.parse.dockerfile_check import dockerfile_unpinned_refs_text
 from ria.policy.bundle import render_agent_setup_command
 from ria.policy.invariants import validate_task_hard_invariants
+from ria.ria import ria
 from ria.run.config import (
     agent_preset,
     load_config,
@@ -185,6 +191,40 @@ def test_daybreak_sec002_private_dotenv_and_secret_ria_toml(tmp_path: Path) -> N
         _ = load_config(proj)
     os.chmod(cfg_path, 0o600)
     assert load_config(proj).env == {"OPENAI_API_KEY": "sk-live-secret-value"}
+
+
+def test_daybreak_62cbc2d0_sidecar_host_env_requires_dangerous_flag(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    literal_sc = sidecar(
+        image=image.from_base(pinned_image),
+        env={"MODE": "prod", "PRICE": "$$10"},
+        ports=[8000],
+    )
+    literal_yaml = render_compose({"judge": literal_sc})
+    assert 'MODE: "prod"' in literal_yaml
+    assert capsys.readouterr().err == ""
+
+    interp_sc = sidecar(
+        image=image.from_base(pinned_image),
+        env={"HF_TOKEN": "${HF_TOKEN}"},
+        ports=[8000],
+    )
+    with pytest.raises(ValueError, match="dangerously-allow-sidecar-host-env"):
+        _ = render_compose({"judge": interp_sc})
+
+    allowed_yaml = render_compose(
+        {"judge": interp_sc},
+        dangerously_allow_sidecar_host_env=True,
+    )
+    assert 'HF_TOKEN: "${HF_TOKEN}"' in allowed_yaml
+    warn_err = capsys.readouterr().err
+    assert "WARNING: --dangerously-allow-sidecar-host-env" in warn_err
+    assert "HF_TOKEN=${HF_TOKEN}" in warn_err
+
+    with pytest.raises(SystemExit) as exc:
+        ria(["build", "x.py", "--no-dangerously-allow-sidecar-host-env"])
+    assert exc.value.code != 0
 
 
 def test_daybreak_62cbc2d0_custom_buildkit_syntax_frontend_rejected(

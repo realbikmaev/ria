@@ -18,6 +18,7 @@ e2e:
 
 build:
     uv build --clear --no-create-gitignore
+    @uv run python -c 'import pathlib, re, tarfile, zipfile; z = zipfile.ZipFile(next(pathlib.Path("dist").glob("*.whl"))); ok_pkg = {"ria/py.typed", "ria/runtime_pyproject.toml", "ria/runtime_uv.lock"}; bad_w = [n for n in z.namelist() if not (n.endswith("/") or re.fullmatch(r"ria-[^/]+\.dist-info/[^/]+", n) or (n.startswith("ria/") and n.endswith(".py")) or n in ok_pkg)]; assert not bad_w, f"unexpected wheel entries: {bad_w}"; t = tarfile.open(next(pathlib.Path("dist").glob("*.tar.gz"))); ok_root = {"PKG-INFO", "pyproject.toml", "pyproject.toml.orig", "README.md"}; bad_s = [m.name for m in t.getmembers() if not m.isdir() and (rel := m.name.split("/", 1)[1] if "/" in m.name else "") not in ok_root and rel not in ok_pkg and not (rel.startswith("ria/") and rel.endswith(".py"))]; assert not bad_s, f"unexpected sdist entries: {bad_s}"'
 
 install:
     uv tool install --editable --force .

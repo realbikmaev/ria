@@ -175,6 +175,7 @@ def build_task(
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
     dangerously_allow_extra_toml: bool = False,
+    dangerously_allow_sidecar_host_env: bool = False,
 ) -> Path:
     """Emit a single vanilla Harbor `tasks/<id>/` directory."""
     safe_id = validate_task_id(item.id)
@@ -301,6 +302,7 @@ def build_task(
                             stage_fd=env_fd,
                             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+                            dangerously_allow_sidecar_host_env=dangerously_allow_sidecar_host_env,
                         ),
                         mode=file_mode,
                         overwrite=False,
@@ -363,6 +365,7 @@ def build_task(
                             stage_fd=tests_fd,
                             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
                             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+                            dangerously_allow_sidecar_host_env=dangerously_allow_sidecar_host_env,
                         ),
                         mode=file_mode,
                         overwrite=False,
@@ -414,6 +417,7 @@ def build_tasks(
     dangerously_allow_unpinned_containers: bool = False,
     dangerously_allow_raw_dockerfile: bool = False,
     dangerously_allow_extra_toml: bool = False,
+    dangerously_allow_sidecar_host_env: bool = False,
     overrides: Sequence[str] = (),
 ) -> build_result:
     """Resolve a task template, enumerate tasks, emit Harbor dirs, and lint."""
@@ -433,6 +437,7 @@ def build_tasks(
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
             dangerously_allow_extra_toml=dangerously_allow_extra_toml,
+            dangerously_allow_sidecar_host_env=dangerously_allow_sidecar_host_env,
         )
         for item in gen.tasks
     ]

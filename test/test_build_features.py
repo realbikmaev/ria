@@ -32,10 +32,18 @@ def test_build_split_verifier_and_sidecar_and_dry_run(tmp_path: Path) -> None:
     assert dry.written == []
     assert not out.exists()
 
+    with pytest.raises(ValueError, match="dangerously-allow-sidecar-host-env"):
+        _ = build_tasks(
+            str(task_py),
+            into=out,
+            prune=False,
+        )
+
     built = build_tasks(
         str(task_py),
         into=out,
         prune=False,
+        dangerously_allow_sidecar_host_env=True,
     )
     assert len(built.written) == 5
 

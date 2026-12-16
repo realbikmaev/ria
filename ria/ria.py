@@ -225,6 +225,13 @@ def cmd_build(
             help="Allow non-empty harbor.extra_toml merges within the extra_toml allowlist (prints a stderr warning).",
         ),
     ] = False,
+    dangerously_allow_sidecar_host_env: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow sidecar.env '${VAR}' host-environment interpolation in generated docker-compose.yaml (prints a stderr warning).",
+        ),
+    ] = False,
     into: Path | None = None,
     overrides: Annotated[
         tuple[str, ...],
@@ -243,6 +250,7 @@ def cmd_build(
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
             dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
             dangerously_allow_extra_toml=dangerously_allow_extra_toml,
+            dangerously_allow_sidecar_host_env=dangerously_allow_sidecar_host_env,
             overrides=overrides,
         )
     except (ValueError, OSError, TypeError, RuntimeError) as err:

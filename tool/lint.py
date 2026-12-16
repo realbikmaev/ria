@@ -68,6 +68,9 @@ runtime_parity_pairs: tuple[tuple[str, str], ...] = (
     ("pyproject.toml", "ria/runtime_pyproject.toml"),
     ("uv.lock", "ria/runtime_uv.lock"),
 )
+allowed_package_data = frozenset(
+    {"py.typed", "runtime_pyproject.toml", "runtime_uv.lock"}
+)
 
 
 def find_import_cycles(graph: dict[str, set[str]]) -> list[str]:
@@ -184,6 +187,28 @@ def check_layer_dag(root: Path) -> list[str]:
     return errors
 
 
+def is_allowed_package_file(rel: Path) -> bool:
+    return rel.suffix == ".py" or rel.as_posix() in allowed_package_data
+
+
+def check_package_allowlist(root: Path) -> list[str]:
+    pkg_dir = root / "ria"
+    if not pkg_dir.is_dir():
+        return ["missing ria/ package directory"]
+    errors: list[str] = []
+    for path in sorted(pkg_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(pkg_dir)
+        if "__pycache__" in rel.parts:
+            continue
+        if not is_allowed_package_file(rel):
+            errors.append(
+                f"ria/{rel.as_posix()}: unexpected non-allowlisted file inside wheel package"
+            )
+    return errors
+
+
 def check_runtime_lock_parity(root: Path) -> list[str]:
     errors: list[str] = []
     for src_rel, dst_rel in runtime_parity_pairs:
@@ -250,6 +275,7 @@ def check_repo(root: Path) -> list[str]:
         *check_forbidden_dependencies(root),
         *check_no_todo_md(root),
         *check_runtime_lock_parity(root),
+        *check_package_allowlist(root),
         *check_layer_dag(root),
     ]
 

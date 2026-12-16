@@ -237,7 +237,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = ">=9.2.0,<10.0.0" },
-    { name = "slopless", editable = "../slopless" },
+    { name = "slopless", specifier = ">=0.1.0" },
 ]
 
 [[package]]
@@ -268,8 +268,12 @@ wheels = [
 
 [[package]]
 name = "slopless"
-version = "0.0.2"
-source = { editable = "../slopless" }
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/3a/ff374ed27cc5d2cc5d5fdb4da85f446dfa4038aef8e9b1e57cf5ad10516f/slopless-0.1.0.tar.gz", hash = "sha256:a5ed9828605e10254b2fc7059073cc6a7e12fed58dc71729c4686a793529e2e5", size = 19351, upload-time = "2026-12-16T19:05:17.097Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/93/fb/7efe28e6c719d1cfac1997d5479dac3bf72dc73cd19a5665964f30ef44a4/slopless-0.1.0-py3-none-any.whl", hash = "sha256:006be4a26431433ed336df2ef718be2f8c8c60144bc01a3db141582a409d2eab", size = 29034, upload-time = "2026-12-16T19:05:16.123Z" },
+]
 
 [[package]]
 name = "typing-extensions"
