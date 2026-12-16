@@ -8,26 +8,12 @@ from pathlib import Path
 from typing import cast
 
 copy_chunk_bytes = 65_536
-
-
 file_mode = 0o644
-
-
 exec_mode = 0o755
-
-
 private_file_mode = 0o600
-
-
 private_exec_mode = 0o700
-
-
 private_dir_mode = 0o700
-
-
 max_metadata_file_bytes = 256 * 1024
-
-
 safe_open_flags = (
     os.O_RDONLY
     | getattr(
@@ -41,8 +27,6 @@ safe_open_flags = (
         0,
     )
 )
-
-
 safe_write_flags = (
     os.O_WRONLY
     | os.O_CREAT
@@ -53,8 +37,6 @@ safe_write_flags = (
         0,
     )
 )
-
-
 safe_dir_open_flags = (
     os.O_RDONLY
     | getattr(
@@ -68,11 +50,7 @@ safe_dir_open_flags = (
         0,
     )
 )
-
-
 posix_acl_access_xattr = "system.posix_acl_access"
-
-
 acl_absent_errnos: frozenset[int] = frozenset(
     err
     for err in (
@@ -94,8 +72,6 @@ acl_absent_errnos: frozenset[int] = frozenset(
     )
     if isinstance(err, int)
 )
-
-
 darwin_root_symlinks = frozenset({"var", "tmp"})
 
 
@@ -152,6 +128,52 @@ def is_untrusted_target_hop(
     )
 
 
+def is_untrusted_ancestor_hop(
+    is_last: bool,
+    require_trusted_ancestors: bool,
+    st: os.stat_result,
+    *,
+    expected_uid: int | None,
+    fd: int,
+) -> bool:
+    return (
+        not is_last
+        and require_trusted_ancestors
+        and not is_trusted_ancestor_stat(
+            st,
+            expected_uid=expected_uid,
+            fd=fd,
+        )
+    )
+
+
+def is_root_symlink_stat(st: os.stat_result | None) -> bool:
+    return st is not None and stat.S_ISLNK(st.st_mode) and st.st_uid == 0
+
+
+def is_darwin_root_symlink_hop(
+    idx: int,
+    canonical_parts: list[str],
+    seg: str,
+) -> bool:
+    return (
+        idx == 0
+        and sys.platform == "darwin"
+        and not canonical_parts
+        and seg in darwin_root_symlinks
+    )
+
+
+def collect_path_segments(raw_abs: Path) -> list[str]:
+    return [part for part in raw_abs.parts[1:] if part not in {"", "."}]
+
+
+def is_root_owned_sticky_dir(st: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+    )
+
+
 def is_other_group_with_extra_members(
     other_gr: grp.struct_group,
     st: os.stat_result,
@@ -193,97 +215,8 @@ def is_user_private_group(st: os.stat_result) -> bool:
     return True
 
 
-def has_posix_access_acl(fd: int | None) -> bool:
-    if sys.platform != "linux":
-        return False
-    if fd is None:
-        return True
-    getxattr_fn = getattr(
-        os,
-        "getxattr",
-        None,
-    )
-    if not callable(getxattr_fn):
-        return True
-    try:
-        raw = cast(bytes, getxattr_fn(fd, posix_acl_access_xattr))
-    except OSError as err:
-        return err.errno not in acl_absent_errnos
-    return bool(raw)
-
-
 def has_mode_bits(mode: int, mask: int) -> bool:
     return bool(mode & mask)
-
-
-def has_unsafe_write_mode(st: os.stat_result, *, fd: int | None = None) -> bool:
-    if has_mode_bits(st.st_mode, stat.S_IWOTH):
-        return True
-    if has_mode_bits(st.st_mode, stat.S_IWGRP):
-        if has_posix_access_acl(fd):
-            return True
-        return not is_user_private_group(st)
-    return False
-
-
-def is_root_owned_sticky_dir(st: os.stat_result) -> bool:
-    return (
-        stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
-    )
-
-
-def is_trusted_ancestor_stat(
-    st: os.stat_result,
-    *,
-    expected_uid: int | None = None,
-    fd: int | None = None,
-) -> bool:
-    uid = os.geteuid() if expected_uid is None else expected_uid
-    if not stat.S_ISDIR(st.st_mode):
-        return False
-    if is_root_owned_sticky_dir(st):
-        return True
-    return st.st_uid in {0, uid} and not has_unsafe_write_mode(st, fd=fd)
-
-
-def is_untrusted_ancestor_hop(
-    is_last: bool,
-    require_trusted_ancestors: bool,
-    st: os.stat_result,
-    *,
-    expected_uid: int | None,
-    fd: int,
-) -> bool:
-    return (
-        not is_last
-        and require_trusted_ancestors
-        and not is_trusted_ancestor_stat(
-            st,
-            expected_uid=expected_uid,
-            fd=fd,
-        )
-    )
-
-
-def is_root_symlink_stat(st: os.stat_result | None) -> bool:
-    return st is not None and stat.S_ISLNK(st.st_mode) and st.st_uid == 0
-
-
-def is_darwin_root_symlink_hop(
-    idx: int,
-    canonical_parts: list[str],
-    seg: str,
-) -> bool:
-    return (
-        idx == 0
-        and sys.platform == "darwin"
-        and not canonical_parts
-        and seg in darwin_root_symlinks
-    )
-
-
-def collect_path_segments(raw_abs: Path) -> list[str]:
-    return [part for part in raw_abs.parts[1:] if part not in {"", "."}]
 
 
 def open_dir_no_symlinks(
@@ -492,6 +425,10 @@ def open_dir_checked(
         raise
 
 
+def is_errno(err: OSError, code: int) -> bool:
+    return err.errno == code
+
+
 def open_or_create_dir_checked(
     name: str | Path,
     *,
@@ -540,9 +477,48 @@ def is_trusted_dir_stat(
     )
 
 
+def is_trusted_ancestor_stat(
+    st: os.stat_result,
+    *,
+    expected_uid: int | None = None,
+    fd: int | None = None,
+) -> bool:
+    uid = os.geteuid() if expected_uid is None else expected_uid
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if is_root_owned_sticky_dir(st):
+        return True
+    return st.st_uid in {0, uid} and not has_unsafe_write_mode(st, fd=fd)
+
+
 def is_symlink_stat(st: os.stat_result | None) -> bool:
     return st is not None and stat.S_ISLNK(st.st_mode)
 
 
-def is_errno(err: OSError, code: int) -> bool:
-    return err.errno == code
+def has_unsafe_write_mode(st: os.stat_result, *, fd: int | None = None) -> bool:
+    if has_mode_bits(st.st_mode, stat.S_IWOTH):
+        return True
+    if has_mode_bits(st.st_mode, stat.S_IWGRP):
+        if has_posix_access_acl(fd):
+            return True
+        return not is_user_private_group(st)
+    return False
+
+
+def has_posix_access_acl(fd: int | None) -> bool:
+    if sys.platform != "linux":
+        return False
+    if fd is None:
+        return True
+    getxattr_fn = getattr(
+        os,
+        "getxattr",
+        None,
+    )
+    if not callable(getxattr_fn):
+        return True
+    try:
+        raw = cast(bytes, getxattr_fn(fd, posix_acl_access_xattr))
+    except OSError as err:
+        return err.errno not in acl_absent_errnos
+    return bool(raw)

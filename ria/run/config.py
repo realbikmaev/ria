@@ -1,5 +1,4 @@
 import os
-import stat
 import tomllib
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -20,17 +19,13 @@ from pydantic import (
 )
 
 from ria.core.dotenv import parse_dotenv
-from ria.core.file_io import (
-    open_regular_file_checked,
-    read_bounded_text,
-)
+from ria.core.file_io import open_regular_file_checked
 from ria.core.json_toml import (
     load_task_toml,
     task_id_from_toml,
 )
 from ria.core.terminal import sanitize_terminal_text
 from ria.core.trust import (
-    has_unsafe_write_mode,
     max_metadata_file_bytes,
     open_dir_no_symlinks,
     safe_dir_open_flags,
@@ -39,6 +34,12 @@ from ria.core.trust import (
 from ria.parse.dockerfile_ref import validate_env_key
 from ria.parse.env_policy import is_blocked_host_env_key
 from ria.parse.network import validate_allowed_hosts
+from ria.run.config_privacy import (
+    find_literal_secret_env_key,
+    is_trusted_config_dir_stat,
+    is_trusted_config_file_stat,
+    read_trusted_config_with_privacy_at_fd,
+)
 from ria.run.endpoint import validate_endpoint_env_templates
 from ria.run.preset_policy import (
     validate_agent_identifier,
@@ -293,28 +294,16 @@ def read_trusted_config_text_at_fd(
     filename: str,
     *,
     context: str,
+    require_private: bool = False,
 ) -> str | None:
-    if not is_trusted_config_dir_stat(os.fstat(dir_fd), fd=dir_fd):
-        raise ValueError(f"untrusted config directory refused: {directory}")
-    label = str(directory / filename)
-    try:
-        with open_regular_file_checked(
-            filename,
-            max_bytes=max_metadata_file_bytes,
-            label=label,
-            context=context,
-            dir_fd=dir_fd,
-        ) as (reader, file_st):
-            if not is_trusted_config_file_stat(file_st, fd=reader.fileno()):
-                raise ValueError(f"untrusted config file refused: {label}")
-            return read_bounded_text(
-                reader,
-                max_bytes=max_metadata_file_bytes,
-                label=label,
-                context=context,
-            )
-    except FileNotFoundError:
-        return None
+    loaded = read_trusted_config_with_privacy_at_fd(
+        dir_fd,
+        directory,
+        filename,
+        context=context,
+        require_private=require_private,
+    )
+    return loaded[0] if loaded is not None else None
 
 
 def find_project_root(task_dir: Path, *, cwd: Path | None = None) -> Path | None:
@@ -339,6 +328,7 @@ def read_trusted_config_text(
     filename: str,
     *,
     context: str,
+    require_private: bool = False,
 ) -> str | None:
     try:
         dir_fd, canonical = open_trusted_config_dir_fd(directory, context=context)
@@ -350,6 +340,7 @@ def read_trusted_config_text(
             canonical,
             filename,
             context=context,
+            require_private=require_private,
         )
     finally:
         os.close(dir_fd)
@@ -363,6 +354,7 @@ def load_dotenv_map(path: Path) -> dict[str, str]:
         parent_dir,
         filename,
         context="dotenv",
+        require_private=True,
     )
     if text is None:
         return {}
@@ -428,6 +420,7 @@ def load_env_lookup_from_fd(
                 root_path,
                 ".env",
                 context="dotenv",
+                require_private=True,
             )
             dotenv = (
                 sanitize_dotenv_for_host(parse_dotenv(raw_dotenv))
@@ -445,32 +438,24 @@ def load_env_lookup_from_fd(
 
 
 def load_config_from_fd(dir_fd: int, root: Path) -> ria_config:
-    text = read_trusted_config_text_at_fd(
+    loaded = read_trusted_config_with_privacy_at_fd(
         dir_fd,
         root,
         "ria.toml",
         context="toml file",
     )
-    if text is None:
+    if loaded is None:
         return ria_config()
-    return ria_config.model_validate(cast(dict[str, object], tomllib.loads(text)))
-
-
-def is_trusted_config_file_stat(st: os.stat_result, *, fd: int | None = None) -> bool:
-    return (
-        stat.S_ISREG(st.st_mode)
-        and st.st_nlink == 1
-        and not has_unsafe_write_mode(st, fd=fd)
-        and st.st_uid == os.geteuid()
-    )
-
-
-def is_trusted_config_dir_stat(st: os.stat_result, *, fd: int | None = None) -> bool:
-    return (
-        stat.S_ISDIR(st.st_mode)
-        and not has_unsafe_write_mode(st, fd=fd)
-        and st.st_uid == os.geteuid()
-    )
+    text, is_private = loaded
+    cfg = ria_config.model_validate(cast(dict[str, object], tomllib.loads(text)))
+    if not is_private:
+        preset_envs = tuple(preset.env for preset in cfg.agent.values())
+        secret_key = find_literal_secret_env_key(cfg.env, preset_envs)
+        if secret_key is not None:
+            raise ValueError(
+                f"secret-bearing ria.toml must not be group/world accessible (chmod 600) or move literal {secret_key!r} to 0600 .env: {root / 'ria.toml'}"
+            )
+    return cfg
 
 
 def is_trusted_config_dir(directory: Path) -> bool:
@@ -535,14 +520,14 @@ def load_env_lookup(project_root: Path | None) -> dict[str, str]:
 
 def load_config(root: Path) -> ria_config:
     """Load root-level `ria.toml` if present in a trusted directory."""
-    text = read_trusted_config_text(
-        root,
-        "ria.toml",
-        context="toml file",
-    )
-    if text is None:
+    try:
+        dir_fd, canonical = open_trusted_config_dir_fd(root, context="toml file")
+    except FileNotFoundError:
         return ria_config()
-    return ria_config.model_validate(cast(dict[str, object], tomllib.loads(text)))
+    try:
+        return load_config_from_fd(dir_fd, canonical)
+    finally:
+        os.close(dir_fd)
 
 
 def is_trusted_config_file(path: Path) -> bool:

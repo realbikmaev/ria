@@ -20,10 +20,8 @@ from ria.core.trust import (
     private_file_mode,
 )
 from ria.parse.network import has_control_chars
-from ria.run.config import (
-    agent_preset,
-    is_trusted_config_file_stat,
-)
+from ria.run.config import agent_preset
+from ria.run.config_privacy import is_trusted_config_file_stat
 
 agy_oauth_agent_import = "ria_agy:AntigravityOAuthCli"
 agy_oauth_env_keys = frozenset({"AGY_OAUTH_TOKEN_PATH", "AGY_FORCE_OAUTH"})

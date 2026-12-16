@@ -22,6 +22,11 @@ from ria.build.source_stage import (
     resolve_excluded_solve_rel_path,
     resolve_task_source,
 )
+from ria.core.exec_bin import (
+    build_minimal_tool_env,
+    sanitize_path_env,
+    validate_trusted_executable_path,
+)
 from ria.core.file_io import write_regular_text_pinned
 from ria.core.json_toml import validate_task_id
 from ria.core.tree_io import (
@@ -64,10 +69,11 @@ def should_skip_harbor_lint(
 
 
 def run_harbor_lint(task_dirs: Sequence[Path]) -> None:
-    harbor_bin = shutil.which("harbor")
-    if should_skip_harbor_lint(harbor_bin, task_dirs):
+    raw_bin = shutil.which("harbor", path=sanitize_path_env(os.environ.get("PATH")))
+    if should_skip_harbor_lint(raw_bin, task_dirs):
         return
-    assert harbor_bin is not None
+    assert raw_bin is not None
+    harbor_bin = validate_trusted_executable_path(raw_bin, context="harbor CLI")
     with tempfile.TemporaryDirectory(prefix="ria-lint-") as lint_root_str:
         lint_root = Path(lint_root_str)
         os.chmod(lint_root, private_dir_mode)
@@ -130,6 +136,8 @@ def run_harbor_lint(task_dirs: Sequence[Path]) -> None:
         proc = subprocess.run(
             cmd,
             cwd=lint_root_str,
+            env=build_minimal_tool_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,

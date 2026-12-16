@@ -37,8 +37,6 @@ from ria.qa.tree_copy import (
 from ria.run.config import (
     ignored_project_dirs,
     is_trusted_config_dir,
-    is_trusted_config_dir_stat,
-    is_trusted_config_file_stat,
     load_config_from_fd,
     load_env_lookup_from_fd,
     open_config_context,
@@ -49,6 +47,10 @@ from ria.run.config import (
     test_script,
     test_suite_result,
     validate_backend_identifier,
+)
+from ria.run.config_privacy import (
+    is_trusted_config_dir_stat,
+    is_trusted_config_file_stat,
 )
 from ria.run.endpoint import (
     validate_endpoint_env_templates,
@@ -138,6 +140,7 @@ def run_one_test_case(
     child_env: Mapping[str, str],
     capture_log: bool,
     abort_event: threading.Event,
+    harbor_bin: str = "harbor",
 ) -> test_case_result:
     if abort_event.is_set():
         raise RuntimeError("test suite cancelled after prior case failure")
@@ -158,6 +161,7 @@ def run_one_test_case(
             case_job_dir,
             agent="oracle",
             env_backend=env,
+            harbor_bin=harbor_bin,
         )
         returncode = run_harbor_with_optional_log(
             cmd,
@@ -194,6 +198,7 @@ def execute_test_cases(
     dangerously_allow_vanilla_tasks: bool,
     dangerously_allow_modal_compose: bool = False,
     workers: int,
+    harbor_bin: str = "harbor",
 ) -> tuple[test_case_result, ...]:
     capture_log = True
     validate_task_before_harbor(
@@ -223,6 +228,7 @@ def execute_test_cases(
                 child_env=child_env,
                 capture_log=capture_log,
                 abort_event=abort_event,
+                harbor_bin=harbor_bin,
             )
             for idx, script in indexed
         )
@@ -241,6 +247,7 @@ def execute_test_cases(
                 child_env=child_env,
                 capture_log=capture_log,
                 abort_event=abort_event,
+                harbor_bin=harbor_bin,
             ): idx
             for idx, script in indexed
         }
@@ -487,7 +494,7 @@ def run_tests(
 
         tests_dir = tests if tests is not None else discover_tests_dir(job_base)
         scripts = collect_test_scripts(tests_dir)
-        require_harbor_cli()
+        harbor_bin = require_harbor_cli()
 
         suite_job_dir = ensure_private_job_dir(
             resolve_job_dir(
@@ -510,6 +517,7 @@ def run_tests(
             dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
             dangerously_allow_modal_compose=dangerously_allow_modal_compose,
             workers=min(jobs, len(scripts)),
+            harbor_bin=harbor_bin,
         )
         return test_suite_result(
             task_id=task_id,

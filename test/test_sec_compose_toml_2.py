@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ def test_run_blocks_nested_compose_and_malicious_manifests(
     _ = (project / ".env").write_text(
         "EXPERIENTIAL_LABS_TOKEN=xpl-secret\n", encoding="utf-8"
     )
+    os.chmod(project / ".env", 0o600)
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
 

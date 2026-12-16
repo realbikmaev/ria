@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import types
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -414,11 +415,13 @@ class overlap_sdpa(task):
         cmd: list[str],
         *,
         cwd: str,
+        env: Mapping[str, str] | None = None,
+        stdin: object = None,
         capture_output: bool,
         text: bool,
         check: bool,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (capture_output, text, check)
+        _ = (env, stdin, capture_output, text, check)
         seen_lint_args.extend(cmd)
         stop_file = Path(cwd) / "dataset.toml"
         seen_stop_files.append(

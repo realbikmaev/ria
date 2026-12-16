@@ -211,6 +211,7 @@ env = { OPENAI_API_KEY = "from-preset" }
 """,
         encoding="utf-8",
     )
+    os.chmod(outer / "ria.toml", 0o600)
     with pytest.raises(ValueError, match="conflicting environment variable"):
         _ = run_task(
             supplier_task,

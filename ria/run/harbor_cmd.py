@@ -6,6 +6,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from typing import cast
 
+from ria.core.exec_bin import (
+    sanitize_path_env,
+    validate_trusted_executable_path,
+)
 from ria.core.file_io import (
     read_regular_text,
     write_regular_text_pinned,
@@ -115,23 +119,31 @@ def has_incomplete_dockerfile(parsed_df: parsed_dockerfile) -> bool:
     )
 
 
-def require_harbor_cli() -> None:
-    harbor_bin = shutil.which("harbor")
-    if harbor_bin is None:
+def require_harbor_cli() -> str:
+    raw_bin = shutil.which("harbor", path=sanitize_path_env(os.environ.get("PATH")))
+    if raw_bin is None:
         raise FileNotFoundError("harbor CLI not found on PATH")
+    return validate_trusted_executable_path(raw_bin, context="harbor CLI")
 
 
 def select_harbor_host_env(
     env_backend: str, host_env: Mapping[str, str]
 ) -> dict[str, str]:
     backend_names = backend_host_env_names.get(env_backend, frozenset())
-    return {
+    selected = {
         key: value
         for key, value in host_env.items()
         if key in host_runtime_env_names
         or key in backend_names
         or key.startswith(host_runtime_env_prefixes)
     }
+    if "PATH" in selected:
+        clean_path = sanitize_path_env(selected["PATH"])
+        if clean_path:
+            selected["PATH"] = clean_path
+        else:
+            del selected["PATH"]
+    return selected
 
 
 def enter_isolated_harbor_cwd(stack: ExitStack) -> Path:
@@ -154,6 +166,7 @@ def build_harbor_command(
     adapter_parent_dir: Path | None = None,
     referenced_shared_keys: frozenset[str] | None = None,
     strict_agy_attest: bool = False,
+    harbor_bin: str = "harbor",
 ) -> tuple[list[str], dict[str, str], tuple[str, ...]]:
     validate_endpoint_env_templates(shared_env or {}, label="ria.toml [env]")
     validate_endpoint_env_templates(preset.env, label=f"[agent.{preset.agent}].env")
@@ -171,6 +184,7 @@ def build_harbor_command(
         agent=preset.agent,
         env_backend=env_backend,
         agent_import_override=agent_override,
+        harbor_bin=harbor_bin,
     )
     resolved_model = model if model is not None else preset.model
     if resolved_model is not None:
@@ -242,6 +256,7 @@ def base_harbor_command(
     agent: str,
     env_backend: str,
     agent_import_override: str | None = None,
+    harbor_bin: str = "harbor",
 ) -> list[str]:
     safe_agent = (
         agent_import_override
@@ -250,7 +265,7 @@ def base_harbor_command(
     )
     safe_backend = validate_backend_identifier(env_backend)
     return [
-        "harbor",
+        harbor_bin,
         "run",
         "-p",
         str(task_dir),

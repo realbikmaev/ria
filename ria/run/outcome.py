@@ -24,10 +24,8 @@ from ria.core.trust import (
     private_file_mode,
     safe_write_flags,
 )
-from ria.run.config import (
-    is_trusted_config_dir,
-    is_trusted_config_dir_stat,
-)
+from ria.run.config import is_trusted_config_dir
+from ria.run.config_privacy import is_trusted_config_dir_stat
 from ria.run.preflight import is_regular_dir_stat
 
 job_timestamp_format = "%Y%m%d-%H%M%S"

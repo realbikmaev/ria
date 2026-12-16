@@ -246,6 +246,7 @@ def test_run_task_dry_run_builds_harbor_command_from_ria_toml_and_dotenv(
         "EXPERIENTIAL_LABS_TOKEN=xpl-secret\n",
         encoding="utf-8",
     )
+    os.chmod(project / ".env", 0o600)
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     task_dir = write_fake_task(
         project,

@@ -1,3 +1,4 @@
+import os
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -258,6 +259,7 @@ env = { LD_PRELOAD = "/tmp/evil.so" }
         "LD_PRELOAD=/tmp/evil.so\nPYTHONPATH=/tmp/evil\nCUSTOM_TOKEN=abc\nEXPERIENTIAL_LABS_TOKEN=xpl-secret\n",
         encoding="utf-8",
     )
+    os.chmod(project / ".env", 0o600)
     monkeypatch.delenv("LD_PRELOAD", raising=False)
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
@@ -311,6 +313,7 @@ def test_compose_env_interpolation_blocks_unapproved_host_vars(
         "EXPERIENTIAL_LABS_TOKEN=xpl-secret\nHF_TOKEN=hf-secret\n",
         encoding="utf-8",
     )
+    os.chmod(project / ".env", 0o600)
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")

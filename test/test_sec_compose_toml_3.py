@@ -20,6 +20,7 @@ def test_run_blocks_passthrough_dotenv_task_toml_and_symlinks(
     _ = (project / ".env").write_text(
         "EXPERIENTIAL_LABS_TOKEN=xpl-secret\n", encoding="utf-8"
     )
+    os.chmod(project / ".env", 0o600)
     monkeypatch.delenv("EXPERIENTIAL_LABS_TOKEN", raising=False)
     monkeypatch.setenv("MODAL_TOKEN_SECRET", "modal-secret")
 

@@ -159,6 +159,7 @@ env = { GEMINI_API_KEY = "dummy-key" }
 """,
         encoding="utf-8",
     )
+    os.chmod(project / "ria.toml", 0o600)
     with pytest.raises(ValueError, match="skip_install"):
         _ = run_task(
             allow_task,

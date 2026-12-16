@@ -107,8 +107,9 @@ def run_task(
             tag="qa" if qa else "",
             into=into,
         )
+        harbor_bin = "harbor"
         if not dry_run:
-            require_harbor_cli()
+            harbor_bin = require_harbor_cli()
             job_dir = ensure_private_job_dir(job_dir)
 
         if qa:
@@ -147,6 +148,7 @@ def run_task(
             adapter_parent_dir=harbor_cwd,
             referenced_shared_keys=referenced_shared,
             strict_agy_attest=not dangerously_allow_vanilla_tasks,
+            harbor_bin=harbor_bin,
         )
         allowed_compose_vars = frozenset(cfg.env.keys())
         validate_task_before_harbor(

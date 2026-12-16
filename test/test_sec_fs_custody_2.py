@@ -226,7 +226,9 @@ def test_host_fs_custody_private_job_dir_pinned_config_and_symlink_task_refusal(
         '[env]\nSHARED_TOK = "${SHARED_TOK}"\n', encoding="utf-8"
     )
     _ = (p1 / ".env").write_text("SHARED_TOK=PROJ1_REAL\n", encoding="utf-8")
+    os.chmod(p1 / ".env", 0o600)
     _ = (p2 / ".env").write_text("SHARED_TOK=PROJ2_SPLICED_SECRET\n", encoding="utf-8")
+    os.chmod(p2 / ".env", 0o600)
     _ = (task_dir / "task.toml").write_text(
         (task_dir / "task.toml").read_text(encoding="utf-8")
         + '\n[environment.env]\nUSE_TOK = "${SHARED_TOK}"\n',
@@ -334,6 +336,9 @@ SAFE_ALIAS = "${HF_TOKEN}"
         assert is_trusted_config_dir(proj)
         assert is_trusted_config_file(cfg_path)
         assert load_config(proj).env == {"SAFE_ALIAS": "${HF_TOKEN}"}
+        with pytest.raises(ValueError, match="chmod 600"):
+            _ = load_dotenv_map(dotenv_path)
+        os.chmod(dotenv_path, 0o600)
         assert load_dotenv_map(dotenv_path) == {"SHARED_TOK": "nvfp4-tok"}
 
     sym_proj = tmp_path / "sym_proj"

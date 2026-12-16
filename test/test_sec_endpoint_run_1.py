@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -204,6 +205,7 @@ kwargs = { skip_install = true }
 """,
         encoding="utf-8",
     )
+    os.chmod(project / "ria.toml", 0o600)
 
     dns_calls: list[str] = []
 

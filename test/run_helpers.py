@@ -105,8 +105,9 @@ workdir = "/verifier"
     return task_dir
 
 
-def fake_which(_: str) -> str:
-    return "/usr/local/bin/harbor"
+def fake_which(name: str, *, path: str | None = None) -> str:
+    _ = (name, path)
+    return "/bin/sh"
 
 
 pinned_digest = "a" * 64
