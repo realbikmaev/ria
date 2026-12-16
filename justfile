@@ -5,7 +5,7 @@ tidy:
     ruff format ria test tools
     ruff check --fix ria test tools
     uv run python -m ria.slop
-    ty check ria test tools
+    ty check --error-on-warning ria test tools
     basedpyright ria test tools
     uv run pytest -q
 

@@ -3,8 +3,8 @@
 !AGENTS.md
 !CALL.md
 !README.md
-.claude
 .DS_Store
+.claude
 .env
 .memory
 .venv

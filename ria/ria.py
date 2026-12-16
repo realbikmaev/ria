@@ -31,78 +31,75 @@ def reraise_sanitized_cli_error(err: Exception) -> Never:
             raise ValueError(clean) from None
 
 
-@ria.command(name="init", sort_key=1)
-def cmd_init(
-    name: str,
+@ria.command(name="test", sort_key=4)
+def cmd_test(
+    task_dir: Path,
     *,
+    tests: Annotated[Path | None, Parameter(name=["--tests", "-t"])] = None,
+    env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
+    jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
-) -> None:
-    """Scaffold a new flat ria task project."""
-    try:
-        root = init_project(name, into=into)
-    except (ValueError, OSError, TypeError, RuntimeError) as err:
-        reraise_sanitized_cli_error(err)
-    print(f"initialized {sanitize_terminal_text(str(root))}")
-
-
-@ria.command(name="build", sort_key=2)
-def cmd_build(
-    target: str,
-    *,
-    lint: bool = True,
-    prune: bool = True,
-    dry_run: bool = False,
-    with_hints: bool = False,
+    root: Annotated[
+        Path | None,
+        Parameter(help="Explicit project root directory for ria.toml, .env, and job/."),
+    ] = None,
     dangerously_allow_unpinned_containers: Annotated[
         bool,
         Parameter(
             negative="",
-            help="Allow tag-only container refs without @sha256 digest pins (prints a stderr warning).",
+            help="Allow tag-only container refs without @sha256 digest pins in Dockerfiles, task.toml, and Compose.",
         ),
     ] = False,
-    dangerously_allow_raw_dockerfile: Annotated[
+    dangerously_allow_vanilla_tasks: Annotated[
         bool,
         Parameter(
             negative="",
-            help="Allow image.from_dockerfile(...) inputs (ria hardening layers still apply).",
+            help="Relax strict ria task invariants for external Harbor tasks.",
         ),
     ] = False,
-    dangerously_allow_extra_toml: Annotated[
+    dangerously_allow_modal_compose: Annotated[
         bool,
         Parameter(
             negative="",
-            help="Allow non-empty harbor.extra_toml merges within the extra_toml allowlist (prints a stderr warning).",
+            help="Allow Compose sidecars on -e modal despite Harbor 0.27.0 _ModalDinD network and bridge caveats.",
         ),
     ] = False,
-    into: Path | None = None,
-    overrides: Annotated[
-        tuple[str, ...],
-        Parameter(name="--set", negative=""),
-    ] = (),
 ) -> None:
-    """Generate standard Harbor task directories from a `ria.task` template."""
+    """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
     try:
-        result = build_tasks(
-            target,
+        suite = run_tests(
+            task_dir,
+            tests=tests,
+            env=env,
             into=into,
-            lint=lint,
-            prune=prune,
-            dry_run=dry_run,
-            with_hints=with_hints,
+            root=root,
             dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
-            dangerously_allow_extra_toml=dangerously_allow_extra_toml,
-            overrides=overrides,
+            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
+            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
+            jobs=jobs,
         )
     except (ValueError, OSError, TypeError, RuntimeError) as err:
         reraise_sanitized_cli_error(err)
-    print(sanitize_terminal_text(result.gen.stats()))
-    if dry_run:
-        for item in result.gen.tasks:
-            print(f"  {sanitize_terminal_text(item.id)}")
-    else:
-        for path in result.written:
-            print(f"  {sanitize_terminal_text(str(path))}")
+    for case in suite.cases:
+        print(case.format_line())
+    print(f"job: {sanitize_terminal_text(str(suite.job_dir))}")
+    if not suite.ok:
+        raise SystemExit(1)
+
+
+@ria.command(name="setup", sort_key=5)
+def cmd_setup(
+    *,
+    phase: phase,
+    task: str,
+    config: Path,
+) -> None:
+    """Run idempotent container setup for the given runtime phase."""
+    _ = run_setup(
+        phase,
+        task,
+        config,
+    )
 
 
 @ria.command(name="run", sort_key=3)
@@ -170,71 +167,18 @@ def cmd_run(
         raise SystemExit(res.returncode)
 
 
-@ria.command(name="test", sort_key=4)
-def cmd_test(
-    task_dir: Path,
+@ria.command(name="init", sort_key=1)
+def cmd_init(
+    name: str,
     *,
-    tests: Annotated[Path | None, Parameter(name=["--tests", "-t"])] = None,
-    env: Annotated[str, Parameter(name=["--env", "-e"])] = "docker",
-    jobs: Annotated[int, Parameter(name=["--jobs", "-j"])] = default_test_jobs,
     into: Path | None = None,
-    root: Annotated[
-        Path | None,
-        Parameter(help="Explicit project root directory for ria.toml, .env, and job/."),
-    ] = None,
-    dangerously_allow_unpinned_containers: Annotated[
-        bool,
-        Parameter(
-            negative="",
-            help="Allow tag-only container refs without @sha256 digest pins in Dockerfiles, task.toml, and Compose.",
-        ),
-    ] = False,
-    dangerously_allow_vanilla_tasks: Annotated[
-        bool,
-        Parameter(
-            negative="",
-            help="Relax strict ria task invariants for external Harbor tasks.",
-        ),
-    ] = False,
-    dangerously_allow_modal_compose: Annotated[
-        bool,
-        Parameter(
-            negative="",
-            help="Allow Compose sidecars on -e modal despite Harbor 0.27.0 _ModalDinD network and bridge caveats.",
-        ),
-    ] = False,
 ) -> None:
-    """Run `<pkg>/test/{pass,fail}/*.sh` regression scripts via `harbor run -a oracle`."""
+    """Scaffold a new flat ria task project."""
     try:
-        suite = run_tests(
-            task_dir,
-            tests=tests,
-            env=env,
-            into=into,
-            root=root,
-            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
-            dangerously_allow_vanilla_tasks=dangerously_allow_vanilla_tasks,
-            dangerously_allow_modal_compose=dangerously_allow_modal_compose,
-            jobs=jobs,
-        )
+        root = init_project(name, into=into)
     except (ValueError, OSError, TypeError, RuntimeError) as err:
         reraise_sanitized_cli_error(err)
-    for case in suite.cases:
-        print(case.format_line())
-    print(f"job: {sanitize_terminal_text(str(suite.job_dir))}")
-    if not suite.ok:
-        raise SystemExit(1)
-
-
-@ria.command(name="setup", sort_key=5)
-def cmd_setup(
-    *,
-    phase: phase,
-    task: str,
-    config: Path,
-) -> None:
-    """Run idempotent container setup for the given runtime phase."""
-    _ = run_setup(phase, task, config)
+    print(f"initialized {sanitize_terminal_text(str(root))}")
 
 
 @ria.command(name="grade", sort_key=6)
@@ -245,3 +189,63 @@ def cmd_grade(
 ) -> None:
     """Stage agent submissions under custody, grade, and write reward.json atomically."""
     _ = run_grade(task, config)
+
+
+@ria.command(name="build", sort_key=2)
+def cmd_build(
+    target: str,
+    *,
+    lint: bool = True,
+    prune: bool = True,
+    dry_run: bool = False,
+    with_hints: bool = False,
+    dangerously_allow_unpinned_containers: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow tag-only container refs without @sha256 digest pins (prints a stderr warning).",
+        ),
+    ] = False,
+    dangerously_allow_raw_dockerfile: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow image.from_dockerfile(...) inputs (ria hardening layers still apply).",
+        ),
+    ] = False,
+    dangerously_allow_extra_toml: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Allow non-empty harbor.extra_toml merges within the extra_toml allowlist (prints a stderr warning).",
+        ),
+    ] = False,
+    into: Path | None = None,
+    overrides: Annotated[
+        tuple[str, ...],
+        Parameter(name="--set", negative=""),
+    ] = (),
+) -> None:
+    """Generate standard Harbor task directories from a `ria.task` template."""
+    try:
+        result = build_tasks(
+            target,
+            into=into,
+            lint=lint,
+            prune=prune,
+            dry_run=dry_run,
+            with_hints=with_hints,
+            dangerously_allow_unpinned_containers=dangerously_allow_unpinned_containers,
+            dangerously_allow_raw_dockerfile=dangerously_allow_raw_dockerfile,
+            dangerously_allow_extra_toml=dangerously_allow_extra_toml,
+            overrides=overrides,
+        )
+    except (ValueError, OSError, TypeError, RuntimeError) as err:
+        reraise_sanitized_cli_error(err)
+    print(sanitize_terminal_text(result.gen.stats()))
+    if dry_run:
+        for item in result.gen.tasks:
+            print(f"  {sanitize_terminal_text(item.id)}")
+    else:
+        for path in result.written:
+            print(f"  {sanitize_terminal_text(str(path))}")
