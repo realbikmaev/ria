@@ -1325,6 +1325,15 @@ def render_non_root_user_layer(user: str | int) -> list[str]:
     return ["RUN " + " && ".join(checks)]
 
 
+def render_extra_verifier_workdir_layer(workdir: str | None) -> list[str]:
+    if workdir is None or workdir == "/":
+        return []
+    quoted = shlex.quote(workdir)
+    return [
+        f"RUN if [ ! -d {quoted} ]; then mkdir -p {quoted} && chmod 0700 {quoted}; fi"
+    ]
+
+
 def prepare_context_and_dockerfile(
     box: container,
     *,
@@ -1335,6 +1344,7 @@ def prepare_context_and_dockerfile(
     source: task_source,
     user: str | int,
     workdir: str,
+    extra_verifier_workdir: str | None = None,
     include_tests: bool,
     label: str = "base image",
     excluded_solve_rel: PurePosixPath | None = None,
@@ -1383,6 +1393,7 @@ def prepare_context_and_dockerfile(
                 render_alpine_bash_layer(),
                 *render_non_root_user_layer(user),
                 f"RUN mkdir -p {shlex.quote(workdir)}",
+                *render_extra_verifier_workdir_layer(extra_verifier_workdir),
                 f"WORKDIR {workdir}",
             ]
             if include_tests:
@@ -1440,6 +1451,7 @@ def prepare_context_and_dockerfile(
             *render_non_root_user_layer(user),
             *render_agent_post_user_layers(box.image.agents, user),
             f"RUN mkdir -p {shlex.quote(workdir)}",
+            *render_extra_verifier_workdir_layer(extra_verifier_workdir),
             f"WORKDIR {workdir}",
         ]
         if include_tests:
@@ -2106,6 +2118,21 @@ def build_task(
                 context="task.toml",
             )
 
+            needs_separate_verifier_dockerfile = (
+                spec.verifier.container != spec.agent.container
+                or bool(spec.agent.sidecars)
+                or bool(spec.verifier.sidecars)
+            )
+            shared_verifier_workdir = (
+                spec.verifier.workdir
+                if (
+                    not needs_separate_verifier_dockerfile
+                    and spec.verifier.workdir != "/"
+                    and spec.verifier.workdir != spec.agent.workdir
+                )
+                else None
+            )
+
             env_dir = tmp_stage / "environment"
             env_fd = open_or_create_dir_checked(
                 "environment",
@@ -2123,6 +2150,7 @@ def build_task(
                     source=source,
                     user=spec.agent.user,
                     workdir=spec.agent.workdir,
+                    extra_verifier_workdir=shared_verifier_workdir,
                     include_tests=False,
                     label="agent base image",
                     excluded_solve_rel=excluded_solve_rel,
@@ -2168,11 +2196,7 @@ def build_task(
                     label=str(tests_dir / "test.sh"),
                     context="test.sh",
                 )
-                if (
-                    spec.verifier.container != spec.agent.container
-                    or spec.agent.sidecars
-                    or spec.verifier.sidecars
-                ):
+                if needs_separate_verifier_dockerfile:
                     prepare_context_and_dockerfile(
                         spec.verifier.container,
                         context_dir=tests_dir,

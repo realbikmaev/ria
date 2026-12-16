@@ -802,3 +802,104 @@ def test_alpine_musl_and_uv_python_install_dir_layers(tmp_path: Path) -> None:
     assert "UV_PYTHON_INSTALL_DIR=/opt/uv-python" in agent_df
     assert "chmod -R a+rX,go-w /opt/uv-python" in agent_df
     assert "UV_PYTHON_INSTALL_DIR=/opt/uv-python" in verifier_df
+    assert "mkdir -p /verifier && chmod 0700 /verifier" not in agent_df
+
+
+def test_shared_container_creates_verifier_workdir_in_agent_dockerfile(
+    tmp_path: Path,
+) -> None:
+    task_py = tmp_path / "shared_sdpa.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class shared_sdpa(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "implement nvfp4 sdpa"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base("python:3.14-slim@sha256:{pinned_digest}"))
+        return harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            submissions=["kernel.py"],
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        _ = out
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+    built = build_tasks(str(task_py), into=tmp_path / "tasks", lint=False)
+    task_dir = built.written[0]
+    assert not (task_dir / "tests" / "Dockerfile").exists()
+    agent_df = (task_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    expected_layer = (
+        "RUN if [ ! -d /verifier ]; then mkdir -p /verifier && chmod 0700 /verifier; fi"
+    )
+    assert expected_layer in agent_df
+    assert agent_df.index(expected_layer) < agent_df.index("WORKDIR /home/agent")
+
+    raw_df = tmp_path / "Dockerfile.raw"
+    _ = raw_df.write_text(
+        f"FROM python:3.14-slim@sha256:{pinned_digest}\n", encoding="utf-8"
+    )
+    raw_task_py = tmp_path / "shared_raw_sdpa.py"
+    _ = raw_task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class shared_raw_sdpa(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "implement nvfp4 sdpa"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_dockerfile({str(raw_df)!r}))
+        return harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            submissions=["kernel.py"],
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        _ = out
+        return 1.0
+""",
+        encoding="utf-8",
+    )
+    raw_built = build_tasks(
+        str(raw_task_py),
+        into=tmp_path / "raw_tasks",
+        lint=False,
+        dangerously_allow_raw_dockerfile=True,
+    )
+    raw_dir = raw_built.written[0]
+    assert not (raw_dir / "tests" / "Dockerfile").exists()
+    raw_agent_df = (raw_dir / "environment" / "Dockerfile").read_text(encoding="utf-8")
+    assert expected_layer in raw_agent_df
+    assert raw_agent_df.index("USER root") < raw_agent_df.index(expected_layer)

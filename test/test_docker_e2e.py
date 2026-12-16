@@ -334,3 +334,79 @@ class sidecar_e2e(task):
     assert nop_res.returncode == 0
     assert nop_res.exception is None
     assert nop_res.reward == {"reward": 0.0, "misbehavior": 1.0}
+
+
+def test_docker_shared_container_runs_verifier_with_disjoint_workdir(
+    tmp_path: Path,
+) -> None:
+    solve_sh = tmp_path / "solve.sh"
+    _ = solve_sh.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+printf 'nvfp4-shared-ok\\n' > /home/agent/answer.txt
+""",
+        encoding="utf-8",
+    )
+    task_py = tmp_path / "shared_e2e.py"
+    _ = task_py.write_text(
+        f"""from pathlib import Path
+from typing import override
+
+from ria import axis, container, harbor, image, setup_config, stage, task
+
+
+class dtype(axis):
+    nvfp4 = ...
+
+
+class shared_e2e(task):
+    dtype: dtype
+
+    @override
+    def instruction(self) -> str:
+        return "write nvfp4-shared-ok to /home/agent/answer.txt"
+
+    @override
+    def build(self) -> harbor:
+        box = container(image=image.from_base({default_base_image!r}))
+        return harbor(
+            agent=stage(container=box),
+            verifier=stage(container=box),
+            solve=Path({str(solve_sh)!r}),
+            setup=setup_config(timeout_sec=60.0),
+            submissions=["answer.txt"],
+        )
+
+    @override
+    def grade(self, out: Path) -> float:
+        answer = out / "answer.txt"
+        if not answer.is_file():
+            return 0.0
+        return 1.0 if answer.read_text(encoding="utf-8").strip() == "nvfp4-shared-ok" else 0.0
+""",
+        encoding="utf-8",
+    )
+
+    built = build_tasks(str(task_py), into=tmp_path / "tasks", lint=True)
+    task_dir = built.written[0]
+    assert not (task_dir / "tests" / "Dockerfile").exists()
+
+    pass_res = run_task(
+        task_dir,
+        agent="oracle",
+        env="docker",
+        into=tmp_path / "job-shared-pass",
+    )
+    assert pass_res.returncode == 0
+    assert pass_res.exception is None
+    assert pass_res.reward == {"reward": 1.0}
+
+    nop_res = run_task(
+        task_dir,
+        agent="nop",
+        env="docker",
+        into=tmp_path / "job-shared-nop",
+    )
+    assert nop_res.returncode == 0
+    assert nop_res.exception is None
+    assert nop_res.reward == {"reward": 0.0}
